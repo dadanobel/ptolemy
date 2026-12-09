@@ -39,6 +39,18 @@ func checkedChild(_ root: URL, _ relative: String) throws -> URL {
     return root.appendingPathComponent(relative)
 }
 func sha1(_ data: Data) -> String { Insecure.SHA1.hash(data: data).map { String(format: "%02x", $0) }.joined() }
+/// Set (or clear) the Finder bundle bit on a folder. With the bit set macOS treats the folder as a
+/// package: double-clicking it launches its default application instead of browsing its contents.
+/// This is what makes a .ptolemy machine folder open its VM in Ptolemy from Finder.
+func setBundleBit(_ url: URL, _ on: Bool = true) throws {
+    let setFile = URL(fileURLWithPath: "/usr/bin/SetFile")
+    guard FileManager.default.isExecutableFile(atPath: setFile.path) else { return }
+    let p = Process()
+    p.executableURL = setFile
+    p.arguments = ["-a", on ? "B" : "b", url.path]
+    try p.run()
+    p.waitUntilExit()
+}
 /// This run's log is session.log; the previous run's stays as session-previous.log, older ones are removed.
 func openSessionLog(_ folder: URL) throws -> (URL, FileHandle) {
     let fm = FileManager.default
@@ -407,6 +419,7 @@ final class ProductLibrary {
         try value.save(stage)
         try FileManager.default.moveItem(at: stage, to: destination)
         published = true
+        try setBundleBit(destination)  // Finder double-click launches Ptolemy instead of browsing contents
         return destination
     }
     func resize(_ folder: URL, to size: Int, settings: Installation? = nil) throws {

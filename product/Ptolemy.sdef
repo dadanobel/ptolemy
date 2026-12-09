@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE dictionary SYSTEM "file://localhost/System/Library/DTDs/sdef.dtd">
+<dictionary title="Ptolemy Terminology">
+    <suite name="Ptolemy" code="Pto " description="Control Ptolemy virtual machines and their guests">
+        <command name="open" code="PtoO" description="Open a Ptolemy machine folder and run its VM">
+            <parameter name="direct parameter" type="file" description="The .ptolemy machine folder"/>
+            <result type="text" description="Status message"/>
+        </command>
+        <command name="pause" code="PtoP" description="Pause the running machine (SIGUSR1)">
+            <parameter name="direct parameter" type="text" optional="yes" description="Machine name or path"/>
+            <result type="text"/>
+        </command>
+        <command name="resume" code="PtoR" description="Resume a paused machine (SIGUSR2)">
+            <parameter name="direct parameter" type="text" optional="yes"/>
+            <result type="text"/>
+        </command>
+        <command name="shut down" code="PtoS" description="Gracefully shut down the guest system (SIGHUP)">
+            <parameter name="direct parameter" type="text" optional="yes"/>
+            <result type="text"/>
+        </command>
+        <command name="stop" code="PtoX" description="Stop the emulator engine (SIGTERM)">
+            <parameter name="direct parameter" type="text" optional="yes"/>
+            <result type="text"/>
+        </command>
+        <command name="restart" code="PtoT" description="Stop and restart the machine">
+            <parameter name="direct parameter" type="text" optional="yes"/>
+            <result type="text"/>
+        </command>
+        <command name="agent status" code="PtoA" description="Check if the guest agent is registered">
+            <parameter name="direct parameter" type="text" optional="yes"/>
+            <result type="text"/>
+        </command>
+        <command name="agent command" code="PtoC" description="Run a command inside the guest OS">
+            <parameter name="direct parameter" type="text" description="Command text (argv split on spaces)"/>
+            <result type="text"/>
+        </command>
+        <command name="send file" code="PtoF" description="Send a host file into the guest (published on its Desktop)">
+            <parameter name="direct parameter" type="file" description="Host file to send"/>
+            <parameter name="guest name" type="text" optional="yes" description="File name on the guest Desktop"/>
+            <result type="text"/>
+        </command>
+        <command name="get file" code="PtoG" description="Get a file from the guest to the host">
+            <parameter name="direct parameter" type="text" description="Guest file path (absolute)"/>
+            <parameter name="host directory" type="file" optional="yes" description="Host destination folder"/>
+            <result type="text"/>
+        </command>
+        <command name="set clipboard" code="PtoB" description="Set the guest pasteboard text">
+            <parameter name="direct parameter" type="text" description="Text to set on the pasteboard"/>
+            <result type="text"/>
+        </command>
+        <command name="machine info" code="PtoM" description="Get guest system information as JSON (sysctl)">
+            <parameter name="direct parameter" type="text" optional="yes"/>
+            <result type="text"/>
+        </command>
+        <class name="machine" code="PtM" description="A Ptolemy machine">
+            <property name="name" code="pNam" type="text" r/o="yes" description="Machine name"/>
+            <property name="state" code="pSta" type="text" r/o="yes" description="Running, Stopped, etc."/>
+            <property name="system" code="pSys" type="text" r/o="yes" description="Tiger or Leopard"/>
+            <property name="cpu" code="pCpu" type="text" r/o="yes" description="CPU model"/>
+            <property name="ram" code="pRam" type="integer" r/o="yes" description="RAM in MB"/>
+            <property name="diskGiB" code="pDsk" type="integer" r/o="yes" description="Disk size in GiB"/>
+            <property name="phase" code="pPha" type="text" r/o="yes" description="Install phase"/>
+        </class>
+    </suite>
+</dictionary>
