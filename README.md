@@ -2,7 +2,7 @@
 
 # Ptolemy
 
-Ptolemy is a PowerPC Mac emulator for Apple silicon. It runs Mac OS 9.2.2 and Mac OS X from Jaguar 10.2 to Leopard
+Ptolemy is a PowerPC Mac emulator for Apple silicon. It runs Mac OS 9.2.2 and Mac OS X from 10.0 to Leopard
 10.5 for PowerPC, unmodified (their own kernel or nanokernel, drivers, Finder and applications), in a window or full
 screen on a current Mac. The PowerPC code is translated to ARM64 and runs on the Mac's CPU cores under
 Hypervisor.framework; the systems' own graphics drivers drive an emulated ATI Radeon 9700, Radeon 9000 or 3dfx
