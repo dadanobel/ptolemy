@@ -99,7 +99,7 @@ static void ata_test(void) {
     assert(!ata_line);
     for (unsigned i = 0; i < 512; i += 2)
         assert(!pt_ata_mmio(&a, 0, data + i, 2, 0));
-    assert((pt_read_le(data + 98, 2) & 0x300) == 0x300 && !(pt_read_le(data + 166, 2) & (1 << 10)));
+    assert((pt_read_le(data + 98, 2) & 0x300) == 0x300 && !(pt_read_le(data + 166, 2) & (1 << 10)) && !ata_line);
     ata_command(&a, 0x20, 1, 1);
     await_ata(&a, 1);
     assert(atomic_load(&kick) && ata_line);
@@ -395,11 +395,128 @@ static void audio_test(void) {
     assert(out[0] == 0.5f && out[1] == -0.5f);
     assert(!(d.regs[1] & PT_DMA_ACTIVE));
 }
+/* Sound input: the program Mac OS 9's sound driver runs at start-up (run R47), and the way it stops it. Two 512-frame
+ * buffers, each followed by a STORE_QUAD that interrupts; both INPUT_MOREs branch to the STOP when status bit s0 is set. */
+static void audio_input_test(void) {
+    PtPcm p;
+    PtDma out, in;
+    PtScreamer s;
+    pt_pcm_init(&p, 1);
+    pt_dma_init(&out, (PtRam){ram, sizeof ram, NULL}, NULL, dma_irq, NULL);
+    pt_dma_init(&in, (PtRam){ram, sizeof ram, NULL}, NULL, dma_irq, NULL);
+    pt_screamer_init(&s, &out, &p);
+    desc(ram, 0x100, 0, 0x6000, 0, 0);
+    desc(ram, 0x110, 0x800, 0x2004, 0x4000, 0x160);
+    desc(ram, 0x120, 4, 0x4630, 0x3000, 1);
+    desc(ram, 0x130, 0x800, 0x2004, 0x4800, 0x160);
+    desc(ram, 0x140, 4, 0x4630, 0x3000, 2);
+    desc(ram, 0x150, 0, 0x600c, 0, 0x100);
+    desc(ram, 0x160, 0, 0x7000, 0, 0);
+    memset(ram + 0x3000, 0, 4);
+    memset(ram + 0x4000, 0xaa, 0x1000);
+    pt_dma_write(&in, 0x14, 0x00010001); /* BranchSelect: s0 set */
+    dma_irqs = 0;
+    uint64_t t = 5000000000ull, at;
+    assert(pt_screamer_input(&s, &in, t) == UINT64_MAX); /* idle: nothing to wake for */
+    start(&in, 0x100);
+    at = pt_screamer_input(&s, &in, t);
+    assert(at > t && at <= t + 12000000); /* one buffer is 11.6 ms at 44.1 kHz */
+    for (unsigned i = 0; i < 30; i++)
+        (void)pt_screamer_input(&s, &in, t += 1000000);
+    assert(dma_irqs == 2 && ram[0x3000] == 2 && (in.regs[1] & PT_DMA_ACTIVE)); /* 30 ms: both buffers, the first again */
+    for (unsigned i = 0; i < 0x1000; i++)
+        assert(!ram[0x4000 + i]);
+    pt_dma_write(&in, 0, 0x00010001); /* the driver's stop: s0, then it waits for ACTIVE to drop */
+    for (unsigned i = 0; i < 12 && (in.regs[1] & PT_DMA_ACTIVE); i++)
+        at = pt_screamer_input(&s, &in, t += 1000000);
+    assert(!(in.regs[1] & (PT_DMA_ACTIVE | PT_DMA_DEAD)) && at == UINT64_MAX && dma_irqs == 2);
+    pt_dma_write(&in, 0, 0xffff0000); /* and its clean-up */
+    assert(!(in.regs[1] & (PT_DMA_RUN | PT_DMA_ACTIVE)));
+    /* An output command on the input channel is the guest's error, not a hang. */
+    desc(ram, 0x100, 16, 0x0000, 0x4000, 0);
+    start(&in, 0x100);
+    (void)pt_screamer_input(&s, &in, t += 1000000);
+    (void)pt_screamer_input(&s, &in, t += 1000000);
+    assert(in.regs[1] & PT_DMA_DEAD);
+}
+/* The absolute pointer of a classic Mac OS guest through its relative mouse (pt_classic_step), against a model of the
+ * guest: its cursor (Mouse, 0x830) moves by the step times a gain that grows with the step, pinned to the screen. */
+static int classic_walk(uint8_t *low, uint32_t x, uint32_t y, int g8, int g32) {
+    int gain = 16, px = 0, py = 0, steps = 0;
+    int32_t dx, dy;
+    while (pt_classic_step(low, x, y, gain, &dx, &dy) == 1) {
+        int m = abs(dx) > abs(dy) ? abs(dx) : abs(dy), g = m > 32 ? g32 : m > 8 ? g8 : 1;
+        int v0 = (int16_t)pt_read_be(low + 0x30, 2), h0 = (int16_t)pt_read_be(low + 0x32, 2);
+        int v = v0 + g * dy, h = h0 + g * dx;
+        v = v < 0 ? 0 : v > 767 ? 767 : v;
+        h = h < 0 ? 0 : h > 1023 ? 1023 : h;
+        pt_write_be(low + 0x30, 2, (uint32_t)v);
+        pt_write_be(low + 0x32, 2, (uint32_t)h);
+        px = dx;
+        py = dy;
+        int hx = abs(px) >= abs(py), asked = hx ? px : py; /* as nd_classic_pointer: the gain the guest showed */
+        if (asked > 1 || asked < -1) {
+            int gg = (hx ? h - h0 : v - v0) * 16 / asked;
+            gain = gg < 16 ? 16 : gg > 256 ? 256 : gg;
+        }
+        if (++steps > 40)
+            return -1;
+    }
+    return (int16_t)pt_read_be(low + 0x30, 2) == (int)(y * 768 / 32768) &&
+                           (int16_t)pt_read_be(low + 0x32, 2) == (int)(x * 1024 / 32768)
+                   ? steps
+                   : -1;
+}
+static void classic_pointer_test(void) {
+    uint8_t low[256] = {0};
+    int32_t dx, dy;
+    assert(pt_classic_step(low, 100, 100, 16, &dx, &dy) < 0); /* early boot: no cursor globals */
+    pt_write_be(low + 0x38, 2, 768); /* CrsrPin: 0, 0, 768, 1024 */
+    pt_write_be(low + 0x3a, 2, 1024);
+    assert(pt_classic_step(low, 100, 100, 16, &dx, &dy) < 0); /* the cursor is not coupled yet */
+    low[0xcf] = 0xff;
+    pt_write_be(low + 0x30, 4, 15u << 16 | 15); /* Mouse at (15, 15), as after a boot */
+    assert(pt_classic_step(low, 15 * 32, 15 * 43 + 22, 16, &dx, &dy) == 0 && !dx && !dy); /* already there */
+    static const uint32_t to[][2] = {{16384, 16384}, {32767, 32767}, {0, 0}, {30720, 2048}, {2048, 30720}, {600, 400}};
+    static const int gain[][2] = {{1, 1}, {2, 3}, {3, 6}, {6, 12}}; /* no acceleration .. a steep curve */
+    for (unsigned g = 0; g < 4; g++)
+        for (unsigned k = 0; k < 6; k++)
+            assert(classic_walk(low, to[k][0], to[k][1], gain[g][0], gain[g][1]) >= 0);
+    /* capture (pt_classic_move): pixels from the cursor or from the last target, pinned; a pin width that does not divide
+     * 32768 (981, Mac OS 9 at 1472/1.5) keeps the rounding honest */
+    uint32_t x = 0, y = 0;
+    pt_write_be(low + 0x38, 2, 613);
+    pt_write_be(low + 0x3a, 2, 981);
+    pt_write_be(low + 0x30, 4, 100u << 16 | 200); /* Mouse at (200, 100) */
+    assert(!pt_classic_move(low, 0, 3, -2, &x, &y) && pt_classic_step(low, x, y, 16, &dx, &dy) == 1 && dx == 3 && dy == -2);
+    assert(!pt_classic_move(low, 1, 3, -2, &x, &y) && pt_classic_step(low, x, y, 16, &dx, &dy) == 1 && dx == 4 && dy == -4);
+    assert(!pt_classic_move(low, 0, 0, 0, &x, &y) && pt_classic_step(low, x, y, 16, &dx, &dy) == 0); /* a click: no move */
+    pt_write_be(low + 0x38, 2, 768);
+    pt_write_be(low + 0x3a, 2, 1024);
+    assert(!pt_classic_move(low, 0, -5000, 5000, &x, &y) && classic_walk(low, x, y, 2, 3) >= 0 &&
+           pt_read_be(low + 0x30, 4) == 767u << 16); /* pinned: (0, 767) */
+    assert(!pt_classic_move(low, 0, 5000, 0, &x, &y) && !pt_classic_move(low, 1, -3, 0, &x, &y) && x * 1024 / 32768 == 1020);
+    pt_write_be(low + 0xd0, 2, 0xffff); /* CrsrState -1: hidden, the counts go as they are */
+    assert(pt_classic_move(low, 0, 1, 1, &x, &y) < 0);
+    pt_write_be(low + 0xd0, 2, 0);
+    /* pt_classic_error_on (View > Voodoo5 Screen): a screen of 640 x 480 to the right of the pin's, whatever CrsrPin
+     * says when the cursor is over it (Mac OS 9 keeps the main screen's) */
+    pt_write_be(low + 0x30, 4, 700u << 16 | 300); /* Mouse at (300, 700) on the main screen, 0, 0, 768, 1024 */
+    assert(pt_classic_error_on(low, 640, 480, 16384, 16384, &dx, &dy) == 1 && dx == 1024 + 320 - 300 && dy == 240 - 700);
+    assert(pt_classic_step_by(dx, dy, 16, &dx, &dy) == 1 && dx == 64 && dy == -64);
+    pt_write_be(low + 0x30, 4, 240u << 16 | 1344); /* there */
+    assert(pt_classic_error_on(low, 640, 480, 16384, 16384, &dx, &dy) == 0);
+    assert(pt_classic_error(low, 0, 0, &dx, &dy) == 1 && dx == -1344 && dy == -240); /* the main screen again */
+    pt_write_be(low + 0x36, 2, 0xff9c); /* a pin rectangle with a negative left edge: not a screen we know */
+    assert(pt_classic_step(low, 0, 0, 16, &dx, &dy) < 0 && pt_classic_error_on(low, 640, 480, 0, 0, &dx, &dy) < 0);
+}
 int main(void) {
     dma_test();
     ata_test();
     hid_test();
     ohci_test();
     audio_test();
-    puts("PASS: DBDMA pause/WAIT/bounds; ATA PIO/scatter DMA/reset/errors; HID reports; OHCI TDs; PCM FIFO/Screamer play head");
+    audio_input_test();
+    classic_pointer_test();
+    puts("PASS: DBDMA pause/WAIT/bounds; ATA PIO/scatter DMA/reset/errors; HID reports; OHCI TDs; PCM FIFO/Screamer play head; sound input; classic pointer and capture");
 }

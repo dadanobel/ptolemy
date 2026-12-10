@@ -178,12 +178,13 @@ static void blocks(void) {
     unsigned on = program("time", time, 10, 300, 0), mode[4];
     for (uint32_t rn = 0; rn < 4; rn++)
         mode[rn] = program("chain", chain, n, 200, rn | (rn & 1 ? 0x82000000u : 0));
-    /* special cases stay the interpreter's in every mode: 1/0, Inf - Inf, a NaN operand */
+    /* special cases stay in the JIT in every mode, equal to the interpreter: 1/0 (ZX), Inf - Inf (VXISI), a NaN operand
+     * (fp_nan_in; before c242 all but 1/0 were the interpreter's, at least 150 steps a mode) */
     const uint32_t special[] = {AFP(0, 18, 9, 1, 30, 0), AFP(0, 20, 10, 9, 9, 0), AFP(0, 21, 11, 10, 1, 0),
                                 AFP(1, 25, 12, 11, 0, 3), AFP(0, 21, 1, 1, 7, 0), BDNZ(0x1000, 0x1014), B(END, 0x1018)};
     unsigned sp = 0;
     for (uint32_t rn = 0; rn < 4; rn++)
-        sp += program("special", special, 7, 50, rn) >= 150;
+        sp += program("special", special, 7, 50, rn) == 0;
     assert(sp == 4);
     /* RN = 0 on the same slow path: a block's first operation with a case the nearest form leaves (fadds of doubles) */
     const uint32_t mixed[] = {AFP(1, 21, 9, 1, 8, 0), AFP(0, 21, 1, 1, 9, 0), BDNZ(0x1000, 0x1008), B(END, 0x100c)};

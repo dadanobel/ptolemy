@@ -17,5 +17,7 @@ clang -std=c11 -D_DARWIN_C_SOURCE -O1 -g -Wall -Wextra -Werror -fsanitize=addres
 "$out/nvram-flash"
 clang -O2 -Wall -Wextra -Werror tests/guest-sleep-guard.c -framework CoreFoundation -o "$out/guest-sleep-guard"
 "$out/guest-sleep-guard"
+clang -O2 -Wall -Wextra -Werror tests/guest-tiger-sleep.c -framework CoreFoundation -o "$out/guest-tiger-sleep"
+"$out/guest-tiger-sleep"
 python3 tests/fp-window.py
 python3 tools/check-leopard-negative.py

@@ -117,6 +117,7 @@ class Installer:
         text = re.sub(r'except (\w+), (\w+):', r'except \1 as \2:', text)
         text = re.sub(r'(?<=[ (,])0([0-7]{3})(?=[),])', r'0o\1', text)
         text = text.replace('if os.getuid() == 0:', 'if False:').replace("import os, sys, sha, stat,", "import os, sys, stat,")
+        text = text.replace('    True, False = 1, 0\n', '    pass\n')  # Python 2.2's missing names: a syntax error in Python 3
         self.home, self.spawned = home, []
         sha = types.SimpleNamespace(new=lambda data='': _Sha(data))
         self.ns = {'__name__': 'installer', 'sha': sha, 'open': _open}
@@ -126,8 +127,9 @@ class Installer:
 
     def run(self, media=None, remove=False):
         saved = os.environ.get('HOME'), sys.platform, sys.argv
-        os.environ['HOME'], sys.platform, sys.argv = str(self.home), 'darwin', ['install.py'] + (['remove'] if remove else [])
-        self.ns['__file__'] = str((media or self.home) / 'install.py')
+        script = str((media or self.home) / 'install.py')  # the installer finds its medium by __file__ or, after b6-c156, argv[0]
+        os.environ['HOME'], sys.platform, sys.argv = str(self.home), 'darwin', [script] + (['remove'] if remove else [])
+        self.ns['__file__'] = script
         try:
             return self.ns['main']()
         finally:
@@ -314,9 +316,21 @@ def check_shim(tmp):
     print('shim: someone else\'s environment.plist stays, and the library it names')
 
 
+def quicktime(tmp, version, name='version.plist'):
+    """A stand-in for QuickTime.framework's Resources of that version (None: no QuickTime that can be read)."""
+    folder = tmp / ('quicktime-' + str(version) + name)
+    folder.mkdir()
+    if version:
+        (folder / name).write_text(
+            '<plist version="1.0">\n<dict>\n\t<key>BuildVersion</key>\n\t<string>3</string>\n'
+            '\t<key>CFBundleShortVersionString</key>\n\t<string>%s</string>\n</dict>\n</plist>\n' % version)
+    return str(folder)
+
+
 def check_video(tmp):
     """Ptolemy Video: a link in ~/Library/QuickTime to the current version's component; removal takes it away; someone
-    else's component of that name stops the installation."""
+    else's component of that name stops the installation. Only with QuickTime 7: with an older one, or one whose
+    version cannot be read, the Tools are installed without the component and without an error."""
     top = medium(tmp / 'medium-video', None, b'video')
     files = {'Ptolemy Video.component/Contents/MacOS/Ptolemy Video': MACHO + b'video',
              'Ptolemy Video.component/Contents/Info.plist': b'plist'}
@@ -325,9 +339,20 @@ def check_video(tmp):
             (top / 'payload' / name).parent.mkdir(parents=True, exist_ok=True)
             (top / 'payload' / name).write_bytes(data)
             f.write(f"{hashlib.sha1(data).hexdigest()} {'0755' if '/MacOS/' in name else '0644'} {name}\n")
+    for version, name in (('6.5.2', 'version.plist'), ('6.0', 'Info.plist'), (None, 'version.plist')):
+        old = tmp / ('home-video-' + str(version))
+        old.mkdir()
+        it = Installer(old)
+        it.ns['QUICKTIME'] = quicktime(tmp, version, name)
+        it.run(top)
+        assert not os.path.lexists(old / 'Library/QuickTime/Ptolemy Video.component'), version
+        assert (old / 'Library/Application Support/Ptolemy/current/Ptolemy Agent.app').is_dir()
+        assert (old / 'Applications/Ptolemy Agent.app').is_symlink()
+    print('video: QuickTime 6, or none that can be read: the Tools without the component, no error')
     home = tmp / 'home-video'
     home.mkdir()
     it = Installer(home)
+    it.ns['QUICKTIME'] = quicktime(tmp, '7.0.4', 'Info.plist')
     it.run(top)
     it.run(top)  # again: nothing changes
     link = home / 'Library/QuickTime/Ptolemy Video.component'
@@ -339,7 +364,9 @@ def check_video(tmp):
     print('video: linked from ~/Library/QuickTime to the current version, removed with the Tools')
     own = tmp / 'home-video-own'
     (own / 'Library/QuickTime/Ptolemy Video.component').mkdir(parents=True)
-    refused(Installer(own), top, "someone else's Ptolemy Video.component")
+    theirs = Installer(own)
+    theirs.ns['QUICKTIME'] = quicktime(tmp, '7.6.4')
+    refused(theirs, top, "someone else's Ptolemy Video.component")
     assert (own / 'Library/QuickTime/Ptolemy Video.component').is_dir()
 
 

@@ -172,14 +172,14 @@ int main(void) {
                 }
                 fast[on]++;
                 ops[xo5] += on;
-                mid_fast += mid;
+                mid_fast += mid && !(before.fpscr & 3); /* the directed form (RN != 0) rounds a midpoint itself */
             }
         }
     printf("fadds/fsubs/fmuls/fdivs with a non-single input: PT_FP_MIXED=0 %u JIT + %u interpreter, =1 %u JIT + %u interpreter "
-           "(fadds %u, fsubs %u, fmuls %u, fdivs %u), bit-exact (FPR + FPSCR) vs interpreter; midpoint cases %u, in the JIT %u\n",
+           "(fadds %u, fsubs %u, fmuls %u, fdivs %u), bit-exact (FPR + FPSCR) vs interpreter; midpoint cases %u, in the JIT at RN = 0 %u\n",
            fast[0], slow[0], fast[1], slow[1], ops[21], ops[20], ops[25], ops[18], mids, mid_fast);
     int pass = !mid_fast && mids > 100000 &&
-               fast[1] > fast[0] + 500000 /* midpoints never stay in the JIT; most mixed cases do */
+               fast[1] > fast[0] + 500000 /* at RN = 0 midpoints never stay in the JIT; most mixed cases do */
                && ops[18] > 150000 && ops[25] > 150000;
     puts(pass ? "PASS" : "FAIL");
     return !pass;

@@ -22,6 +22,15 @@ if CommandLine.arguments.contains("--self-test") {
         fputs("Tools update failed: \(error)\n", stderr)
         exit(1)
     }
+} else if let i = CommandLine.arguments.firstIndex(of: "--native-journal"), i + 1 < CommandLine.arguments.count {
+    /* nativeJournal for one stopped machine folder (tests; also by hand). */
+    do {
+        let changed = try nativeJournal(URL(fileURLWithPath: CommandLine.arguments[i + 1]).appendingPathComponent("Tiger.sparsebundle"))
+        print(changed ? "The journal header was little-endian: written back big-endian" : "The journal header needs no change")
+    } catch {
+        fputs("Journal check failed: \(error)\n", stderr)
+        exit(1)
+    }
 } else {
     PtolemyApp.main()
 }

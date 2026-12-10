@@ -11,7 +11,7 @@ app=build/tiger/PtolemyAgent.app/Contents
 mkdir -p "$app/MacOS" "$app/Resources"
 "$PT_TIGER_CC" $common -Iinclude -Isrc/optics guest/agent/worker.c guest/agent/call.S src/optics/diagnostics.c \
     -framework CoreFoundation -o "$app/Resources/ptolemy-agent-worker"
-"$PT_TIGER_CC" $common -fobjc-exceptions guest/agent/Agent.m -framework Cocoa -framework ApplicationServices \
+"$PT_TIGER_CC" $common -fobjc-exceptions -DPT_TIGER_SLEEP guest/agent/Agent.m -framework IOKit -framework Cocoa -framework ApplicationServices \
     -o "$app/MacOS/PtolemyAgent"
 cp guest/agent/Info.plist "$app/Info.plist"
 # The DrawSprocket shim (guest/dsp): one library, which Ptolemy Agent puts into the DrawSprocket games it starts.

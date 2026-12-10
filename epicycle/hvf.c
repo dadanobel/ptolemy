@@ -76,6 +76,15 @@ void sys_dump(CPU *c);
 void sys_ticker(CPU *c);
 
 static PT_CPU_LOCAL hv_vcpu_t vcpu;
+static PT_CPU_LOCAL uint64_t mmio_pc; /* development: the JIT pc of the device access being served */
+/* Development: the guest pc and LR of the device access being served on this CPU (0 outside the JIT). */
+uint32_t pt_hv_mmio_ppc(uint32_t *lr) {
+    uint64_t x = 0;
+    hv_vcpu_get_reg(vcpu, HV_REG_X0 + 14, &x);
+    if (lr)
+        *lr = (uint32_t)x;
+    return mmio_pc ? jit_ppc_pc(mmio_pc) : 0;
+}
 static PT_CPU_LOCAL hv_vcpu_exit_t *vx;
 static PT_CPU_LOCAL uint64_t env_va, eng_va = ENG; /* eng_va: this CPU's region in the VM */
 static PT_CPU_LOCAL uint8_t *eng;
@@ -166,7 +175,12 @@ static void vm_tlbi(void) { // run the TLBI stub in the VM up to its brk #1
 static PT_CPU_LOCAL struct St {
     uint32_t srv, seg, used;
     uint64_t l2[2][128], has[2];
-} st[NST]; // has: 2 MB chunks that have an L3 table
+} st[NST]; // has: 2 MB chunks that have an L3 table; used: the st_gen that took the set
+/* flush_maps frees every set by a new generation: Mac OS 9's nanokernel changes BATs at every move between its own space
+ * and a task's, and every change of BATs comes to flush_maps (jit.c); zeroing the 8.5 MB of sets each time kept the vCPU
+ * in memset for 77% of an idle desktop and 80% of Cinebench 2000's OpenGL test on the Radeon 9000 (b6-023a MB2, b6-025a
+ * C9), clearing them one by one still 27% (b6-026a IB). store() clears a set's tables when it takes it again. */
+static PT_CPU_LOCAL uint32_t st_gen = 1;
 static PT_CPU_LOCAL uint16_t chl[128][NST / 2], chn[128]; // segment chunk -> sets with an L3 table there (for tlbie)
 static PT_CPU_LOCAL int nst; // sets in use
 /* ASID asid_base + 1: root 0; asid_last: 65533 with 16-bit ASIDs (cpu_attach). Two CPUs: each takes its ASIDs from its
@@ -239,7 +253,8 @@ static void new_asid(void) { // old TLB entries of the current configuration are
 }
 static void flush_maps(void) { // start over (BAT/SDR1, table pool or sets exhausted)
     for (int s = 0; s < NSLOT; s++) {
-        memset(live_at(s, 1, 0), 0, 8 * 4096);
+        if (slot[s].used) /* a slot never installed since the last flush has empty tables */
+            memset(live_at(s, 1, 0), 0, 8 * 4096);
         slot[s].used = 0;
         slot[s].gen = 0;
     }
@@ -247,7 +262,10 @@ static void flush_maps(void) { // start over (BAT/SDR1, table pool or sets exhau
     npool = 0;
     flushes++;
     ENVC->tlbi_n = 0; // vm_tlbi below drops every translation
-    memset(st, 0, sizeof st);
+    if (!++st_gen) { /* the generations wrapped: a set may carry any number */
+        memset(st, 0, sizeof st);
+        st_gen = 1;
+    }
     nst = 0;
     memset(chn, 0, sizeof chn);
     memset(mapped, 0, MAPPED_BYTES);
@@ -266,17 +284,19 @@ static void flush_maps(void) { // start over (BAT/SDR1, table pool or sets exhau
 }
 static struct St *store(uint32_t srv, uint32_t seg) { // the set for SR value srv in segment seg (created if missing)
     for (uint32_t i = (srv ^ seg << 24) * 0x9E3779B1u >> 20;; i = (i + 1) & (NST - 1)) {
-        if (st[i].used && st[i].srv == srv && st[i].seg == seg)
+        if (st[i].used == st_gen && st[i].srv == srv && st[i].seg == seg)
             return &st[i];
-        if (st[i].used)
+        if (st[i].used == st_gen)
             continue;
         if (nst == NST / 2) {
             flush_maps();
             return store(srv, seg);
         } // too many sets: start over
-        st[i].used = 1;
+        st[i].used = st_gen;
         st[i].srv = srv;
         st[i].seg = seg;
+        memset(st[i].l2, 0, sizeof st[i].l2);
+        st[i].has[0] = st[i].has[1] = 0;
         nst++;
         return &st[i];
     }
@@ -315,8 +335,11 @@ static void vm_dmap(CPU *c, int flush) {
 }
 static void vm_dsr(CPU *c) { // SRs changed: install the configuration of their values
     slot[cur].used = ++slot_tick; // (the JIT code may have installed it)
-    if (!memcmp(c->sr, slot[cur].sr, sizeof slot[cur].sr))
+    if (!memcmp(c->sr, slot[cur].sr, sizeof slot[cur].sr)) {
+        if (slot[cur].gen == clear_gen)
+            ENVC->vs_ok |= 1u << cur; /* a change of BATs unpublished every slot (jit.c) */
         return;
+    }
     int f = -1;
     for (int s = 0; s < nslot && f < 0; s++)
         if (slot[s].used && !memcmp(slot[s].sr, c->sr, sizeof c->sr))
@@ -331,6 +354,7 @@ static void vm_dsr(CPU *c) { // SRs changed: install the configuration of their 
                 f = s;
         uint64_t fl = flushes;
         ENVC->vs_ok &= ~(1u << f); // its tables change: the VM must not install it meanwhile
+        slot[f].used = ++slot_tick; // a flush in store() below clears what this loop wrote (flush_maps)
         for (int n = 0; n < 16; n++) {
             struct St *s = store(c->sr[n], (uint32_t)n);
             if (flushes != fl)
@@ -345,6 +369,8 @@ static void vm_dsr(CPU *c) { // SRs changed: install the configuration of their 
     slot[f].used = ++slot_tick;
     if (slot[f].gen != clear_gen)
         new_asid();
+    else
+        ENVC->vs_ok |= 1u << f; /* published before with these ASIDs, vs_sr and vs_ttbr: the VM may install it again */
     set_ttbr(c);
 }
 static void drop_pages(CPU *c, const uint32_t *ea, int n) { // remove the EA pages in all sets of this CPU
@@ -463,6 +489,12 @@ static int map_page(int k, uint32_t ea, uint32_t ra,
         return 0; // the same entry again (a slot's missing L2 link): nothing replaced
     return queue_page(s, q) ? 2 : 1;
 }
+static void simd_reg(void *ctx, unsigned n, uint8_t q[16]) { // NEON register n of the stopped vCPU, for jit_restore_vr
+    hv_simd_fp_uchar16_t v;
+    (void)ctx;
+    hv_vcpu_get_simd_fp_reg(vcpu, HV_SIMD_FP_REG_Q0 + n, &v);
+    memcpy(q, &v, 16);
+}
 static int dfault(CPU *c) { // data abort in JIT code: 1 = retry the access, 0 = DSI delivered, -1 = not handled
     uint64_t x[31], elr = sreg(HV_SYS_REG_ELR_EL1), spsr = sreg(HV_SYS_REG_SPSR_EL1);
     for (int i = 0; i < 31; i++)
@@ -482,6 +514,7 @@ static int dfault(CPU *c) { // data abort in JIT code: 1 = retry the access, 0 =
         why = pt_xlate(c, pg[i], st, k - 1, &ra, &wr);
         if (why) {
             jit_restore(c, x, elr);
+            jit_restore_vr(c, elr, simd_reg, NULL);
             if (jit_stats_on) {
                 d_cls[(why >> 27 & 1) << 2 | (unsigned)st << 1 | !!(c->msr & MSR_PR)]++;
                 d_last = pg[i] >> 12;
@@ -530,6 +563,29 @@ static int dfault(CPU *c) { // data abort in JIT code: 1 = retry the access, 0 =
     CK(hv_vcpu_set_reg(vcpu, HV_REG_PC, elr));
     CK(hv_vcpu_set_reg(vcpu, HV_REG_CPSR, spsr));
     return 1;
+}
+
+/* icbi in the interpreter, with a translation: its page into this CPU's tables, as dfault maps a load (icbi translates
+ * as a load). The JIT's icbi finds the page with AT, so the page's next lines stay in JIT code: Apple Service
+ * Diagnostic's flush loop (dcbf, sync, icbi, isync per 32-byte line) over pages no load had touched left the VM on
+ * every line, 3.58 M times in 5 s (b6-c266, u758zzh9e). SRs the interpreter changed that no slot shows yet: nothing. */
+static void vm_icbi_map(CPU *c, uint32_t ea) {
+    uint32_t ra;
+    int wr, k = 1 + !!(c->msr & MSR_PR);
+    if (memcmp(c->sr, slot[cur].sr, sizeof c->sr))
+        return;
+    if (pt_smp_cpus() > 1)
+        mark(ea >> 12 & 0xffff); // before the guest's page table is read, as in dfault
+    if (pt_xlate(c, ea, 0, k - 1, &ra, &wr))
+        return;
+    int m = map_page(k, ea & ~0xFFFu, ra, wr);
+    if (m < 0)
+        vm_dmap(c, 1); // table pool exhausted: start over (a later icbi maps the page)
+    else if (m & 1) {
+        removed();
+        set_ttbr(c);
+        ENVC->tlbi_n = 0;
+    } // a valid entry was replaced (2: queued, the entry trampoline runs the queue)
 }
 
 /* PT_PROF=1 (stand): guest-code PC samples. A ticker thread forces a vCPU exit every ~1 ms while the vCPU is inside
@@ -624,6 +680,33 @@ static int vm_enter(CPU *c, void *code) {
                 exit(3);
             }
         }
+        if (ec == 0x24 && !(esr >> 24 & 1) && vx->exception.physical_address >> 32 == 0 && c->env_mmio) {
+            /* A device access without a syndrome (ISV 0): the 16-byte LDR/STR Q of lvx/stvx (b6-c260), done as two
+             * 8-byte device accesses. The Q register holds the bytes in memory order (lane 0 at the lowest address). */
+            uint64_t pc;
+            hv_vcpu_get_reg(vcpu, HV_REG_PC, &pc);
+            uint32_t in = pc - (uint64_t)jit_delta >= (uint64_t)jit_vm_buf &&
+                                  pc - (uint64_t)jit_delta + 4 <= (uint64_t)jit_vm_buf + jit_vm_size
+                              ? *(uint32_t *)(pc - jit_delta)
+                              : 0;
+            if ((in & 0xff800000u) == 0x3d800000u) { // LDR/STR Qt, [Xn, #imm12]
+                int rt = in & 31, st = !(in >> 22 & 1);
+                uint32_t a = (uint32_t)vx->exception.physical_address;
+                hv_simd_fp_uchar16_t v;
+                uint8_t b[16];
+                CK(hv_vcpu_get_simd_fp_reg(vcpu, HV_SIMD_FP_REG_Q0 + rt, &v));
+                memcpy(b, &v, 16);
+                c->env_mmio(c, a, b, 8, st);
+                c->env_mmio(c, a + 8, b + 8, 8, st);
+                if (!st) {
+                    memcpy(&v, b, 16);
+                    CK(hv_vcpu_set_simd_fp_reg(vcpu, HV_SIMD_FP_REG_Q0 + rt, v));
+                }
+                CK(hv_vcpu_set_reg(vcpu, HV_REG_PC, pc + 4));
+                jit_mmio_n++;
+                continue;
+            }
+        }
         if (ec == 0x24 && esr >> 24 & 1 && vx->exception.physical_address >> 32 == 0 &&
             c->env_mmio) { // device: an IPA without memory
             int n = 1 << (esr >> 22 & 3), st = esr >> 6 & 1, rt = esr >> 16 & 31;
@@ -631,6 +714,7 @@ static int vm_enter(CPU *c, void *code) {
             uint8_t b[8] = {0};
             if (st && rt != 31)
                 hv_vcpu_get_reg(vcpu, HV_REG_X0 + rt, &v);
+            hv_vcpu_get_reg(vcpu, HV_REG_PC, &mmio_pc); /* development: pt_hv_mmio_ppc */
             memcpy(b, &v, n); // bytes as str would store them (little-endian host)
             c->env_mmio(c, (uint32_t)vx->exception.physical_address, b, n, st);
             if (!st && rt != 31) {
@@ -804,6 +888,7 @@ CPU *pt_hv_init(int sys) { // sys: bare metal, DR=1 data through the ARM tables
         jit_dmap = vm_dmap;
         jit_dsr = vm_dsr;
         jit_dtlbie = vm_dtlbie;
+        ppc_icbi_map = vm_icbi_map;
     }
     return (CPU *)(eng + O_ENV);
 }

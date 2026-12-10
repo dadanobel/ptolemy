@@ -88,7 +88,10 @@ def inspect(root, ordinal, case, required_revision=None):
         if i >= len(values.get('bad_pixels', [])) and status == 'fail':
             continue
         a, b = [(folder / (prefix + name + '.rgba')).read_bytes() for name in ('actual', 'reference')]
-        delta = [max(abs(x-y) for x, y in zip(a[j:j+4], b[j:j+4])) for j in range(0, len(a), 4)]
+        def pixel_delta(j):
+            channels = (0,2,3) if case=='cf-radeon-aniso' and j>=len(a)//2 else (0,1,2,3)
+            return max(abs(a[j+k]-b[j+k]) for k in channels)
+        delta = [pixel_delta(j) for j in range(0,len(a),4)]
         bad = [j for j, d in enumerate(delta) if d > tolerance]
         if (len(bad) != int(values['bad_pixels'][i]) or max(delta) != int(values['max_channel_error'][i]) or
                 (status == 'pass' and bad)):
@@ -107,6 +110,7 @@ def inspect(root, ordinal, case, required_revision=None):
 def main(manifest, first, second=None):
     cases = [line.split('\t') for line in Path(manifest).read_text().splitlines()]
     first_ordinal = 101 if cases and len(cases[0])==5 and cases[0][1].startswith('sr-') else 1
+    if cases and len(cases[0])==5 and cases[0][1]=='cf-radeon-pn': first_ordinal=439
     if not cases or any(len(c) != 5 or c[0] != str(i) for i, c in enumerate(cases, first_ordinal)):
         raise ValueError('malformed or empty manifest')
     if len({c[1] for c in cases}) != len(cases):

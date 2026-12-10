@@ -22,6 +22,9 @@ int ant_gpu(const char *id, const char *directory, AntWork *work);
 int ant_vmx(const char *id, AntWork *work);
 int ant_ppc_state(void);
 int ant_has_vmx(void);
+int ant_media422(void);
+void ant_vmx_pack422(const unsigned char *y, const unsigned char *u, const unsigned char *v,
+                     unsigned char *out, unsigned width, unsigned uyvy);
 int ant_panorama(const char *id,const char *directory,int live);
 int ant_window(const char *id, const char *directory);
 int ant_image(const char *directory, const char *name, const unsigned char *rgba, int w, int h);

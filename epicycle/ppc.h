@@ -69,7 +69,7 @@ typedef struct CPU {
     uint64_t crtab[16]; // CR nibble -> field value (for mtcrf in the JIT)
     uint64_t tb_a, tb_m; // TB in the VM: tb = tb_a + (CNTVCT * tb_m) >> 32 (mftb without an exit); tb_m = 0: none
     uint64_t dec_tbw;
-    uint32_t dec_w, dec_pad; // DEC in the VM: dec = dec_w - (TB - dec_tbw)
+    uint32_t dec_w, jit_dec_value; // DEC in the VM: dec = dec_w - (TB - dec_tbw)
     uint64_t ttbr[3]; // VM: TTBR0 per mode (real, DR PR=0, DR PR=1); rfi/sc in the JIT switch the mode themselves
     uint32_t icbi_lea, // icbi: EA page of the previous one (| DR << 1 | 1); the same page again: the JIT does nothing
             reserve_val; // the word lwarx read: with a second CPU, stwcx. stores only over it (in place of a pad)
@@ -86,6 +86,7 @@ typedef struct CPU {
     int sys; // 0: Linux stand; else sc, traps, illegal instructions are PPC exceptions: 1: stand bare metal (`b .` ends), 2: machine (firmware.c)
     uint32_t
             xgen; // bumped on a BAT/SDR1 (or machine state) change: the JIT and the host mappings are flushed completely
+    uint32_t bgen; // bumped on a BAT change: the JIT flushes only if an SR value in use met other BATs (bat_meet)
     uint32_t srgen; // bumped on an SR change: the JIT switches the segment (code and mappings of other SRs are kept)
     uint32_t tlbie_n,
             tlbie_ea[512]; // tlbie since the last JIT entry: the JIT drops these pages (more than 512: flush all)
@@ -174,10 +175,14 @@ enum {
 };
 static inline int ppc_has_vec(const CPU *c) {
     unsigned p = c->spr[287] >> 16;
-    return p == 0x000c || p == 0x8003 || c->is970;
+    return p == 0x000c || p == 0x8001 || p == 0x8003 || c->is970;
 }
+/* The 745x family as this engine models it: the 7447A (0x8003) and the 7455 (0x8001), which Mac OS 9's nanokernel
+ * knows where it does not know the 7447A. ponytail: the 7455's L3 is modelled as switched off (L3CR reads 0, as on
+ * the 7447A, which has none); give L3CR storage if a guest refuses to run without an L3. */
 static inline int ppc_7447a(const CPU *c) {
-    return c->spr[287] >> 16 == 0x8003;
+    unsigned p = c->spr[287] >> 16;
+    return p == 0x8003 || p == 0x8001;
 }
 enum {
     HID0_STEN = 0x01000000u,
@@ -277,6 +282,7 @@ static inline void xer_set(CPU *c, uint32_t x) {
 
 int interp_step(CPU *c); // one instruction; 0 = ok, otherwise a stop code
 void ppc_exception(CPU *c, uint32_t vec, uint32_t srr0, uint32_t srr1_bits); // deliver a PPC exception
+uint32_t ppc_timer_spr(CPU *c, int spr, int write, uint32_t value);
 void ppc_irq(CPU *c); // check and deliver interrupts (external, DEC), honouring MSR.POW
 /* Host address of [ra, ra+n), or NULL (device). For a store (st) also NULL in a read-only region: a ROM store must go
  * through env_mmio (ignored by the board), just like a stage-2 HVF fault. */
@@ -299,6 +305,7 @@ static inline uint8_t *pmem_write(CPU *c, uint32_t ra, uint32_t n) {
 // mmu.c: 750 address translation and memory access through it (1 = exception delivered)
 uint32_t pt_xlate(CPU *c, uint32_t ea, int acc, int pr, uint32_t *ra, int *wr);
 void ppc_mmu_fault(CPU *, uint32_t ea, int access, uint32_t reason);
+extern void (*ppc_icbi_map)(CPU *, uint32_t ea); // hvf.c: the page of an icbi with a translation into its tables
 int ppc_st_cond(CPU *c, uint32_t ea, uint32_t expect, uint32_t v);
 void ppc_tlb_load(CPU *, uint32_t ea, int instruction);
 void ppc_tlb_invalidate(CPU *, uint32_t ea);
@@ -306,6 +313,8 @@ int ppc_external(CPU *, uint32_t ea, int store, uint32_t *value);
 int ppc_ld(CPU *c, uint32_t ea, int n, uint64_t *v);
 int ppc_st(CPU *c, uint32_t ea, int n, uint64_t v);
 int ppc_ifetch(CPU *c, uint32_t pc, uint32_t *in);
+int ppc_peek_insn32(CPU *c, uint32_t ea, uint32_t *word); // 0 = readable, no guest state change
+int ppc_idle_task_sc(CPU *c, uint32_t pc); // Mac OS 9's nanokernel idle task calls the CPU plug-in at this sc
 // interp970.c / mmu970.c: the PPC970 (is970)
 enum {
     PVR_970MP = 0x00440100u
@@ -379,6 +388,8 @@ extern void (*jit_dtlbie)(CPU *c, const uint32_t *ea,
                           int n); // tlbie: drop the EA pages in all segments; NULL: flush all
 int jit_restore(CPU *c, const uint64_t *x,
                 uint64_t pc); // PPC state before the instruction at host PC, from x0..x30; 0: not JIT code
+void jit_restore_vr(CPU *c, uint64_t pc, void (*get)(void *ctx, unsigned n, uint8_t q[16]),
+                    void *ctx); // after jit_restore: VRs a block keeps in NEON registers
 uint32_t jit_mem_ea(uint32_t in, const uint64_t *x, int *n, int *st); // a JIT-code guest access: EA, size, store
 extern void *jit_fault_exit; // Linux: where the thread resumes after a DSI from JIT code
 extern unsigned long jit_mmio_n; // device accesses from JIT code (for the PT_CHECK comparison)

@@ -37,7 +37,7 @@ static int external(uint32_t a) {
     /* Only these shader-storage writes have implemented pure semantics here.
      * Other registers require explicit coordinator dispatch; an unknown port
      * must never become a successful no-op merely because it lies in 3D space. */
-    return !(a == 0x2200 || a == 0x2208 || a == 0x22d0 || a == 0x22d8 || a == 0x22dc || a == 0x4600 || a == 0x4604 ||
+    return !(a == 0x2200 || a == 0x2204 || a == 0x2208 || a == 0x22d0 || a == 0x22d8 || a == 0x22dc || a == 0x4600 || a == 0x4604 ||
              a == 0x4608 || (a >= 0x4610 && a <= 0x461c) || (a >= 0x4620 && a < 0x46a0) ||
              (a >= 0x46c0 && a < 0x4ac0) || (a >= 0x4c00 && a < 0x4e00));
 }
@@ -52,7 +52,9 @@ OpticsStateResult optics_r300_write(OpticsR300State *s, uint32_t a, uint32_t v) 
             return OPTICS_STATE_RANGE;
         s->upload = v * 4;
         s->upload_valid = 1;
-    } else if (a == 0x2208) {
+    } else if (a == 0x2208 || a == 0x2204) { /* VAP_PVS_VECTOR_DATA_REG_128 and VAP_PVS_VECTOR_DATA_REG: both fill the
+        * next dword at the index; Panther's ATIRadeon9700 uploads its programs and constants through 0x2204 (u515: without
+        * it its window-composition draws ran on zero constants, w = 0, NaN positions, the windows garbled) */
         if (!s->upload_valid)
             return OPTICS_STATE_UNKNOWN;
         if (s->upload >= PVS_WORDS)

@@ -2,6 +2,7 @@
 #include "pt_agent.h"
 #include "pt_sha256.h"
 #include <assert.h>
+#include <sys/xattr.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <pthread.h>
@@ -11,6 +12,7 @@
 #include <string.h>
 #include <dirent.h>
 static char directory[100], path[108];
+static unsigned words; /* of the last request to the guest */
 static uint32_t u32(const uint8_t *p) {
     return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
 }
@@ -60,6 +62,8 @@ static unsigned pull(PtAgent *a, uint32_t t) {
         int rc = pt_agent_pull(a, t, b, sizeof b, &id, &n, &ms);
         if (!rc) {
             assert(n >= 8 && memmem(b, n, "/Ptolemy/files", 14));
+            words = u32(b);
+            assert(words == 2 || (words == 3 && !memcmp(b + n - 9, "\0\0\0\5forks", 9)));
             return id;
         }
         assert(rc == PTA_AGAIN);
@@ -89,7 +93,7 @@ int main(void) {
         c = (Client){0, (int)cancel};
         pthread_create(&thread, NULL, client, &c);
         unsigned id = pull(a, token);
-        assert(pt_agent_export_begin(a, token, id + 1, 5) == PTA_DENIED);
+        assert(words == 2 && pt_agent_export_begin(a, token, id + 1, 5) == PTA_DENIED);
         assert(!pt_agent_export_begin(a, token, id, 5));
         assert(!pt_agent_export_chunk(a, token, id, 0, "hello", 5));
         if (cancel) {
@@ -120,6 +124,39 @@ int main(void) {
         fclose(in);
         unlink(f);
     }
+    /* A guest that takes a file with its forks is asked to send one so, and what it sends is taken so. */
+    int rc = PTA_BUSY;
+    assert(!pt_agent_unregister(a, token));
+    for (unsigned i = 0; i < 2000 && rc == PTA_BUSY; i++) { /* the cancelled export above is still being put away */
+        usleep(1000);
+        rc = pt_agent_register_caps(a, PTA_VERSION, PTA_CAP_EXPORT | PTA_CAP_FORKS, &token);
+    }
+    assert(!rc);
+    c = (Client){0, 0};
+    pthread_create(&thread, NULL, client, &c);
+    unsigned id = pull(a, token);
+    uint8_t stream[PTA_FORKS_HEAD + 5] = "TEXTttxt", sha[32], info[32];
+    PtSha256 h;
+    rc = PTA_AGAIN;
+    memcpy(stream + PTA_FORKS_HEAD, "hello", 5);
+    pt_sha256_init(&h);
+    pt_sha256_update(&h, stream, sizeof stream);
+    pt_sha256_final(&h, sha);
+    assert(words == 3 && pt_agent_export_begin(a, token, id, PTA_FORKS_HEAD - 1) == PTA_INVALID);
+    assert(!pt_agent_export_begin(a, token, id, sizeof stream));
+    assert(!pt_agent_export_chunk(a, token, id, 0, stream, sizeof stream));
+    for (unsigned i = 0; i < 2000 && rc == PTA_AGAIN; i++) {
+        rc = pt_agent_export_commit(a, token, id, sha);
+        usleep(1000);
+    }
+    assert(!rc && !pt_agent_finish(a, token, id, 0));
+    pthread_join(thread, NULL);
+    char f[128];
+    snprintf(f, sizeof f, "%s/export", directory);
+    FILE *in = fopen(f, "rb");
+    assert(!c.status && in && fread(sha, 1, 6, in) == 5 && !memcmp(sha, "hello", 5) && !fclose(in));
+    assert(getxattr(f, XATTR_FINDERINFO_NAME, info, 32, 0, 0) == 32 && !memcmp(info, stream, 32));
+    unlink(f);
     usleep(50000);
     pt_agent_close(a);
     DIR *d = opendir(directory);

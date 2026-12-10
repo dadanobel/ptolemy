@@ -1,0 +1,154 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* Leopard's cross-fade at login on the Radeon 9000, from the guest's own state to the pixel it makes: the registers
+ * of the draw the frontend refused in u593 and the TCL vectors loaded by then go through optics_r200_translate and
+ * the draw builder, and the pixel program runs on the reference evaluator. Two combiner stages: R0 = diffuse x
+ * texture 0, then LERP - texture 1 + (R0 - texture 1) x TFACTOR, with TFACTOR 55555555h a third of the way. */
+#include "r200.h"
+#include "draw.h"
+#include "foundation/shader_ir.h"
+#include <assert.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
+/* u593, reg-D.log, the first refused draw: the registers of the draw as OPTICS_REG_LOG has them, and the TCL
+ * vectors (index, four words) the driver had loaded by then. */
+static const uint32_t fade_reg[][2] = {
+        {0x1c14, 0x00000500}, {0x1c18, 0x08000000}, {0x1c2c, 0x40000000}, {0x1c34, 0xffffffff}, {0x1c38, 0x00003030},
+        {0x1c3c, 0x00001801}, {0x1c40, 0x0058c000}, {0x1c44, 0x00560081}, {0x1c48, 0x000900c0}, {0x1c4c, 0x1800aadf},
+        {0x1c50, 0x0550000a}, {0x1c54, 0x11000000}, {0x1c58, 0x000000c6}, {0x1c5c, 0x005a6000}, {0x1c6c, 0x11000000},
+        {0x1c70, 0x010000c6}, {0x1c74, 0x005de000}, {0x1c80, 0x55555555}, {0x1ccc, 0xffffffff}, {0x1cd0, 0xffffffff},
+        {0x1cd8, 0x00170000}, {0x1cdc, 0x0056003f}, {0x1d04, 0x003f003f}, {0x1d08, 0x000000e0}, {0x1d0c, 0x003f003f},
+        {0x1d10, 0x000000e0}, {0x1d7c, 0xff000000}, {0x1d84, 0xffffffff}, {0x1d98, 0x42820000}, {0x1d9c, 0x42820000},
+        {0x1da0, 0xc22e0000}, {0x1da4, 0x422e0000}, {0x1da8, 0x3f000000}, {0x1dac, 0x3f000000}, {0x1db8, 0x00000010},
+        {0x2080, 0x00240001}, {0x2084, 0x00040fed}, {0x2088, 0x00001803}, {0x208c, 0x00000024}, {0x2090, 0x00001803},
+        {0x2094, 0x00000024}, {0x20b0, 0x0000143f}, {0x20c0, 0x00008004}, {0x20c4, 0x09010904}, {0x20c8, 0x1882e280},
+        {0x20cc, 0x1882e290}, {0x20d0, 0x09020902}, {0x20d4, 0x1882e294}, {0x20d8, 0x1882e29c}, {0x210c, 0x00ffffff},
+        {0x2140, 0x00000002}, {0x2150, 0x82040003}, {0x2154, 0x27010601}, {0x2180, 0x00015555}, {0x2200, 0x000100a4},
+        {0x2204, 0x3f800000}, {0x2208, 0x00010100}, {0x2230, 0x13100d0a}, {0x2234, 0x120f0c09}, {0x2238, 0x110e0b08},
+        {0x223c, 0x03020100}, {0x2240, 0x00000504}, {0x2250, 0x00000001}, {0x2258, 0x00000302}, {0x225c, 0x09080706},
+        {0x2260, 0x00000b0a}, {0x2268, 0x00007140}, {0x226c, 0x30003000}, {0x22b4, 0x00000010}, {0x22c0, 0x10000000},
+        {0x22c4, 0x00010000}, {0x2c08, 0x000b0400}, {0x2c28, 0x000b0400}, {0x2f00, 0x00000144}, {0x2f04, 0x00011000},
+        {0x2f08, 0x00000144}, {0x2f0c, 0x00011000}, {0x2f10, 0x3000214c}, {0x2f14, 0x00011001}, {0x2f18, 0x3000214c},
+        {0x2f1c, 0x00011001}, {0x321c, 0x27210000}, {0x3220, 0x27210000}, {0x3254, 0x00000005}, {0x3258, 0x00000300},
+        {0x325c, 0x00000005},
+};
+static const uint32_t fade_vector[][5] = {
+        {0x0, 0x3f800000, 0x00000000, 0x00000000, 0x00000000},  {0x1, 0x00000000, 0x3f800000, 0x00000000, 0x00000000},
+        {0x2, 0x00000000, 0x00000000, 0x3f800000, 0x00000000},  {0x3, 0x00000000, 0x00000000, 0x00000000, 0x3f800000},
+        {0x4, 0x3f800000, 0x00000000, 0x00000000, 0x00000000},  {0x5, 0x00000000, 0x3f800000, 0x00000000, 0x00000000},
+        {0x6, 0x00000000, 0x00000000, 0x3f800000, 0x00000000},  {0x7, 0x00000000, 0x00000000, 0x00000000, 0x3f800000},
+        {0xc, 0x3f800000, 0x00000000, 0x00000000, 0x00000000},  {0xd, 0x00000000, 0x3f800000, 0x00000000, 0x00000000},
+        {0xe, 0x00000000, 0x00000000, 0x3f800000, 0x00000000},  {0xf, 0x00000000, 0x00000000, 0x00000000, 0x3f800000},
+        {0x10, 0x3f800000, 0x00000000, 0x00000000, 0x00000000}, {0x11, 0x00000000, 0x3f800000, 0x00000000, 0x00000000},
+        {0x12, 0x00000000, 0x00000000, 0x3f800000, 0x00000000}, {0x13, 0x00000000, 0x00000000, 0x00000000, 0x3f800000},
+        {0x18, 0x3f800000, 0x00000000, 0x00000000, 0x00000000}, {0x19, 0x00000000, 0x3f800000, 0x00000000, 0x00000000},
+        {0x1a, 0x00000000, 0x00000000, 0x3f800000, 0x00000000}, {0x1b, 0x00000000, 0x00000000, 0x00000000, 0x3f800000},
+        {0x1c, 0x3f800000, 0x00000000, 0x00000000, 0x00000000}, {0x1d, 0x00000000, 0x3f800000, 0x00000000, 0x00000000},
+        {0x1e, 0x00000000, 0x00000000, 0x3f800000, 0x00000000}, {0x1f, 0x00000000, 0x00000000, 0x00000000, 0x3f800000},
+        {0x5c, 0x3e4ccccd, 0x3e4ccccd, 0x3e4ccccd, 0x3f800000}, {0x5e, 0x00000000, 0x00000000, 0xbf800000, 0x00000000},
+        {0x66, 0x3eaaaaab, 0x3e2aaaab, 0x3e800000, 0x3e800000}, {0x80, 0x3f800000, 0x00000000, 0x00000000, 0x00000000},
+        {0x81, 0x00000000, 0x3f800000, 0x00000000, 0x00000000}, {0x82, 0x00000000, 0x00000000, 0x3f800000, 0x00000000},
+        {0x83, 0x00000000, 0x00000000, 0x00000000, 0x3f800000}, {0x84, 0x3f800000, 0x00000000, 0x00000000, 0x00000000},
+        {0x85, 0x00000000, 0x3f800000, 0x00000000, 0x00000000}, {0x86, 0x00000000, 0x00000000, 0x3f800000, 0x00000000},
+        {0x87, 0x00000000, 0x00000000, 0x00000000, 0x3f800000}, {0x88, 0x3f800000, 0x00000000, 0x00000000, 0x00000000},
+        {0x89, 0x00000000, 0x3f800000, 0x00000000, 0x00000000}, {0x8a, 0x00000000, 0x00000000, 0x3f800000, 0x00000000},
+        {0x8b, 0x00000000, 0x00000000, 0x00000000, 0x3f800000}, {0x8c, 0x3f800000, 0x00000000, 0x00000000, 0x00000000},
+        {0x8d, 0x00000000, 0x3f800000, 0x00000000, 0x00000000}, {0x8e, 0x00000000, 0x00000000, 0x3f800000, 0x00000000},
+        {0x8f, 0x00000000, 0x00000000, 0x00000000, 0x3f800000}, {0x90, 0x3f800000, 0x00000000, 0x00000000, 0x00000000},
+        {0x91, 0x00000000, 0x3f800000, 0x00000000, 0x00000000}, {0x92, 0x00000000, 0x00000000, 0x3f800000, 0x00000000},
+        {0x93, 0x00000000, 0x00000000, 0x00000000, 0x3f800000}, {0x94, 0x3f800000, 0x00000000, 0x00000000, 0x00000000},
+        {0x95, 0x00000000, 0x3f800000, 0x00000000, 0x00000000}, {0x96, 0x00000000, 0x00000000, 0x3f800000, 0x00000000},
+        {0x97, 0x00000000, 0x00000000, 0x00000000, 0x3f800000}, {0xa0, 0x3c7c0fc1, 0x00000000, 0x00000000, 0xc189999a},
+        {0xa1, 0x00000000, 0x3cbc5264, 0x00000000, 0xbf800000}, {0xa2, 0x00000000, 0x00000000, 0xbf800000, 0x00000000},
+        {0xa3, 0x00000000, 0x00000000, 0x00000000, 0x3f800000}, {0xa4, 0x3f800000, 0x00000000, 0x00000000, 0x00000000},
+        {0xa5, 0x00000000, 0x3f800000, 0x00000000, 0x00000000}, {0xa6, 0x00000000, 0x00000000, 0x3f800000, 0x00000000},
+        {0xa7, 0x00000000, 0x00000000, 0x00000000, 0x3f800000}, {0xa8, 0x3f800000, 0x80000000, 0x00000000, 0x00000000},
+        {0xa9, 0x00000000, 0xbf800000, 0x00000000, 0x44670000}, {0xaa, 0x00000000, 0x80000000, 0x3f800000, 0x00000000},
+        {0xab, 0x00000000, 0x80000000, 0x00000000, 0x3f800000}, {0xb0, 0x00000000, 0x00000000, 0x00000000, 0x3f800000},
+        {0xb1, 0x3e4ccccd, 0x3e4ccccd, 0x3e4ccccd, 0x3f800000}, {0xb2, 0x3f4ccccd, 0x3f4ccccd, 0x3f4ccccd, 0x3f800000},
+        {0xb3, 0x00000000, 0x00000000, 0x00000000, 0x3f800000}, {0xb4, 0x00000000, 0x00000000, 0x00000000, 0x3f800000},
+        {0xb5, 0x3e4ccccd, 0x3e4ccccd, 0x3e4ccccd, 0x3f800000}, {0xb6, 0x3f4ccccd, 0x3f4ccccd, 0x3f4ccccd, 0x3f800000},
+        {0xb7, 0x00000000, 0x00000000, 0x00000000, 0x3f800000},
+};
+static bool texel(void *ctx, unsigned unit, unsigned op, const float coord[4], float out[4]) {
+    const float(*sample)[4] = ctx;
+    (void)op;
+    (void)coord;
+    assert(unit < 2);
+    memcpy(out, sample[unit], 4 * sizeof(float));
+    return true;
+}
+static int zeros(void *ctx, uint64_t gpu, void *out, size_t n) {
+    (void)ctx;
+    (void)gpu;
+    memset(out, 0, n);
+    return 1;
+}
+int main(void) {
+    static uint32_t reg[0x10000 / 4];
+    OpticsR200 *r = optics_r200_create();
+    assert(r);
+    for (unsigned i = 0; i < sizeof fade_vector / sizeof fade_vector[0]; i++) {
+        optics_r200_write(r, 0x2200, fade_vector[i][0] | 1u << 16);
+        for (unsigned k = 1; k < 5; k++)
+            optics_r200_write(r, 0x2204, fade_vector[i][k]);
+    }
+    for (unsigned i = 0; i < sizeof fade_reg / sizeof fade_reg[0]; i++)
+        reg[fade_reg[i][0] / 4] = fade_reg[i][1];
+    assert(reg[0x1c38 / 4] == 0x3030 && reg[0x2f10 / 4] == 0x3000214c && reg[0x1c80 / 4] == 0x55555555);
+
+    OpticsAos aos = {0}; /* the arrays' sizes from the draw's state, zeros behind them */
+    aos.count = reg[0x20c0 / 4] & 31;
+    for (unsigned k = 0; k < aos.count && k < 16; k++) {
+        uint32_t h = reg[(0x20c4 + 12 * (k / 2)) / 4] >> (16 * (k & 1));
+        aos.array[k].components = h & 0x7f;
+        aos.array[k].stride = h >> 8 & 0x7f;
+        aos.array[k].offset = 0x10000000u + 0x100000u * k;
+    }
+    const uint32_t payload[1] = {4 | 2u << 4 | 3u << 16};
+    const float diffuse[4] = {0.5f, 1, 0.125f, 0.75f};
+    float tex[2][4] = {{0.875f, 0.25f, 0.75f, 0.5f}, {0.125f, 0.75f, 0.5f, 0.25f}};
+    /* the weight as the guest set it, the two ends, and one that differs in every channel (ARGB) */
+    const uint32_t factor[] = {0x55555555, 0, 0xffffffff, 0x40b07f20};
+    for (unsigned k = 0; k < sizeof factor / sizeof factor[0]; k++) {
+        const uint32_t *r3;
+        const struct OpticsR300State *st;
+        const char *why = "";
+        OpticsDraw d;
+        reg[0x1c80 / 4] = factor[k];
+        if (!optics_r200_translate(r, reg, 0x34, &r3, &st, &why)) {
+            printf("FAIL: the draw is refused: %s\n", why);
+            optics_r200_destroy(r);
+            return 1;
+        }
+        assert(optics_draw_build(&d, r3, st, 0x34, payload, 1, &aos, zeros, NULL, &why));
+        static PtR2ShaderIO io;
+        memset(&io, 0, sizeof io);
+        memcpy(io.input[0], diffuse, sizeof diffuse);
+        memcpy(io.constant, d.us_constant, sizeof d.us_constant);
+        assert(pt_r2_shader_run(d.us, &d.fi, &io, texel, tex, NULL) == PT_R2_SHADER_OK);
+        for (unsigned c = 0; c < 4; c++) {
+            float weight = (factor[k] >> ((c == 3 ? 3u : 2u - c) * 8) & 255) / 255.0f;
+            float first = diffuse[c] * tex[0][c], second = tex[1][c], expected = second + (first - second) * weight;
+            assert(fabsf(io.output[0][c] - expected) < 0.00001f);
+            if (factor[k] == 0)
+                assert(fabsf(io.output[0][c] - second) < 0.00001f); /* the picture faded to */
+            if (factor[k] == 0xffffffff)
+                assert(fabsf(io.output[0][c] - first) < 0.00001f); /* the picture faded from */
+        }
+        optics_draw_free(&d);
+    }
+    { /* an alpha LERP beside a DOT3 that writes alpha itself is two answers for one channel: still refused */
+        const uint32_t *r3;
+        const struct OpticsR300State *st;
+        const char *why = "";
+        reg[0x2f10 / 4] = 0x4000214c;
+        reg[0x2f1c / 4] |= 1u << 20;
+        assert(!optics_r200_translate(r, reg, 0x34, &r3, &st, &why) && strstr(why, "combiner operation"));
+    }
+    optics_r200_destroy(r);
+    puts("PASS: R200 cross-fade of Leopard's login (u593): LERP of two textures by TFACTOR, from the guest's registers "
+         "to the pixel");
+    return 0;
+}

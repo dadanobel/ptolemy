@@ -3,9 +3,11 @@
 """The launcher art, regenerated with python3 launcher-art.py (in assets/; numpy + Pillow). Original procedural
 textures, no source images: launcher-fur.jpg (tiger-like fur), launcher-leopard.jpg (leopard-like fur), launcher-metal.jpg
 (brushed metal); mark-glass.png is
-mark-transparent-1024.png turned into translucent dark glass with a light rim; tile-tiger.png and tile-leopard.png are
-the list's tiles (tiles() below)."""
+mark-transparent-1024.png turned into translucent dark glass with a light rim; launcher-jaguar.jpg (jaguar-like fur),
+launcher-panther.jpg (black panther fur) and launcher-platinum.jpg (light grey pinstripes, the Mac OS 9 look); tile-*.png
+are the list's tiles (tiles() below)."""
 
+import os
 import sys
 
 import numpy as np
@@ -29,14 +31,21 @@ def tiles():
     shade = np.clip(1.08 - 0.55 * np.hypot(xx / n - 0.42, yy / n - 0.36), 0.55, 1.1)[..., None]  # light from above left
     groove = np.clip(rounded(bezel - 2.5, radius - bezel + 2.5) - inner, 0, 1)[..., None]  # the dark seam inside the bezel
     gloss = (np.clip(1 - yy / (n * 0.46), 0, 1) ** 1.6 * 0.20 * inner)[..., None]  # a sheet of light over the upper half
-    for fur, name, crop in (
-        ('launcher-fur.jpg', 'tile-tiger.png', (330, 150, 830, 650)),
-        ('launcher-leopard.jpg', 'tile-leopard.png', (300, 200, 720, 620)),
+    for fur, name, crop, tint in (
+        ('launcher-fur.jpg', 'tile-tiger.png', (330, 150, 830, 650), (1, 1, 1)),
+        ('launcher-leopard.jpg', 'tile-leopard.png', (300, 200, 720, 620), (1, 1, 1)),
+        ('launcher-jaguar.jpg', 'tile-jaguar.png', (300, 180, 760, 640), (0.52, 0.76, 1.18)),  # Aqua-blue bezel
+        ('launcher-panther.jpg', 'tile-panther.png', (300, 200, 720, 620), (1, 1, 1)),
+        ('launcher-platinum.jpg', 'tile-os9.png', (300, 200, 720, 620), (1, 1, 1)),
     ):
+        if not os.path.exists(fur):
+            continue
         f = np.asarray(Image.open(fur).convert('RGB').crop(crop).resize((n, n), Image.LANCZOS), np.float32) / 255
-        rgb = rim * (1 - inner[..., None]) + f * shade * inner[..., None]
+        rgb = rim * np.array(tint) * (1 - inner[..., None]) + f * shade * inner[..., None]
         rgb = rgb * (1 - groove * 0.75) + gloss
-        Image.fromarray((np.dstack([np.clip(rgb, 0, 1), outer]) * 255).astype(np.uint8)).save(name)
+        tile = Image.fromarray((np.dstack([np.clip(rgb, 0, 1), outer]) * 255).astype(np.uint8))
+        tile.save(name)
+
 
 
 if sys.argv[1:] == ['tiles']:
@@ -181,4 +190,42 @@ col = col * (1 - ink) + dark * ink
 Image.fromarray((np.clip(col.transpose(1, 2, 0), 0, 1) * 255).astype(np.uint8)).filter(
     ImageFilter.GaussianBlur(0.5)
 ).save('launcher-leopard.jpg', quality=86)
+
+
+def save(col, name):
+    Image.fromarray((np.clip(col.transpose(1, 2, 0), 0, 1) * 255).astype(np.uint8)).filter(
+        ImageFilter.GaussianBlur(0.5)
+    ).save(name, quality=86)
+
+
+# black-panther-like fur (the Panther look): near-black with a warm sheen, the leopard's rosettes faintly darker
+sheen = 0.75 + 0.55 * noise(160, 51)
+black = np.array([0.105, 0.095, 0.088])[:, None, None] * sheen * (0.80 + 0.30 * fib + 0.05 * fine)
+save(black * (1 - 0.45 * np.maximum(ring, spot)[None]), 'launcher-panther.jpg')
+# jaguar-like fur (the Jaguar look): deeper gold, larger and heavier rosettes, most with one or two dots inside
+g, gy, gx, cx, cy = jitter(86, 41)
+R = g.uniform(25, 35, (gy, gx)).astype(np.float32)
+rot = g.uniform(0, 6.3, (gy, gx)).astype(np.float32)
+lobes = g.integers(4, 7, (gy, gx)).astype(np.float32)
+dots = g.integers(0, 3, (gy, gx)).astype(np.float32)
+d, dx, dy, (r, ro, lo, nd) = nearest(86, cx, cy, xw, yw, R, rot, lobes, dots)
+ring = np.clip((7.0 + 2.6 * noise(40, 43) - np.abs(d - r)) / 1.4, 0, 1) * np.clip(
+    (np.cos(lo * (np.arctan2(dy, dx) + ro)) + 0.9) * 2.0, 0, 1
+)
+dot = np.zeros_like(d)
+for i, (ox, oy) in enumerate(((-0.22, -0.12), (0.20, 0.20))):
+    dot = np.maximum(dot, np.clip((3.8 - np.hypot(dx - ox * r, dy - oy * r)) / 1.2, 0, 1) * (nd > i))
+centre = np.clip((r * 0.80 - d) / 3, 0, 1)
+gold = np.array([0.74, 0.36, 0.09])[:, None, None] * (0.80 + 0.30 * noise(200, 44)) * (0.82 + 0.26 * fib + 0.05 * fine)
+col = gold * (1 - centre[None] * 0.40) + np.array([0.66, 0.34, 0.08])[:, None, None] * centre[None] * 0.40
+ink = np.maximum(ring, dot)[None]
+save(col * (1 - ink) + dark * ink, 'launcher-jaguar.jpg')
+# Mac OS 9's Platinum manner: light grey body under a pinstriped band with a square box at its left, a bevelled edge
+band = (y >= 230) & (y < 330)
+stripes = band & (y.astype(int) % 12 < 6)
+box = (x >= 330) & (x < 400) & (y >= 245) & (y < 315)
+boxedge = box & ~((x >= 336) & (x < 394) & (y >= 251) & (y < 309))
+plat = 0.80 + 0.06 * (1 - y / H) + 0.08 * stripes - 0.05 * band + 0.10 * box - 0.30 * boxedge
+plat = plat - 0.22 * ((y >= 330) & (y < 334)) + 0.12 * ((y >= 334) & (y < 338))
+save(plat[None] * np.array([0.98, 0.98, 1.0])[:, None, None], 'launcher-platinum.jpg')
 tiles()

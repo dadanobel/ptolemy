@@ -125,15 +125,18 @@ variable CONSOLE-OUT-list
 
 : install-console    ( -- )
   
-  \ create screen alias
+  \ create screen alias - unless one is set (the Radeon's, drivers/pci.c: beside a Voodoo5 the first display is the
+  \ Voodoo's; "screen" find-package looked in /packages and always took the first display)
   " /aliases" find-package if
     >r
-    " screen" find-package if drop else
-      \ bad (or missing) screen alias
+    " screen" r@ get-package-property if
+      \ missing screen alias
       0 " display" iterate-device-type ?dup if
         ( display-ph R: alias-ph )
         get-package-path encode-string " screen" r@ (property)
       then
+    else
+      2drop
     then
     r> drop
   then

@@ -43,6 +43,8 @@ static CPU setup(const FpVector *v) {
     memcpy(&c.fpr[2], &v->a, 8);
     memcpy(&c.fpr[3], &v->b, 8);
     memcpy(&c.fpr[4], &v->c, 8);
+    for (unsigned n = 0; n < 16; n++)
+        c.crtab[n] = cr_make(n >> 3 & 1, n >> 2 & 1, n >> 1 & 1, n & 1);
     cr_set_field(&c, 1, 0);
     return c;
 }
@@ -112,7 +114,7 @@ static unsigned run_jit(const int mode[5], unsigned *jit, unsigned *fr, int quie
         c.jit_exit = 0;
         ((void (*)(CPU *))(void *)code)(&c);
         if (r || c.jit_exit == X_INTERP) {
-            if (memcmp(c.fpr, before.fpr, sizeof c.fpr) || c.fpscr != before.fpscr) {
+            if (memcmp(c.fpr, before.fpr, sizeof c.fpr) || memcmp(c.cr, before.cr, sizeof c.cr) || c.fpscr != before.fpscr) {
                 fprintf(stderr, "JIT hand-over changed state in=%08x\n", v->in);
                 bad++;
                 continue;

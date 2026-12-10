@@ -726,6 +726,10 @@ int rtl8139_config_cb(const pci_config_t *config)
 	 * that these buggy drivers work under emulation. */
 	if (is_apple()) {
 		ob_pci_enable_bus_master(config);
+		/* Ptolemy: the machine's only Ethernet, so mark it built-in as Apple's firmware marks its own. Mac OS X's
+		 * networking makes an interface primary (IOPrimaryInterface, IOBuiltin) from this property; Time Machine
+		 * refuses to start without a built-in interface ("The built-in network interface could not be found"). */
+		set_property(get_cur_dev(), "built-in", "", 0);
 	}
 #endif
 
@@ -759,6 +763,10 @@ int sungem_config_cb (const pci_config_t *config)
 	set_property(ph, "local-mac-address", (char *)mac, 6);
 	
 	ob_pci_unmap(virt, 0x8000);
+
+	/* Ptolemy fork: the built-in Ethernet's alias, as Apple's firmware has it. Apple Hardware Test finds the
+	 * UniNorth cell by it ("enet" -> assigned-addresses, local-mac-address). */
+	set_property(find_dev("/aliases"), "enet", config->path, strlen(config->path) + 1);
 	return 0;
 }
 
@@ -1013,10 +1021,30 @@ int vga_config_cb (const pci_config_t *config)
             setup_video();
 
 #ifdef CONFIG_PPC
-            /* Owned linear boot display; the host exposes Radeon 9700. */
-            if (pci_config_read16(config->dev, PCI_VENDOR_ID) == 0x1002 &&
-                pci_config_read16(config->dev, PCI_DEVICE_ID) == 0x4e44) {
+            /* Owned linear boot display; the host exposes Radeon 9700. config->dev lacks PCI_ADDR's enable bit (it is
+             * masked to 24 bits for the encoded addresses), so the IDs are read through PCI_ADDR: through config->dev
+             * they came back 0xffff and the node ran the VGA FCode (u559). */
+            pci_addr id_dev = PCI_ADDR(PCI_BUS(config->dev), PCI_DEV(config->dev), PCI_FN(config->dev));
+            if (pci_config_read16(id_dev, PCI_VENDOR_ID) == 0x1002 &&
+                (pci_config_read16(id_dev, PCI_DEVICE_ID) == 0x4e44 ||
+                 pci_config_read16(id_dev, PCI_DEVICE_ID) == 0x4966 ||
+                 pci_config_read16(id_dev, PCI_DEVICE_ID) == 0x5157 || /* Radeon 7500, the first Radeon: */
+                 pci_config_read16(id_dev, PCI_DEVICE_ID) == 0x5144)) { /* Mac OS X 10.1 and 10.0 */
+                    /* The Radeon is the boot display. Beside a Voodoo5 - the first "display" node in the tree -
+                     * install-console made "screen" the Voodoo's: the Mac OS ROM drew its boot screen there
+                     * ("call-method dimensions: exception -21") and the engine's boot-command put the Radeon's NDRV
+                     * and AGP master on it, so Mac OS 9 had its menu bar on the Voodoo's screen (u758zzpb). */
+                    set_property(find_dev("/aliases"), "screen", config->path, strlen(config->path) + 1);
                     feval("['] pmd-radeon-fcode 2 cells + 1 byte-load");
+                    /* Mac OS X 10.1 and 10.0 drive these cards through the NDRV: IONDRVFramebuffer maps "VRAM,memsize"
+                     * of VRAM for the WindowServer (without it only the largest mode, some 3 MiB), and ATIRadeon's
+                     * accelerator lets it cache windows anywhere in the VRAM CONFIG_MEMSIZE gives. Without the
+                     * property 10.1's WindowServer died in CGSCopyDRAMToVRAM_VelocityEngine (stvx past the mapping,
+                     * SIGSEGV at 73db2bf0) and restarted for ever: a blue screen (b6-019a). An aperture - half of
+                     * BAR0, CONFIG_APER_SIZE - holds all of the VRAM. */
+                    if (pci_config_read16(id_dev, PCI_DEVICE_ID) == 0x5157 ||
+                        pci_config_read16(id_dev, PCI_DEVICE_ID) == 0x5144)
+                            set_int_property(get_cur_dev(), "VRAM,memsize", config->sizes[0] / 2);
                     return 0;
             }
 
@@ -1398,6 +1426,10 @@ static char pci_xbox_ignore_device (int bus, int devnum, int fn)
 }
 #endif
 
+#if defined(CONFIG_PPC) && defined(CONFIG_DRIVER_VGA)
+#include "ptolemy-vsa100.h"
+#endif
+
 static void ob_pci_configure_bar(pci_addr addr, pci_config_t *config,
                                  int reg, int config_addr,
                                  uint32_t *p_omask,
@@ -1442,6 +1474,12 @@ static void ob_pci_configure_bar(pci_addr addr, pci_config_t *config,
         *p_omask = smask & amask;
         smask &= ~amask;
         size = (~smask) + 1;
+#if defined(CONFIG_PPC) && defined(CONFIG_DRIVER_VGA)
+        if (reg < 3 && !PCI_FN(addr) &&
+            pci_config_read16(addr, PCI_VENDOR_ID) == 0x121a &&
+            pci_config_read16(addr, PCI_DEVICE_ID) == 0x0009)
+                size = vsa_bar_reservation(reg, size);
+#endif
         config->sizes[reg] = size;
         reloc = base;
         if (size < min_align)
@@ -1864,6 +1902,14 @@ static phandle_t ob_configure_pci_device(const char* parent_path,
     }
 
     /* call device-specific configuration callback */
+#if defined(CONFIG_PPC) && defined(CONFIG_DRIVER_VGA)
+    if (vid == 0x121a && did == 0x0009 &&
+        (fn == 0 || (pci_config_read16(PCI_ADDR(bus, devnum, 0), PCI_VENDOR_ID) == vid &&
+                     pci_config_read16(PCI_ADDR(bus, devnum, 0), PCI_DEVICE_ID) == did))) {
+        vsa_properties(phandle, addr, &config);
+        ob_pci_reload_device_path(phandle, &config);
+    } else
+#endif
     if (pci_dev && pci_dev->config_cb) {
         //activate_device(config.path);
         pci_dev->config_cb(&config);

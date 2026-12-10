@@ -17,6 +17,9 @@ int main(void) {
             mmap(NULL, bytes, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
     uint8_t *m1 = malloc(MEMSZ), *m2 = malloc(MEMSZ);
     assert(code != MAP_FAILED && m1 && m2);
+    pthread_jit_write_protect_np(0);
+    fixture_lvsl_table(code + bytes / sizeof(*code) - 8);
+    pthread_jit_write_protect_np(1);
     static const unsigned xos[] = {103, 359, 231, 487, 6, 38, 7, 39, 71, 135, 167, 199};
     unsigned n = 0;
     for (unsigned k = 0; k < sizeof xos / sizeof *xos; k++)
@@ -24,7 +27,7 @@ int main(void) {
             for (int vec = 0; vec <= 1; vec++)
                 for (unsigned a = 0; a <= 3; a += 3)
                     for (uint32_t ea = 0x1230; ea < 0x1240; ea += 3) {
-                        uint32_t in = x31(xos[k], 7, a, 4);
+                        uint32_t in = x31(xos[k], n & 31, a, 4);
                         for (unsigned i = 0; i < MEMSZ; i++)
                             m1[i] = m2[i] = (uint8_t)(i * 7 + 3);
                         CPU c = {0};

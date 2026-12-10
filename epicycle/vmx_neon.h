@@ -148,7 +148,8 @@ static unsigned pt_vmx_neon_emit(uint32_t out[PT_VMX_NEON_WORDS], uint32_t in, u
         *p++ = half ? 0x6e200800u : 0x4e201800u;
     } else {
         PT_QLOAD(0, a);
-        PT_QLOAD(1, b);
+        if (special != 43 || a != b)
+            PT_QLOAD(1, b);
         if (special == 7) {
             *p++ = 0x4e015800u | (xo == 0x04e ? 1u << 22 : 0);
         } else if (special == 9) {
@@ -168,9 +169,10 @@ static unsigned pt_vmx_neon_emit(uint32_t out[PT_VMX_NEON_WORDS], uint32_t in, u
                 PT_QSTORE(2);
                 return (unsigned)(p - out);
             }
-            *p++ = 0x4f00e7e3; /* movi v3.16b, #31 */
-            *p++ = 0x4e231c42; /* PPC ignores high three index bits; TBL does not. */
-            *p++ = 0x4e022000; /* tbl v0.16b, {v0.16b,v1.16b}, v2.16b */
+            /* Repeating the first table makes bit 4 of the selector immaterial. */
+            *p++ = a == b ? 0x4f00e5e3 : 0x4f00e7e3; /* movi v3.16b, #15 / #31 */
+            *p++ = 0x4e231c42; /* and v2.16b, v2.16b, v3.16b */
+            *p++ = a == b ? 0x4e020000 : 0x4e022000; /* tbl over one or two registers */
         } else if (special == 44) {
             *p++ = 0x6e010000u | c << 11;
         } else {

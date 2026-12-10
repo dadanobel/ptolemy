@@ -25,14 +25,15 @@ sub preview {
     return basename($out);
 }
 my ($mode,$root,$worker)=@ARGV;
-die "usage: graphics-report.pl --run DIRECTORY WORKER | --report DIRECTORY\n"
-    unless defined $root && ($mode eq '--run' || $mode eq '--report');
+die "usage: graphics-report.pl --run DIRECTORY WORKER | --run-radeon DIRECTORY WORKER | --report DIRECTORY\n"
+    unless defined $root && ($mode eq '--run' || $mode eq '--run-radeon' || $mode eq '--report');
 $root=File::Spec->rel2abs($root);
 my ($child,$cancel)=(0,0);
-if($mode eq '--run') {
+if($mode ne '--report') {
     die "Missing worker" unless defined $worker && -x $worker;
     die "Run directory already used" if -e "$root/manifest.tsv";
-    open(my $manifest,'-|',$worker,'--list-graphics') or die "Cannot list tests";
+    my $list=$mode eq '--run-radeon' ? '--list-radeon' : '--list-graphics';
+    open(my $manifest,'-|',$worker,$list) or die "Cannot list tests";
     my @lines=<$manifest>; close $manifest or die "Worker manifest failed";
     store("$root/manifest.tsv",join('',@lines));
     $SIG{TERM}=$SIG{INT}=sub { $cancel=1; kill 'TERM',$child if $child; };
@@ -45,7 +46,7 @@ for my $line (split /\n/,readfile("$root/manifest.tsv")) {
     push @cases,[$n,$id,$suite,$version,$path];
 }
 die "Empty manifest" unless @cases;
-if($mode eq '--run') {
+if($mode ne '--report') {
     for my $c (@cases) {
         last if $cancel;
         my ($ord,$id)=@$c;my $d="$root/$id";mkdir($d,0700) or die "$d: $!";
@@ -136,14 +137,17 @@ for my $c (@cases) {
         "<p>Last recorded command / step: ".esc("$side $line $cmd / $step")."</p><p>".join(' · ',@links)."</p><div>".
         join(' ',@pics)."</div><pre>".esc(join("\n",@observations))."</pre>\n";
 }
+my $title='Antiochus';
+$title.=' · Piglit fork' if grep { $_->[2]=~/piglit/i } @cases;
+$title.=' · Original Radeon checks' if grep { $_->[1]=~/^cf-radeon-/ } @cases;
 my $env=readfile("$root/environment.tsv");
 my $environment=$env eq '' ? '' : '<h2>Run environment</h2><pre>'.esc($env).'</pre>';
 my $summary=join(', ',map {"$_ $tot{$_}"} sort keys %tot);
 store("$root/summary.tsv",join('',map {"$_\t$tot{$_}\n"} sort keys %tot));
-store("$root/index.html","<!DOCTYPE html><meta charset=\"utf-8\"><title>Antiochus · Piglit fork</title>".
+store("$root/index.html","<!DOCTYPE html><meta charset=\"utf-8\"><title>$title</title>".
     "<style>body{font:15px Helvetica,sans-serif;margin:24px}td{padding:4px 12px 4px 0}img{max-width:250px}span{display:inline-block;margin-right:12px}pre{white-space:pre-wrap}h3{border-top:1px solid #999;padding-top:15px}</style>".
-    "<h1>Antiochus · Piglit fork</h1><p>".scalar(@cases)." cases · ".esc($summary)."</p>$environment".
-    "<p>Probe coordinates start at the lower left. Pixel diffs cover the upstream assertion. Driver and Optics attribution needs host evidence.</p>".
+    "<h1>$title</h1><p>".scalar(@cases)." cases · ".esc($summary)."</p>$environment".
+    "<p>Probe coordinates start at the lower left. Pixel differences follow each case's probes and tolerances. Driver and Optics attribution needs host evidence.</p>".
     "<table><tr><th>#<th>Source test<th>Verdict<th>Reason</tr>$rows</table>$details");
 print "$summary\n";
 exit($cancel?2:0);

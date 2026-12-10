@@ -27,6 +27,7 @@
 #include "drivers/pci.h"
 #include "arch/common/nvram.h"
 #include "drivers/drivers.h"
+#include "../../../drivers/pmu.h"
 #include "qemu/qemu.h"
 #include "libopenbios/ofmem.h"
 #include "openbios-version.h"
@@ -329,6 +330,13 @@ cpu_generic_init(const struct cpudef *cpu)
     push_str("clock-frequency");
     fword("property");
 
+    /* Ptolemy fork: as Apple's firmware has it; this CPU's clock does not step, so it is the same number. Apple
+     * Hardware Test's profile reads it. */
+    PUSH(fw_cfg_read_i32(FW_CFG_PPC_CLOCKFREQ));
+    fword("encode-int");
+    push_str("max-clock-frequency");
+    fword("property");
+
     PUSH(fw_cfg_read_i32(FW_CFG_PPC_BUSFREQ));
     fword("encode-int");
     push_str("bus-frequency");
@@ -396,8 +404,8 @@ cpu_add_l2_cache(uint32_t size, uint32_t block, uint32_t line)
     set_property(l2, "cache-unified", NULL, 0);
     set_int_property(l2, "d-cache-size", size);
     set_int_property(l2, "i-cache-size", size);
-    set_int_property(l2, "d-cache-sets", 0x400);
-    set_int_property(l2, "i-cache-sets", 0x400);
+    set_int_property(l2, "d-cache-sets", size / (8 * line));
+    set_int_property(l2, "i-cache-sets", size / (8 * line));
     set_int_property(l2, "d-cache-block-size", block);
     set_int_property(l2, "i-cache-block-size", block);
     set_int_property(l2, "d-cache-line-size", line);
@@ -415,8 +423,8 @@ cpu_g4_init(const struct cpudef *cpu)
      * without them Classic logs "Device Tree and Gestalt disagree about availability of vector instructions". */
     set_property(get_cur_dev(), "altivec", NULL, 0);
     set_property(get_cur_dev(), "data-streams", NULL, 0);
-    if (cpu->iu_version == 0x80030000)
-        cpu_add_l2_cache(0x80000, 0x20, 0x40);
+    if (cpu->iu_version == 0x80030000 || cpu->iu_version == 0x80010000)
+        cpu_add_l2_cache(cpu->iu_version == 0x80030000 ? 0x80000 : 0x40000, 0x20, 0x40);
 
     fword("finish-device");
 }
@@ -441,8 +449,8 @@ cpu_g4_second(const struct cpudef *cpu)
 
     set_property(get_cur_dev(), "altivec", NULL, 0);
     set_property(get_cur_dev(), "data-streams", NULL, 0);
-    if (cpu->iu_version == 0x80030000)
-        cpu_add_l2_cache(0x80000, 0x20, 0x40);
+    if (cpu->iu_version == 0x80030000 || cpu->iu_version == 0x80010000)
+        cpu_add_l2_cache(cpu->iu_version == 0x80030000 ? 0x80000 : 0x40000, 0x20, 0x40);
 
     fword("finish-device");
 }
@@ -696,6 +704,19 @@ static const struct cpudef ppc_defs[] = {
     },
     {
         .iu_version = 0x80020000,
+        .name = "PowerPC,G4",
+        .icache_size = 0x8000,
+        .dcache_size = 0x8000,
+        .icache_sets = 0x80,
+        .dcache_sets = 0x80,
+        .icache_block_size = 0x20,
+        .dcache_block_size = 0x20,
+        .tlb_sets = 0x40,
+        .tlb_size = 0x80,
+        .initfn = cpu_g4_init,
+    },
+    { /* Ptolemy fork: the 7455 of the Power Mac G4 (Mirrored Drive Doors); L1 as the 7447A's */
+        .iu_version = 0x80010000,
         .name = "PowerPC,G4",
         .icache_size = 0x8000,
         .dcache_size = 0x8000,
@@ -1008,6 +1029,11 @@ arch_of_init(void)
     feval("['] ppc-dma-map-in to (dma-map-in)");
     bind_func("ppc-dma-sync", dma_sync);
     feval("['] ppc-dma-sync to (dma-sync)");
+    bind_func("get-rtc", pmu_get_rtc); /* Apple OF's PMU clock word (drivers/pmu.c) */
+    bind_func("get-time", pmu_get_time); /* the rtc methods as global words (drivers/pmu.c) */
+    bind_func("set-time", pmu_set_time);
+    bind_func("mac-secs->ansi", of_mac_secs_to_ansi); /* Apple OF date words (drivers/pmu.c) */
+    bind_func("ansi->mac-secs", of_ansi_to_mac_secs);
 
 #ifdef CONFIG_DRIVER_PCI
     push_str("/");
@@ -1019,8 +1045,16 @@ arch_of_init(void)
     case ARCH_MAC99_U3:
         /* The NewWorld NVRAM is not located in the MacIO device */
         macio_nvram_init("/", 0);
+        /* Ptolemy fork: on the G4 the UniNorth node comes before the PCI bridge, whose "compatible" is also
+         * "uni-north". Mac OS 9's lanLib (GMAC) takes the first "uni-north" in the Name Registry for the UniNorth
+         * registers and needs bit 1 (the Ethernet cell's clock) set at reg + 20h: after the bridge it read
+         * f2000020h, a PCI I/O port - all ones with nothing there, zeros beside a Radeon 9000 (its model answers the
+         * legacy ports with zeros), and then Mac OS 9 had no network (b6-009a). */
+        if (machine_id == ARCH_MAC99)
+                ob_unin_init();
         ob_pci_init();
-        ob_unin_init();
+        if (machine_id == ARCH_MAC99_U3)
+                ob_unin_init();
         break;
     default:
         ob_pci_init();
@@ -1031,7 +1065,7 @@ arch_of_init(void)
 
     printk("\n");
     printk("=============================================================\n");
-    printk(PROGRAM_NAME " " OPENBIOS_VERSION_STR " [%s]\n",
+    printk("PtolemyBIOS (Ptolemy's fork of " PROGRAM_NAME " " OPENBIOS_VERSION_STR ") [%s]\n",
            OPENBIOS_BUILD_DATE);
 
     fw_cfg_read(FW_CFG_SIGNATURE, buf, 4);
@@ -1166,17 +1200,40 @@ arch_of_init(void)
     push_str("/memory");
     fword("find-device");
 
-    /* all memory */
+    /* all memory: with the modules' SPD bytes on /memory ("dimm-info", macio.c) one (address, size) pair for each
+       module, as Apple's firmware lists its memory banks - Apple Service Diagnostic takes a slot's size from its bank
+       and calls a slot of size 0 bad ("Memory DIMM1 is bad"); otherwise, or when the modules do not add up to the
+       memory, one pair. This needs adjusting if #size-cells gets increased. */
+    {
+        int len = 0, n = 0, s, k;
+        const unsigned char *spd = (const unsigned char *)get_property(find_dev("/memory"), "dimm-info", &len);
+        uint32_t size[4], at = 0, total = 0;
 
-    push_physaddr(0);
-    fword("encode-phys");
-    /* This needs adjusting if #size-cells gets increased.
-       Alternatively use multiple (address, size) tuples. */
-    PUSH(ram_size & 0xffffffff);
-    fword("encode-int");
-    fword("encode+");
-    push_str("reg");
-    fword("property");
+        for (s = 0; spd && s < 4 && (s + 1) * 128 <= len; s++) {
+            const unsigned char *r = spd + s * 128;
+            uint32_t mb = r[2] == 4 ? r[5] * r[31] * 4u : 0; /* SDRAM: banks x density in 4 MiB */
+            if (mb) {
+                size[n++] = mb << 20;
+                total += mb << 20;
+            }
+        }
+        if (n < 2 || total != (uint32_t)ram_size) {
+            n = 1;
+            size[0] = ram_size & 0xffffffff;
+        }
+        for (k = 0; k < n; k++) {
+            push_physaddr(at);
+            fword("encode-phys");
+            PUSH(size[k]);
+            fword("encode-int");
+            fword("encode+");
+            if (k)
+                fword("encode+");
+            at += size[k];
+        }
+        push_str("reg");
+        fword("property");
+    }
 
     cpu = id_cpu();
     cpu->initfn(cpu);

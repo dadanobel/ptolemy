@@ -219,7 +219,7 @@ int pt_atapi_data(PtAta *a, uint8_t *p, unsigned n, int write) {
                 return 0;
             }
         } else if (a->phase == ND_ATA_IDENTIFY) {
-            nd_ata_done(a);
+            nd_ata_done_in(a);
             return 0;
         } else if (a->phase == ND_ATAPI_OUT &&
                    pt_scsi_write(a->optical, a->buffer, a->buffer_size) != (int)a->buffer_size) {

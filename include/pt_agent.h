@@ -18,8 +18,15 @@
     (8u + 32u + 4u + 4u + PTA_NAME_MAX) /* XBEGIN header: size BE64, sha256, kind BE32, name length BE32, name */
 enum {
     PTA_XFILE,
-    PTA_XCLIPBOARD
-}; /* kind: publish into ~/Desktop, or set the Tiger pasteboard (UTF-8 text) */
+    PTA_XCLIPBOARD,
+    PTA_XFORKS
+}; /* kind: publish into ~/Desktop, or set the Tiger pasteboard (UTF-8 text), or a Mac file with its forks */
+/* PTA_XFORKS, for a guest that said PTA_CAP_FORKS: a file with what its data fork alone would lose. The stream is
+ * PTA_FORKS_HEAD bytes - the Finder information (FInfo and FXInfo, as com.apple.FinderInfo holds them) and the
+ * resource fork's length BE32 - then the resource fork, then the data fork. Published as PTA_XFILE is. The host
+ * clears what belongs to the folder or the system the file came from (pt_forks.h). The way back: such a guest, when
+ * it has PTA_CAP_EXPORT too, is asked for a file with "/Ptolemy/files PATH forks" and sends the same stream. */
+#define PTA_FORKS_HEAD 36u
 #define PTA_CLIP_MAX (1024u * 1024u)
 #define PTA_XLIMIT 0xffff0000u /* offsets are 32-bit */
 #define PTA_PATH_MAX 1024u /* XDONE: published path, NUL-terminated in a buffer this large */
@@ -52,7 +59,7 @@ enum {
 };
 /* Video (pt_video.h): for any process of the guest, without the agent's token, and with no agent at all.
  * r4 session, r5 frame, r6 address, r7 length unless noted; results in r3 and, where noted, r4 and r5.
- * PROBE: -> r4 PTV_VERSION, r5 1 when a decoder is there. OPEN: r5 width << 16 | height, r6/r7 the avcC -> r4 session.
+ * PROBE: -> r4 PTV_VERSION, r5 1 when a decoder is there, r6 PTA_PROBE_TOOLS | 1 when there is an agent. OPEN: r5 width << 16 | height, r6/r7 the avcC -> r4 session.
  * DECODE: r6/r7 the compressed frame (up to PTV_MAX_FRAME). FETCH: r6 the 2vuy buffer, r7 its bytes per row.
  * DROP: r5 a frame or PTV_ALL. CLOSE. */
 enum {
@@ -63,9 +70,14 @@ enum {
     PTA_VIDEO_DROP,
     PTA_VIDEO_CLOSE
 };
+/* PROBE's r6. Every engine answers PROBE, so Ptolemy Tools Classic learns from it what else it may call: an engine of
+ * before leaves r6 as it was, and a call an engine does not know is an illegal instruction in the guest. The mark
+ * says the engine knows PTA_CLASSIC_HOST; bit 0, that it has an agent, so HELLO and the rest are answered. */
+#define PTA_PROBE_TOOLS 0x50544300u
 #define PTA_CAP_INPUT 1u
 #define PTA_CAP_EXPORT 2u
 #define PTA_CAP_POINTER 4u
+#define PTA_CAP_FORKS 8u
 #define PTA_INPUT_ABI 1u
 typedef struct PtAgent PtAgent;
 typedef struct {
@@ -108,4 +120,17 @@ int pt_agent_optics_publish(PtAgent *, const void *, uint32_t);
 int pt_agent_optics_status(PtAgent *, uint32_t token, void *);
 struct CPU;
 int pt_agent_hypercall(struct CPU *, uint32_t instruction, PtAgent *);
+/* Ptolemy Tools Classic, the Mac OS 9 extension (guest/tools-classic): the same instruction and r0, no agent and no
+ * token. PULSE: r4 its count, once a second. TEXT: r4 0 a DebugStr, 1 a note of the extension; r5, r6 the characters
+ * (Mac Roman, up to 255). ERROR: r4 the system error. HOST: -> r4 the host's clock as Mac OS keeps it (seconds since
+ * 1904, local time). Answers 1 with a line for the host's log (empty: nothing to say), 0 when the call is not one of
+ * these. The extension's agent (guest/tools-classic/agent.c) makes the agent's calls above as well. */
+enum {
+    PTA_CLASSIC_PULSE = 64,
+    PTA_CLASSIC_TEXT,
+    PTA_CLASSIC_ERROR,
+    PTA_CLASSIC_HOST
+};
+#define PTA_CLASSIC_LINE 320
+int pt_classic_hypercall(struct CPU *, uint32_t instruction, char line[PTA_CLASSIC_LINE]);
 #endif

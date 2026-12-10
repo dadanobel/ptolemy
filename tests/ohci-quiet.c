@@ -15,7 +15,41 @@ static void td(unsigned a, unsigned flags, unsigned cbp, unsigned next, unsigned
     pt_write_le(ram + a + 8, 4, next);
     pt_write_le(ram + a + 12, 4, end);
 }
+/* A disabled isochronous tail must not raise UE or block the control list. */
+static void periodic_iso_enable(void) {
+    PtOhci o;
+    pt_ohci_init(&o, (PtRam){ram, sizeof ram, NULL}, NULL, NULL, NULL, NULL, NULL);
+    pt_ohci_write(&o, 0x18, 0x1000);
+    for (unsigned i = 0; i < 32; i++)
+        pt_write_le(ram + 0x1000 + 4 * i, 4, 0x2000);
+    td(0x2000, (64u << 16) | 0x8000, 0x2180, 0x2100, 0);
+    td(0x2100, 0xe0000001, 0, 0x2180, 0);
+    pt_ohci_write(&o, 4, 0x84); /* PLE on, IE off */
+    pt_ohci_frame(&o);
+    assert(!(pt_ohci_read(&o, 0x0c) & 16));
+    assert(pt_read_le(ram + 0x2008, 4) == 0x2100);
+    assert(pt_read_le(ram + 0x2100, 4) == 0xe0000001);
+    /* Invalid control-list address is still inspected after the periodic tail. */
+    pt_ohci_write(&o, 0x20, sizeof ram);
+    pt_ohci_write(&o, 4, 0x94);
+    pt_ohci_frame(&o);
+    assert(pt_ohci_read(&o, 0x0c) & 16);
+    pt_ohci_write(&o, 0x0c, 16);
+    pt_ohci_write(&o, 4, 0x88); /* IE without PLE processes no periodic ED. */
+    pt_ohci_frame(&o);
+    assert(!(pt_ohci_read(&o, 0x0c) & 16));
+    /* An empty isochronous ED precedes an inaccessible tail page. */
+    td(0x2000, 0x8000, 0x2180, 0x2180, sizeof ram);
+    pt_ohci_write(&o, 4, 0x84);
+    pt_ohci_frame(&o);
+    assert(!(pt_ohci_read(&o, 0x0c) & 16));
+    pt_ohci_write(&o, 4, 0x8c);
+    pt_ohci_frame(&o);
+    assert(pt_ohci_read(&o, 0x0c) & 16);
+    memset(ram, 0, sizeof ram);
+}
 int main(void) {
+    periodic_iso_enable();
     PtHid h[3];
     for (unsigned i = 0; i < 3; i++)
         pt_hid_init(&h[i], i);

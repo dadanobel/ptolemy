@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Host-data blits (colour source, 8 bpp, as Leopard's window server uploads glyph masks) with and without destination
- * clipping, and BITBLT_MULTI with destination clipping. The glyph words are the ones Leopard sent. */
+ * clipping, BITBLT_MULTI with destination clipping, and DST_ENDIAN on register copies: applied into system memory (the
+ * PCI GART), not into VRAM. The glyph words are the ones Leopard sent. */
 #include "frontend.h"
 #include <assert.h>
 #include <stdio.h>
@@ -18,7 +19,7 @@ static void word(PtRadeon *d, unsigned i, uint32_t v) {
     assert(optics_frontend_gpu_write(d, 0x800000 + 4 * i, b, 4));
 }
 int main(void) {
-    static uint8_t ram[4096];
+    static uint8_t ram[16384];
     PtRadeonConfig c = {.ram = {ram, sizeof ram, NULL}};
     PtRadeon *d;
     assert(!pt_radeon_create(&d, &c));
@@ -74,9 +75,19 @@ int main(void) {
     assert(optics_frontend_gpu_read(d, ATLAS, out, sizeof out));
     for (unsigned y = 8; y < 15; y++)
         assert(!memcmp(out + y * P + 24, bytes + (y - 8) * 7, 7) && out[y * P + 23] == 0xa5 && out[y * P + 31] == 0xa5);
+    /* 16 bpp (GMC datatype 3, ARGB1555 - Mac OS 9's RAVE textures): the low half first, bytes high first: words
+     * aabbccdd 11223344 give the pixels ccdd aabb 3344 1122 as bytes cc dd aa bb 33 44 11 22 */
+    wr(d, 0x146c, 0x03cc33fa);
+    wr(d, 0x1438, 15 << 16 | 0);
+    wr(d, 0x143c, 1 << 16 | 4);
+    wr(d, 0x17c0, 0xaabbccdd);
+    wr(d, 0x17c0, 0x11223344);
+    assert(optics_frontend_gpu_read(d, ATLAS, out, sizeof out));
+    static const uint8_t px16[8] = {0xcc, 0xdd, 0xaa, 0xbb, 0x33, 0x44, 0x11, 0x22};
+    assert(!memcmp(out + 15 * P, px16, 8) && out[15 * P + 8] == 0xa5);
     OpticsFrontendStats st;
     optics_frontend_stats(d, &st);
-    assert(st.blits == 3 && !st.blits_refused);
+    assert(st.blits == 4 && !st.blits_refused);
     /* BITBLT_MULTI, 32 bpp, destination clipping as Leopard sends it (GMC 0x52cc36fb, 8 words). */
     enum {
         SRC = 0x100000,
@@ -109,8 +120,44 @@ int main(void) {
                 assert(dst[y * DP + 4 * x + b] == (in ? src[y * SP + 4 * (x - 1 + 10) + b] : 0x5a));
             }
     optics_frontend_stats(d, &st);
-    assert(st.blits == 4 && !st.packets_refused && !st.blits_refused);
+    assert(st.blits == 5 && !st.packets_refused && !st.blits_refused);
+    /* A window read back as Leopard's kext does it: VRAM -> PCI GART (page 0 of 0x0fc00000 at RAM 0x2000), 4 x 2
+     * pixels, SRC_ENDIAN 0, DST_ENDIAN 2: each word reversed in RAM. Then the same copy into VRAM with DST_ENDIAN
+     * still 2: unchanged bytes. */
+    enum {
+        GART = 0x0fc00000,
+        GP = 64
+    };
+    ram[0] = 0x00;
+    ram[1] = 0x20; /* page table entry (little-endian): page 0 -> 0x2000 */
+    wr(d, 0x0148, 0x0fbf0000);
+    wr(d, 0x0ab0, 0);
+    wr(d, 0x01dc, GART);
+    wr(d, 0x01e0, GART + 0xfff);
+    wr(d, 0x01d0, 1); /* MC_FB_LOCATION, PCIGART_PT_BASE, AIC_LO/HI, AIC_CNTL */
+    memset(ram + 0x2000, 0x77, 4096);
+    wr(d, 0x146c, 0x52cc36f3);
+    wr(d, 0x16cc, 0xffffffff);
+    wr(d, 0x1428, (SP / 64) << 22 | SRC >> 10);
+    wr(d, 0x142c, (GP / 64) << 22 | GART >> 10);
+    wr(d, 0x15d4, 0);
+    wr(d, 0x15d0, 2);
+    wr(d, 0x1434, 0);
+    wr(d, 0x1438, 0);
+    wr(d, 0x143c, 2 << 16 | 4);
+    for (unsigned y = 0; y < 2; y++)
+        for (unsigned x = 0; x < 16; x++)
+            assert(ram[0x2000 + y * GP + x] == src[y * SP + (x ^ 3)]);
+    assert(ram[0x2000 + 16] == 0x77 && ram[0x2000 + 2 * GP] == 0x77);
+    wr(d, 0x142c, (DP / 64) << 22 | DST >> 10);
+    wr(d, 0x143c, 2 << 16 | 4);
+    wr(d, 0x15d0, 0);
+    assert(optics_frontend_gpu_read(d, DST, dst, sizeof dst));
+    for (unsigned y = 0; y < 2; y++)
+        assert(!memcmp(dst + y * DP, src + y * SP, 16));
+    optics_frontend_stats(d, &st);
+    assert(st.blits == 7 && !st.blits_refused);
     pt_radeon_close(d);
-    puts("PASS: host-data glyph upload (packed rows, high byte first whatever SRC_ENDIAN), scissor clipping, BITBLT_MULTI destination clipping");
+    puts("PASS: host-data glyph upload (packed rows, high byte first whatever SRC_ENDIAN), scissor clipping, BITBLT_MULTI destination clipping, DST_ENDIAN into the GART only");
     return 0;
 }

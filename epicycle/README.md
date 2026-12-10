@@ -85,11 +85,12 @@ PowerPC test programs:
 - `PT_VMRFI`, `PT_VMSC`, `PT_VMMSR`: rfi, sc (with it the twi trap and FP/VMX unavailable) and mode-changing mtmsr
   directly in the VM (default 1, machine only; 0: through the environment; 2: also on the bare-metal stand, so that
   the sys tests exercise these paths).
-- Fast paths that are off by default in the engine: `PT_FPR_CACHE`, `PT_FP_HOIST`, `PT_FP_LAZY`, `PT_FP_ROUND_FAST`,
-  `PT_FMA_FAST`, `PT_FMA_DIRECT_S`, `PT_FP_MIXED`, `PT_FP_MORE`, `PT_CR_FUSE`, `PT_VMX_NEON`, `PT_VMX_INT2`,
-  `PT_VMX_MHADD`, `PT_VMX_FP2` (`=1` enables). A window launch enables the accepted FP paths for every CPU model and VMX paths for G4
-  (`include/pt_cpu_profile.h`). `PT_CPU_FAST=0` disables these defaults for fixtures; `=1` also enables them
-  headlessly. Explicit per-feature values win. `PT_FP_FR`, `PT_FP_SGL`, `PT_VMX_MEM`, `PT_VMX_VSCR`, `PT_VMX_FP` are on unless set to 0.
+- The accepted fast paths are on by default, with or without a window: `PT_FPR_CACHE`, `PT_FP_HOIST`, `PT_FP_LAZY`,
+  `PT_FP_ROUND_FAST`, `PT_FMA_FAST`, `PT_FMA_DIRECT_S`, `PT_FP_MIXED`, `PT_FP_MORE`, `PT_FP_MOVES`, `PT_FP_DIRECTED`,
+  `PT_CR_FUSE`, and on the G4s (by the CPU's PVR: 7400, 7455, 7447A) `PT_VMX_NEON`, `PT_VMX_INT2`, `PT_VMX_MHADD`,
+  `PT_VMX_FP2` (`fast_paths` in `jit.c`). `NAME=0` switches one off; `PT_CPU_FAST=0` all of them, for A/B against the
+  paths as they were; a name set explicitly wins. `PT_FP_FR`, `PT_FP_SGL`, `PT_VMX_MEM`, `PT_VMX_VSCR`, `PT_VMX_FP` are
+  on unless set to 0.
 
 ## Testing
 

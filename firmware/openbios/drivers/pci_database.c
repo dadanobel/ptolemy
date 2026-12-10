@@ -157,6 +157,12 @@ static const pci_dev_t eth_devices[] = {
         sungem_config_cb, "ethernet",
     },
     {
+        PCI_VENDOR_ID_APPLE, PCI_DEVICE_ID_APPLE_UNI_N_GMAC2,
+        NULL, "ethernet", NULL,  "gmac\0",
+        0, 0, 0,
+        sungem_config_cb, "ethernet",
+    },
+    {
         PCI_VENDOR_ID_SUN, PCI_DEVICE_ID_SUN_HME,
         NULL, "network", NULL, "SUNW,hme\0",
         0, 0, 0,
@@ -242,6 +248,24 @@ static const pci_dev_t vga_devices[] = {
     {
         PCI_VENDOR_ID_ATI, 0x4e44,
         NULL, "ATY,R300", "ATY,R300", "VGA\0",
+        0, 0, 0,
+        NULL, NULL,
+    },
+    { /* Ptolemy fork: the host's development identity of a Radeon 9000 Pro (PT_RADEON_ID=4966) */
+        PCI_VENDOR_ID_ATI, 0x4966,
+        NULL, "ATY,RV250", "ATY,RV250", "VGA\0",
+        0, 0, 0,
+        NULL, NULL,
+    },
+    { /* Ptolemy fork: a Radeon 7500 and the first Radeon (PT_RADEON_ID=5157, 5144: Mac OS X 10.1, 10.0) */
+        PCI_VENDOR_ID_ATI, 0x5157,
+        NULL, "ATY,RV200", "ATY,RV200", "VGA\0",
+        0, 0, 0,
+        NULL, NULL,
+    },
+    {
+        PCI_VENDOR_ID_ATI, 0x5144,
+        NULL, "ATY,R100", "ATY,R100", "VGA\0",
         0, 0, 0,
         NULL, NULL,
     },

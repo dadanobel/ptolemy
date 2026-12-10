@@ -111,9 +111,37 @@ int main(void) {
     if (bad)
         for (unsigned k = 0; k < LEVELS; k++)
             fprintf(stderr, "level %u = %08x\n", k, colour(k));
+    /* Paint mip zero on the GPU. TEX+N*N*4 and following levels keep their original guest bytes. */
+    for (unsigned cropped = 0; cropped < 2; cropped++) {
+        uint32_t paint_at = 0x300000 + 4096 * cropped;
+        uint8_t paint[4] = {0x56, 0x34, (uint8_t)(0x12 + cropped), 0xff};
+        uint32_t painted = 0xff563412 + cropped;
+        assert(!pt_radeon_vram(d, paint_at, paint, sizeof paint, 1));
+        dr.cb_offset = TEX;
+        dr.cb_select = 0x39; /* RGBA bytes in memory, as configured for the source texture */
+        t->offset = paint_at;
+        t->width = t->height = t->pitch = t->levels = 1;
+        t->sampler = 0x12;
+        const char *why = NULL;
+        assert(m->draw(x, d, &dr, &why) == OPTICS_EXEC_DONE);
+        dr.cb_offset = C0;
+        dr.cb_select = 0;
+        t->offset = TEX;
+        t->width = cropped ? N / 2 : N;
+        t->pitch = t->height = N;
+        uint32_t base = sample(x, d, 1, 1, 0);
+        /* Both widths use the same guest pitch for level zero. Level one starts after it. */
+        uint32_t mip = sample(x, d, 1, 2, 1);
+        uint32_t reloaded_base = sample(x, d, 1, 2, 0);
+        if (base != painted || mip != colour(1) || reloaded_base != painted) {
+            fprintf(stderr, "owned %s: base %08x mip %08x reloaded %08x expected %08x %08x %08x\n",
+                    cropped ? "crop" : "full", base, mip, reloaded_base, painted, colour(1), painted);
+            bad++;
+        }
+    }
     assert(!bad);
     m->destroy(x, d);
     pt_radeon_close(d);
-    puts("PASS: mip levels (Tiger layout), nearest level by texel step, first level, no levels");
+    puts("PASS: mip levels (Tiger layout), nearest level by texel step, first level, no levels, GPU-owned base with a mip chain");
     return 0;
 }

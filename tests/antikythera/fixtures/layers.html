@@ -1,0 +1,26 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Fixture: layers</title>
+<style>
+body{margin:0;font:14px/1.45 Verdana,Geneva,sans-serif;color:#222;background:#fafafa}
+.wrap{padding:20px;height:1400px}
+.scroller{width:320px;height:90px;overflow:auto;border:2px solid #446;background:#fff;padding:8px}
+.scroller p{margin:0 0 10px}
+.clip{width:200px;height:40px;overflow:hidden;background:#dfe;margin-top:14px;white-space:nowrap}
+.stack{position:relative;height:120px;margin-top:16px}
+.a,.b{position:absolute;width:140px;height:80px;padding:6px;color:#fff}
+.a{left:0;top:0;background:#b33;z-index:2}.b{left:90px;top:30px;background:#36b;z-index:1}
+.ghost{opacity:.5;background:#000;color:#fff;padding:6px;width:220px;margin-top:10px}
+.toolbar{position:fixed;left:0;right:0;bottom:0;height:36px;background:#223;color:#fff;display:flex;align-items:center;justify-content:center}
+.caps{text-transform:uppercase;letter-spacing:2px;text-decoration:underline}
+svg{vertical-align:middle}
+</style></head><body><div class="wrap">
+<div class="scroller"><p>A box that scrolls on its own. The old browser must scroll it too, without asking the Mac.</p><p>Second paragraph, some way down.</p><p>Third paragraph, further down still.</p><p>Fourth paragraph, at the very end of the box.</p></div>
+<div class="clip">This line is far too long for its box and is cut off at the edge.</div>
+<div class="stack"><div class="a">A is over B</div><div class="b">B is under A</div></div>
+<div class="ghost">Half as solid as the rest</div>
+<p class="caps">Spaced capitals, underlined</p>
+<name-plate>the slotted name</name-plate>
+<p>An icon <svg width="24" height="24" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" fill="#0b62d6"/><path d="M7 12l3 3 7-7" stroke="#fff" stroke-width="2.5" fill="none"/></svg> drawn as vectors, and a canvas <canvas id="cv" width="60" height="24"></canvas>.</p>
+</div><div class="toolbar">A bar fixed to the bottom of the window</div>
+<script>customElements.define('name-plate', class extends HTMLElement { constructor() { super(); this.attachShadow({ mode: 'open' }).innerHTML = '<style>b{color:#a40}</style><b>In the shadow:</b> <slot></slot>'; } });
+const c=document.getElementById('cv').getContext('2d');c.fillStyle='#e9a300';c.fillRect(0,0,60,24);c.fillStyle='#000';c.fillRect(6,6,48,12);</script>
+</body></html>

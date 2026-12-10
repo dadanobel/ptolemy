@@ -8,12 +8,18 @@
 #include "io.h"
 /* OPTICS_DEPTH_IO=1, the product default: depth stays on the GPU, and a CPU read exports the rows it covers to VRAM, in
  * the ZB format, before the read is served. */
+static int card(int r2, uint8_t *p);
 static int demand(void) {
-    for (unsigned format = 1; format <= 2; format++) {
+    for (unsigned pass = 1; pass <= 3; pass++) { /* D16, D24S8, a Radeon 9000's D24S8 */
+        unsigned format = pass == 3 ? 2 : pass;
+        int r2 = pass == 3;
         static uint8_t ram[1 << 20];
         PtRadeonConfig c = {.ram = {ram, sizeof ram, NULL}};
         PtRadeon *d;
+        if (r2)
+            setenv("PT_RADEON_ID", "4966", 1);
         assert(!pt_radeon_create(&d, &c));
+        unsetenv("PT_RADEON_ID");
         void *x = m->create(d);
         assert(x);
         uint8_t pitch[4] = {N, 0, 0, 0};
@@ -25,13 +31,23 @@ static int demand(void) {
         assert(!m->materialize(x, d, Z0 + (8 * N + 8) * bpp, Z0 + (8 * N + 8) * bpp + 1, 0));
         uint8_t q[4], want[4] = {0};
         assert(optics_frontend_gpu_read(d, Z0 + (8 * N + 8) * bpp, q, bpp));
-        assert(optics_depth_pack(format, 0.5f, 0, want));
+        assert(optics_depth_pack(format, 0.5f, 0, want) && card(r2, want));
         assert(!memcmp(q, want, bpp));
         m->destroy(x, d);
         pt_radeon_close(d);
     }
-    puts("PASS: on-demand export of the depth rows a CPU read covers (D16, D24S8)");
+    puts("PASS: on-demand export of the depth rows a CPU read covers (D16, D24S8, R200 D24S8)");
     return 0;
+}
+/* The executor's D24S8 word (Z 31:8, stencil 7:0, little-endian bytes) as a Radeon 9000 keeps it (Z 23:0, stencil 31:24). */
+static int card(int r2, uint8_t *p) {
+    if (r2) {
+        uint32_t v = p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24;
+        v = v >> 8 | v << 24;
+        for (unsigned i = 0; i < 4; i++)
+            p[i] = (uint8_t)(v >> (8 * i));
+    }
+    return 1;
 }
 int main(void) {
     depth_triangle();
@@ -40,11 +56,17 @@ int main(void) {
         return demand();
 
     void *saved = dr.vertex;
-    for (unsigned format = 1; format <= 2; format++) {
+    for (unsigned pass = 1; pass <= 3; pass++) { /* D16, D24S8, a Radeon 9000's D24S8 (Z 23:0, stencil 31:24) */
+        unsigned format = pass == 3 ? 2 : pass;
+        int r2 = pass == 3;
         static uint8_t ram[1 << 20];
         PtRadeonConfig c = {.ram = {ram, sizeof ram, NULL}};
         PtRadeon *d;
+        if (r2)
+            setenv("PT_RADEON_ID", "4966", 1);
         assert(!pt_radeon_create(&d, &c));
+        unsetenv("PT_RADEON_ID");
+        assert(optics_frontend_r200(d) == r2);
         void *x = m->create(d);
         assert(x);
         dr.vertex = saved;
@@ -58,7 +80,7 @@ int main(void) {
         unsigned bpp = format == 1 ? 2 : 4;
         uint8_t bytes[N * N * 4];
         for (unsigned i = 0; i < N * N; i++)
-            assert(optics_depth_pack(format, 0.75f, 0x67, bytes + i * bpp));
+            assert(optics_depth_pack(format, 0.75f, 0x67, bytes + i * bpp) && card(r2, bytes + i * bpp));
         assert(optics_frontend_gpu_write(d, Z0, bytes, N * N * bpp));
         draw(x, d, C0, Z0, 0.5f, 1, 0, 0);
         assert(pixel(x, d, C0) == 0xffff0000u);
@@ -67,7 +89,7 @@ int main(void) {
         uint8_t q[4];
         assert(optics_frontend_gpu_read(d, Z0 + (8 * N + 8) * bpp, q, bpp));
         uint8_t want[4] = {0};
-        assert(optics_depth_pack(format, 0.5f, 0x67, want));
+        assert(optics_depth_pack(format, 0.5f, 0x67, want) && card(r2, want));
         assert(!memcmp(q, want, bpp));
         /* The CPU aperture presents the canonical integer in PPC byte order. */
         uint32_t control = (format == 1 ? 1u : 2u) << 20;
@@ -94,7 +116,7 @@ int main(void) {
         assert(pixel(x, d, C0) == 0xff00ff00u);
         assert(!m->materialize(x, d, Z0 + (8 * N + 9) * bpp, Z0 + (8 * N + 9) * bpp + bpp, 0));
         assert(optics_frontend_gpu_read(d, Z0 + (8 * N + 9) * bpp, q, bpp));
-        assert(optics_depth_pack(format, 0.25f, 0x67, want));
+        assert(optics_depth_pack(format, 0.25f, 0x67, want) && card(r2, want));
         assert(!memcmp(q, want, bpp));
         /* A pending clear becomes visible on a CPU read even without another draw. */
         uint32_t clear = format == 1 ? 0x1234u : 0x89abcd67u;
@@ -108,17 +130,18 @@ int main(void) {
         assert(!m->clear(x, d, Z0, 2));
         assert(!m->materialize(x, d, Z0, Z0 + 1, 0));
         assert(optics_frontend_gpu_read(d, Z0, q, bpp));
+        uint32_t seen = r2 ? clear >> 8 | clear << 24 : clear; /* the card's word for ZB_DEPTHCLEARVALUE */
         for (unsigned i = 0; i < bpp; i++)
-            assert(q[i] == (uint8_t)(clear >> (8 * i)));
+            assert(q[i] == (uint8_t)(seen >> (8 * i)));
         /* Reset must export dirty depth before retiring its private Metal storage. */
         draw(x, d, C0, Z0, 0.0f, 1, 0, 0);
         assert(!m->reset(x, d));
         assert(optics_frontend_gpu_read(d, Z0 + (8 * N + 8) * bpp, q, bpp));
-        assert(optics_depth_pack(format, 0.0f, (uint8_t)clear, want));
+        assert(optics_depth_pack(format, 0.0f, (uint8_t)clear, want) && card(r2, want));
         assert(!memcmp(q, want, bpp));
         m->destroy(x, d);
         pt_radeon_close(d);
     }
-    puts("PASS: linear D16/D24S8 import, lazy exact packing, retained stencil, byte write and repeated reads");
+    puts("PASS: linear D16/D24S8 import, lazy exact packing, retained stencil, byte write and repeated reads; R200 word layout");
     return 0;
 }

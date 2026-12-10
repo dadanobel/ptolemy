@@ -221,22 +221,26 @@ external
 ;
 
 : close ( ihandle -- )
+  dup 0= if drop exit then
   close-dev
 ;
 
 : read ( len addr ihandle -- actual )
+  dup 0= if 3drop -1 exit then  \ ihandle 0 (a failed open): no instance to read
   >r swap r>
   dup ihandle>phandle " read" rot find-method
   if swap call-package else 3drop -1 then
 ;
 
 : write ( len addr ihandle -- actual )
+  dup 0= if 3drop -1 exit then
   >r swap r>
   dup ihandle>phandle " write" rot find-method
   if swap call-package else 3drop -1 then
 ;
 
 : seek ( pos_lo pos_hi ihandle -- status )
+  dup 0= if 3drop -1 exit then
   dup ihandle>phandle " seek" rot find-method
   if swap call-package else 3drop -1 then
 ;
@@ -307,9 +311,8 @@ external
 \ 6.3.2.7 Time
 \ -------------------------------------------------------------
 
-: milliseconds ( -- ms )
-  get-msecs
-;
+\ milliseconds: the client interface's own (arch/ppc/qemu/methods.c, ciface_milliseconds); a second definition here
+\ only printed "milliseconds isn't unique" at every start (Ptolemy).
 
 \ -------------------------------------------------------------
 \ arch?

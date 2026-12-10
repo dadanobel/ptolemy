@@ -1,0 +1,40 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Fixture: article</title>
+<style>
+:root{--ink:#1d2433;--accent:#0b62d6;--line:#d9dee7;--paper:#f6f7f9}
+*{box-sizing:border-box}
+body{margin:0;font:16px/1.5 Helvetica,Arial,sans-serif;color:var(--ink);background:var(--paper)}
+header{position:sticky;top:0;display:flex;align-items:center;gap:24px;padding:12px 32px;background:linear-gradient(to bottom,#2a3350,#1d2433);color:#fff}
+header .logo{font:bold 20px Georgia,serif;letter-spacing:1px}
+nav{display:flex;gap:18px;margin-left:auto}
+nav a{color:#cfe0ff;text-decoration:none;text-transform:uppercase;font-size:13px}
+main{display:grid;grid-template-columns:2fr 1fr;gap:28px;max-width:940px;margin:28px auto;padding:0 20px}
+article h1{font:bold 34px/1.15 Georgia,serif;margin:0 0 12px}
+article p{margin:0 0 14px;text-align:left}
+article a{color:var(--accent)}
+.lead{font-size:19px;color:#48526a}
+.cards{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:18px 0}
+.card{background:#fff;border:1px solid var(--line);border-radius:10px;padding:12px;box-shadow:0 2px 6px rgba(0,0,0,.12)}
+.card b{display:block;margin-bottom:4px}
+.badge{display:inline-block;background:rgba(11,98,214,.14);color:var(--accent);border-radius:999px;padding:1px 9px;font-size:12px}
+aside{background:#fff;border-left:4px solid var(--accent);padding:14px 16px;align-self:start}
+aside ul{margin:8px 0 0;padding-left:20px}
+table{border-collapse:collapse;width:100%;margin-top:10px;font-size:14px}
+td,th{border:1px solid var(--line);padding:5px 8px;text-align:left}
+th{background:#eef1f6}
+footer{display:flex;justify-content:space-between;border-top:1px solid var(--line);margin:30px 32px 0;padding:14px 0 40px;font-size:13px;color:#69738a}
+.pic{float:right;width:120px;height:80px;margin:0 0 8px 14px;border-radius:6px;object-fit:cover}
+</style></head><body>
+<header><span class="logo">The Alexandrian</span><nav><a href="https://example.org/world">World</a><a href="https://example.org/science">Science</a><a href="https://example.org/letters">Letters</a></nav></header>
+<main><article>
+<h1>An almanac for wandering stars, reissued after eighteen centuries</h1>
+<p class="lead">The tables were meant to be used, not admired: a working astronomer wanted a number for tonight, and wanted it before the lamp ran dry.</p>
+<img class="pic" alt="chart" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAG0lEQVR4nGNkYPjPgA0wYRUdtBKMDAyM2CUAyoMBB0sXMXkAAAAASUVORK5CYII=">
+<p>Each planet rides a small circle whose centre rides a larger one, and <a href="https://example.org/epicycle">the epicycle</a> turns at a pace chosen so that the sum, seen from the Earth, slows, stops and runs backwards just when the sky does. Nobody claimed the wheels were there. The claim was that <em>the arithmetic</em> came out, and for a very long time it did.</p>
+<p>What follows is a short tour of the layout this page uses: a sticky header, a two-column grid, a float, cards, a list and a table. <strong>None of it</strong> is known to a browser of 2005, which is the point of the exercise.</p>
+<div class="cards"><div class="card"><b>Deferent</b>The large circle. <span class="badge">carrier</span></div><div class="card"><b>Epicycle</b>The small circle on its rim. <span class="badge">rider</span></div><div class="card"><b>Equant</b>The point the motion is even about.</div></div>
+<table><tr><th>Planet</th><th>Period on the deferent</th><th>Period on the epicycle</th></tr><tr><td>Mars</td><td>687 days</td><td>780 days</td></tr><tr><td>Jupiter</td><td>4 333 days</td><td>399 days</td></tr></table>
+</article>
+<aside><b>In this issue</b><ul><li>Tables of mean motion</li><li>The handy tables, by hand</li><li><a href="https://example.org/letters/7">A letter on parallax</a></li></ul>
+<ol><li>First</li><li>Second</li></ol></aside></main>
+<footer><span>&copy; The Alexandrian</span><span>Set in Helvetica and Georgia</span></footer>
+</body></html>
