@@ -75,9 +75,9 @@ int main(void) {
     unsigned cases = 0;
     /* The reference is the existing interpreter/window transform, forced by a
      * conservative input count. Both images use the same shader and data. */
-    for (unsigned m = 0; m < 256; m++)
+    for (unsigned m = 0; m < 512; m++)
         for (unsigned depth = 0; depth < 2; depth++) {
-            draw.vte = (m & 63) | ((m >> 6 & 1) << 8) | ((m >> 7 & 1) << 9);
+            draw.vte = (m & 63) | ((m >> 6 & 1) << 8) | ((m >> 7 & 1) << 9) | ((m >> 8 & 1) << 10); /* W0_FMT 10 */
             draw.viewport[0] = N / 2;
             draw.viewport[1] = N / 2;
             draw.viewport[2] = N / 2;
@@ -133,7 +133,7 @@ int main(void) {
         }
     metal->destroy(x, d);
     pt_radeon_close(d);
-    printf("PASS: %u VTE/PVS-bypass candidate frames match CPU reference (<=1 RGBA8 step); perspective W, all scale/offset/divide masks, depth enabled/disabled\n",
+    printf("PASS: %u VTE/PVS-bypass candidate frames match CPU reference (<=1 RGBA8 step); perspective W (also W0 as 1/W for window coordinates), all scale/offset/divide masks, depth enabled/disabled\n",
            cases);
     return 0;
 }

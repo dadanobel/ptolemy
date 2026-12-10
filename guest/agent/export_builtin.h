@@ -1,13 +1,19 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #ifndef PT_EXPORT_BUILTIN_H
 #define PT_EXPORT_BUILTIN_H
+#include "pt_forks.h"
 /* The only source is an explicit host UI request. Data never enters the text
- * command log; all pages are validated by the host adapter before enqueue. */
+ * command log; all pages are validated by the host adapter before enqueue.
+ * "/Ptolemy/files PATH forks", from a host that knows this agent says PTA_CAP_FORKS: the file goes with its resource
+ * fork and Finder information, as the stream of pt_forks.h. */
+static uint8_t pt_export_bytes[PTA_CHUNK];
 static int pt_export_builtin(uint32_t token, uint32_t job, char **argv, unsigned *status) {
     if (strcmp(argv[0], "/Ptolemy/files"))
         return 0;
     *status = 2;
-    if (!argv[1] || argv[2] || argv[1][0] != '/')
+    int forks = argv[1] && argv[2] && !strcmp(argv[2], "forks") && !argv[3], rfd = -1;
+    uint8_t *const bytes = pt_export_bytes, head[PTA_FORKS_HEAD];
+    if (!argv[1] || (argv[2] && !forks) || argv[1][0] != '/')
         return 1;
     if (stopping) {
         *status = 125;
@@ -23,18 +29,26 @@ static int pt_export_builtin(uint32_t token, uint32_t job, char **argv, unsigned
         return 1;
     }
     uint64_t size = (uint64_t)before.st_size, off = 0;
+    if (forks) {
+        rfd = pt_forks_source(argv[1], head);
+        size += PTA_FORKS_HEAD + pt_forks_rsize(head);
+    }
     int rc = ptagent_call(PTA_EXPORT_BEGIN, token, job, (uint32_t)(size >> 32), (uint32_t)size, reply);
     PtSha256 sha;
     pt_sha256_init(&sha);
-    static uint8_t bytes[PTA_CHUNK];
     while (!rc && off < size) {
         input_tick(token, ms());
         if (stopping) {
             rc = PTA_CANCELLED;
             break;
         }
-        unsigned n = size - off > sizeof bytes - 8 ? sizeof bytes - 8 : (unsigned)(size - off);
+        unsigned n = size - off > PTA_CHUNK - 8 ? PTA_CHUNK - 8 : (unsigned)(size - off);
         unsigned got = 0;
+        if (forks) {
+            if (pt_forks_read(fd, rfd, head, off, bytes + 8, n))
+                rc = PTA_INVALID;
+            got = n;
+        }
         while (got < n) {
             ssize_t k = read(fd, bytes + 8 + got, n - got);
             if (k < 0 && errno == EINTR)
@@ -79,6 +93,8 @@ static int pt_export_builtin(uint32_t token, uint32_t job, char **argv, unsigned
         after.st_mtimespec.tv_nsec != before.st_mtimespec.tv_nsec || after.st_ctime != before.st_ctime)
         rc = PTA_INVALID;
     close(fd);
+    if (rfd >= 0)
+        close(rfd);
     uint8_t hash[32];
     pt_sha256_final(&sha, hash);
     while (!rc) {

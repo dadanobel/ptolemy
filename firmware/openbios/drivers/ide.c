@@ -32,7 +32,14 @@ do { printk("IDE - %s: " fmt, __func__ , ##args); } while (0)
 #endif
 
 /* DECLARE data structures for the nodes.  */
-DECLARE_UNNAMED_NODE( ob_ide, 0, sizeof(struct ide_drive*) );
+enum { IDE_WINDOW = 16 };
+struct ide_instance {
+	struct ide_drive *drive;
+	unsigned long long next, first;
+	unsigned int cached;
+	unsigned char *window;
+};
+DECLARE_UNNAMED_NODE( ob_ide, 0, sizeof(struct ide_instance) );
 DECLARE_UNNAMED_NODE( ob_ide_ctrl, 0, sizeof(int));
 
 /*
@@ -400,7 +407,13 @@ ob_ide_pio_data_in(struct ide_drive *drive, struct ata_command *cmd)
 		return 1;
 	}
 
-	ob_ide_write_registers(drive, cmd);
+	/*
+	 * a 48-bit command is its tasklet: each register written twice
+	 */
+	if (cmd->command == WIN_READ_EXT)
+		ob_ide_write_tasklet(drive, cmd);
+	else
+		ob_ide_write_registers(drive, cmd);
 
 	/*
 	 * now read the data
@@ -816,10 +829,9 @@ ob_ide_read_ata_lba48(struct ide_drive *drive, unsigned long long block,
 	cmd->task[7] = block >> 24;
 	cmd->task[8] = (u64) block >> 32;
 	cmd->task[9] = (u64) block >> 40;
+	cmd->device_head = IDEHEAD_LBA;
 
 	cmd->command = WIN_READ_EXT;
-
-	ob_ide_write_tasklet(drive, cmd);
 
 	return ob_ide_pio_data_in(drive, cmd);
 }
@@ -903,6 +915,7 @@ ob_ide_fixup_id(struct hd_driveid *id)
 	ob_ide_fixup_string(id->model, 40);
 	id->config = __le16_to_cpu(id->config);
 	id->lba_capacity = __le32_to_cpu(id->lba_capacity);
+	id->lba_capacity_2 = __le64_to_cpu(id->lba_capacity_2);
 	id->cyls = __le16_to_cpu(id->cyls);
 	id->heads = __le16_to_cpu(id->heads);
 	id->sectors = __le16_to_cpu(id->sectors);
@@ -951,6 +964,7 @@ ob_ide_identify_drive(struct ide_drive *drive)
 #ifdef CONFIG_IDE_LBA48
 		if ((id.command_set_2 & 0x0400) && (id.cfs_enable_2 & 0x0400)) {
 			drive->addressing = ide_lba48;
+			drive->sectors = id.lba_capacity_2;
 			drive->max_sectors = 65535;
 		} else
 #endif
@@ -1164,13 +1178,56 @@ ob_ide_max_transfer(int *idx)
 	PUSH(drive->max_sectors * drive->bs);
 }
 
+/* Buffer adjacent short reads only on fixed-size ATA media served by this read-only node. */
+static int
+ob_ide_boot_read(struct ide_instance *instance, unsigned long long block,
+                 unsigned char *dest, unsigned int count)
+{
+	struct ide_drive *drive = instance->drive;
+	int adjacent = block == instance->next;
+	unsigned int window = IDE_WINDOW;
+	instance->next = ~0ULL;
+	if (adjacent && drive->type == ide_type_ata && drive->addressing != ide_chs &&
+	    drive->bs == 512 && count < IDE_WINDOW && block < drive->sectors) {
+		if (block >= instance->first && block - instance->first < instance->cached) {
+			unsigned int offset = block - instance->first;
+			if (count <= instance->cached - offset) {
+				memcpy(dest, instance->window + 512 * offset, 512 * count);
+				instance->next = block + count;
+				return 0;
+			}
+		}
+		if (window > drive->sectors - block)
+			window = drive->sectors - block;
+		if (window > drive->max_sectors)
+			window = drive->max_sectors;
+		if (window > count) {
+			if (!instance->window)
+				instance->window = malloc(512 * IDE_WINDOW);
+			if (instance->window && !ob_ide_read_sectors(drive, block, instance->window, window)) {
+				instance->first = block;
+				instance->cached = window;
+				instance->next = block + count;
+				memcpy(dest, instance->window, 512 * count);
+				return 0;
+			}
+		}
+	}
+	/* A bad speculative neighbour must not turn a readable request into an error. */
+	instance->cached = 0;
+	if (ob_ide_read_sectors(drive, block, dest, count))
+		return 1;
+	instance->next = block + count;
+	return 0;
+}
+
 static void
-ob_ide_read_blocks(int *idx)
+ob_ide_read_blocks(struct ide_instance *instance)
 {
 	cell n = POP(), cnt=n;
 	ucell blk = POP();
 	unsigned char *dest = (unsigned char *)cell2pointer(POP());
-	struct ide_drive *drive = *(struct ide_drive **)idx;
+	struct ide_drive *drive = instance->drive;
 
         IDE_DPRINTF("ob_ide_read_blocks %lx block=%ld n=%ld\n",
                     (unsigned long)dest, (unsigned long)blk, (long)n);
@@ -1180,7 +1237,7 @@ ob_ide_read_blocks(int *idx)
 		if (len > drive->max_sectors)
 			len = drive->max_sectors;
 
-		if (ob_ide_read_sectors(drive, blk, dest, len)) {
+		if (ob_ide_boot_read(instance, blk, dest, len)) {
 			IDE_DPRINTF("ob_ide_read_blocks: error\n");
 			RET(0);
 		}
@@ -1204,7 +1261,7 @@ ob_ide_block_size(int *idx)
 }
 
 static void
-ob_ide_open(int *idx)
+ob_ide_open(struct ide_instance *instance)
 {
 	int ret=1;
 	phandle_t ph;
@@ -1213,9 +1270,13 @@ ob_ide_open(int *idx)
 	PUSH(find_ih_method("drive", my_self()));
 	fword("execute");
 	drive = cell2pointer(POP());
-	*(struct ide_drive **)idx = drive;
+	instance->drive = drive;
+	instance->next = ~0ULL;
+	instance->first = 0;
+	instance->cached = 0;
+	instance->window = NULL;
 
-	IDE_DPRINTF("opening channel %d unit %d\n", idx[1], idx[0]);
+	IDE_DPRINTF("opening drive %d unit %d\n", drive->nr, drive->unit);
 	dump_drive(drive);
 
 	if (drive->type != ide_type_ata)
@@ -1233,9 +1294,10 @@ ob_ide_open(int *idx)
 }
 
 static void
-ob_ide_close(struct ide_drive *drive)
+ob_ide_close(struct ide_instance *instance)
 {
 	selfword("close-deblocker");
+	free(instance->window);
 }
 
 static void
@@ -1615,6 +1677,11 @@ int macio_ide_init(const char *path, uint32_t addr, int nb_channels)
 
 		set_property(dnode, "model", ((current_channel == 3) ?
 			     "ata-3" : "ata-4"), strlen("ata-*") + 1);
+
+		/* Mac OS X's driver for this cell uses 48-bit addresses
+		 * only when the node has this property */
+		if (!is_oldworld())
+			set_property(dnode, "lba-48", "", 0);
 
 		set_property(dnode, "AAPL,connector", "ata",
                              strlen("ata") + 1);

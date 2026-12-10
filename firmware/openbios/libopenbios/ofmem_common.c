@@ -109,18 +109,23 @@ int ofmem_posix_memalign( void **memptr, size_t alignment, size_t size )
 	for( pp=&ofmem->mfree; *pp && (**pp).size < size; pp = &(**pp).next ) {
 	}
 
-	/* waste at most 4K by taking an entry from the freelist */
-	if( *pp && (**pp).size > size + 0x1000 ) {
+	/* waste at most 4K by taking an entry from the freelist. Ptolemy: the test was inverted (only blocks more than 4K
+	 * larger were taken), so a freed block of the same size never came back and every open and close of a file - its
+	 * B-tree cache, its volume - grew the heap: Apple's Field Diagnostics ran it dry after some 40 files. An entry is
+	 * taken only where the request needs no shift for alignment: its descriptor, at the entry, stays the one free()
+	 * reads. */
+	if( *pp && (**pp).size <= size + 0x1000 ) {
 		/* Alignment should be on physical not virtual address */
 		pa = va2pa((uintptr_t)*pp + sizeof(alloc_desc_t));
-		pa = align_ptr(pa, alignment);
-		ret = (void *)pa2va(pa);
+		if( align_ptr(pa, alignment) == pa ) {
+			ret = (void *)pa2va(pa);
 
-		memset( ret, 0, (**pp).size - sizeof(alloc_desc_t) );
-		*pp = (**pp).next;
+			memset( ret, 0, (**pp).size - sizeof(alloc_desc_t) );
+			*pp = (**pp).next;
 
-		*memptr = ret;
-		return 0;
+			*memptr = ret;
+			return 0;
+		}
 	}
 
 	top = ofmem_arch_get_heap_top();
@@ -136,7 +141,11 @@ int ofmem_posix_memalign( void **memptr, size_t alignment, size_t size )
 	}
 
 	d = (alloc_desc_t*)((uintptr_t)ret - sizeof(alloc_desc_t));
-	ofmem->next_malloc += size;
+	/* Ptolemy: the next block starts after this one, not at the old top plus size: with an alignment shift the old
+	 * sum ended inside this block, so the next block overlapped its tail, and once freed blocks came back (the
+	 * freelist test) clearing a reused block zeroed the head of its live neighbour - the USB configuration
+	 * descriptors, whose bLength 0 hid the keyboard from Open Firmware. */
+	ofmem->next_malloc = (char *)d + size;
 
 	d->next = NULL;
 	d->size = size;
@@ -451,6 +460,8 @@ static ucell find_area( ucell align, ucell size, range_t *r,
 		OFMEM_TRACE("warning: bad alignment " FMT_ucellx " rounded up to " FMT_ucellx "\n", old_align, align);
 	}
 
+	if( reverse && (size > max || max - size < min) )
+		return -1; /* Ptolemy: max - size would wrap and look free (b6-c267) */
 	base = reverse ? max - size : min;
 	r2 = reverse ? NULL : r;
 
@@ -502,7 +513,16 @@ static phys_addr_t ofmem_claim_phys_( phys_addr_t phys, ucell size, ucell align,
 		ofmem_update_translations();
 		return phys;
 	}
-	phys = find_area( align, size, ofmem->phys_range, min, max, reverse );
+	/* Ptolemy: top-down searches over all of RAM start below its top eighth (at most 64 MiB). Apple's Open Firmware
+	 * hands out aligned claims low, and Apple's Field Diagnostics (INDY "diags") claims fixed addresses just below
+	 * RAM top - 4 MiB for its font buffers (ten tries 4 MiB apart). What does not fit lower still gets the top. */
+	if( reverse && max == get_ram_size() ) {
+		ucell reserve = max / 8 < 64 * 1024 * 1024 ? max / 8 : 64 * 1024 * 1024;
+		phys = find_area( align, size, ofmem->phys_range, min, max - reserve, reverse );
+		if( phys == -1 )
+			phys = find_area( align, size, ofmem->phys_range, min, max, reverse );
+	} else
+		phys = find_area( align, size, ofmem->phys_range, min, max, reverse );
 	if( phys == -1 ) {
 		printk("ofmem_claim_phys - out of space (failed request for " FMT_ucellx " bytes)\n", size);
 		return -1;
@@ -617,7 +637,7 @@ ucell ofmem_claim( ucell addr, ucell size, ucell align )
 	ofmem_t *ofmem = ofmem_arch_get_private();
 	ucell virt;
 	phys_addr_t phys;
-	ucell offs = addr & (PAGE_SIZE - 1);
+	ucell offs = align ? 0 : addr & (PAGE_SIZE - 1); /* Ptolemy: with an alignment addr is ignored (ASD passes -1) */
 
 	OFMEM_TRACE("ofmem_claim " FMT_ucellx " " FMT_ucellx " " FMT_ucellx "\n", addr, size, align );
 	virt = phys = 0;

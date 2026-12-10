@@ -4,15 +4,20 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <sys/clonefile.h>
 #include <sys/disk.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+extern char **environ;
 enum {
     CAPACITY = 32,
     APM_BYTES = 32768,
@@ -479,6 +484,65 @@ PtBlock *pt_block_open(const char *path, int writable, PtEvent *completion) {
 }
 PtBlock *pt_block_open_optical(const char *path, PtEvent *completion) {
     return open_block(path, 0, 1, completion);
+}
+int pt_block_media(const char *path) {
+    const char *dot = strrchr(path, '.');
+    struct stat st;
+    uint8_t head[2048], at[8];
+    int kind = PT_MEDIA_ATTACH, fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0)
+        return kind;
+    /* What open_block takes as it is: whole 512-byte blocks without a UDIF trailer or a QCOW header. */
+    if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= (off_t)sizeof head && !(st.st_size & 511) &&
+        pread(fd, at, 4, st.st_size - 512) == 4 && memcmp(at, "koly", 4) &&
+        pread(fd, head, sizeof head, 0) == (ssize_t)sizeof head && memcmp(head, "QFI\xfb", 4)) {
+        if (dot && (!strcasecmp(dot, ".iso") || !strcasecmp(dot, ".cdr") || !strcasecmp(dot, ".toast")) &&
+            !(st.st_size % 2048))
+            kind = PT_MEDIA_OPTICAL;
+        else if ((!memcmp(head, "ER", 2) &&
+                  (!memcmp(head + 512, "PM", 2) || (pread(fd, at, 2, 2048) == 2 && !memcmp(at, "PM", 2)))) ||
+                 !memcmp(head + 1024, "BD", 2) || !memcmp(head + 1024, "H+", 2) || !memcmp(head + 1024, "HX", 2) ||
+                 (pread(fd, at, 6, 32768) == 6 && !memcmp(at + 1, "CD001", 5)))
+            kind = PT_MEDIA_DISK;
+    }
+    close(fd);
+    return kind;
+}
+int pt_block_descriptor(const char *const argv[]) {
+    int pair[2], fd = -1, status;
+    pid_t pid;
+    posix_spawn_file_actions_t actions;
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair))
+        return -1;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, pair[1], 1);
+    posix_spawn_file_actions_addclose(&actions, pair[0]);
+    int e = posix_spawnp(&pid, argv[0], &actions, NULL, (char *const *)argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    close(pair[1]);
+    if (!e) {
+        char bytes[64];
+        union {
+            struct cmsghdr header;
+            char space[CMSG_SPACE(sizeof(int))];
+        } control;
+        struct iovec io = {bytes, sizeof bytes};
+        struct msghdr message = {
+                .msg_iov = &io, .msg_iovlen = 1, .msg_control = &control, .msg_controllen = sizeof control};
+        ssize_t n;
+        do /* until the tool has asked the user, or has gone */
+            n = recvmsg(pair[0], &message, 0);
+        while (n < 0 && errno == EINTR);
+        struct cmsghdr *c = n > 0 ? CMSG_FIRSTHDR(&message) : NULL;
+        if (c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS && c->cmsg_len >= CMSG_LEN(sizeof(int))) {
+            memcpy(&fd, CMSG_DATA(c), sizeof fd);
+            fcntl(fd, F_SETFD, FD_CLOEXEC);
+        }
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+        }
+    }
+    close(pair[0]);
+    return fd;
 }
 uint64_t pt_block_size(const PtBlock *b) {
     return b ? b->bytes : 0;

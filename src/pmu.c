@@ -75,6 +75,47 @@ static void nd_pmu_fault(PtPmu *p, unsigned reason) {
     }
     f->count++;
 }
+/* The PMU protocol's lengths, per command: argument bytes (-1: a count byte comes first) and the reply as the host
+ * reads it (-1: the PMU sends a count first; 0: none; 1: one byte; N > 1: N - 1 bytes). Taken from the tables Mac OS X
+ * 10.2's ApplePMU reads (cmdLengthTable, rspLengthTable; processPMURequest, disassembled in u491); every command Tiger
+ * and Leopard send agrees with them. Before, an unlisted command took a count byte: Jaguar's 0x82 (no arguments) then
+ * swallowed its next commands, so it never read the clock (1969) and its restart never arrived (u481, u487, u491). */
+static const int8_t pmu_args[256] = {
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,  /* 00 */
+     1,  1, -1, -1, -1, -1, -1, -1,  0,  0, -1, -1, -1, -1, -1,  0,  /* 10 */
+    -1,  0,  2,  1,  1, -1, -1, -1,  0, -1, -1, -1, -1, -1, -1, -1,  /* 20 */
+     4, 20, -1,  3, -1, -1, -1, -1,  0,  0,  2,  2, -1, -1, -1, -1,  /* 30 */
+     1,  1, -1, -1, -1, -1, -1, -1,  0,  0, -1, -1,  1, -1, -1, -1,  /* 40 */
+     1,  0,  2,  2, -1,  1,  3,  1,  0,  1,  0,  0,  0, -1, -1, -1,  /* 50 */
+     2, -1,  2,  0, -1, -1, -1, -1,  0,  0,  0,  0,  0,  0, -1, -1,  /* 60 */
+     1,  1,  1, -1, -1, -1, -1, -1,  0,  0, -1, -1, -1,  5,  4,  4,  /* 70 */
+     4, -1,  0, -1, -1, -1, -1, -1,  0, -1, -1, -1, -1, -1, -1, -1,  /* 80 */
+     1,  2, -1, -1, -1, -1, -1, -1,  0,  0, -1, -1, -1, -1, -1, -1,  /* 90 */
+     2,  2,  2,  4, -1,  0, -1, -1,  1,  1,  3,  2, -1, -1, -1, -1,  /* a0 */
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,  /* b0 */
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,  /* c0 */
+     0, -1, -1, -1, -1, -1, -1, -1,  1,  1, -1, -1,  0,  0, -1, -1,  /* d0 */
+    -1,  4,  0, -1, -1, -1, -1, -1,  3, -1,  0, -1,  0, -1, -1,  0,  /* e0 */
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,  /* f0 */
+};
+static const int8_t pmu_reply[256] = {
+     0,  0,  0,  0,  0,  0,  0,  0, -1, -1, -1, -1, -1, -1, -1, -1,  /* 00 */
+     0,  0,  0,  0,  0,  0,  0,  0,  2,  2, -1, -1, -1, -1, -1,  0,  /* 10 */
+     0,  0,  0,  0,  0,  0,  0,  0, -1, -1, -1, -1, -1, -1, -1, -1,  /* 20 */
+     0,  0,  0,  0,  0,  0,  0,  0,  5, 21, -1,  2, -1, -1, -1, -1,  /* 30 */
+     0,  0,  0,  0,  0,  0,  0,  0,  2,  2, -1, -1,  0, -1, -1, -1,  /* 40 */
+     0,  0,  0,  0,  0,  0,  0,  0,  2,  0,  3,  3, -1, -1, -1, -1,  /* 50 */
+     0,  0,  0,  3,  0,  0,  0,  0,  4,  4,  3,  9, -1, -1, -1, -1,  /* 60 */
+     0,  0,  0,  0,  0,  0,  0,  0, -1, -1, -1, -1, -1,  1,  1,  1,  /* 70 */
+     0,  0,  0,  0,  0,  0,  0,  0,  6, -1, -1, -1, -1, -1, -1, -1,  /* 80 */
+     0,  0,  0,  0,  0,  0,  0,  0,  2,  2, -1, -1, -1, -1, -1, -1,  /* 90 */
+     0,  0,  0,  0,  0,  0,  0,  0,  2,  0,  0,  0, -1, -1, -1, -1,  /* a0 */
+     0,  0,  0,  0,  0,  0,  0,  0, -1, -1, -1, -1, -1, -1, -1, -1,  /* b0 */
+     0,  0,  0,  0,  0,  0,  0,  0, -1, -1, -1, -1, -1, -1, -1, -1,  /* c0 */
+     0,  0,  0,  0,  0,  0,  0,  0,  2,  2, -1, -1,  2, -1, -1, -1,  /* d0 */
+     0,  0,  1,  0,  0,  0,  0,  0, -1, -1,  2, -1, -1, -1, -1,  0,  /* e0 */
+     0,  0,  0,  0,  0,  0,  0,  0, -1, -1, -1, -1, -1, -1, -1, -1,  /* f0 */
+};
 /* Executes a complete PMU command and builds its reply: real-time clock, PRAM, interrupt mask, ADB (no devices
  * behind it), battery state, power control, shutdown and restart. */
 static void nd_pmu_reply(PtPmu *p) {
@@ -210,10 +251,28 @@ static void nd_pmu_reply(PtPmu *p) {
     default:
         p->unhandled_commands++;
         p->unknown[p->cmd >> 3] |= (uint8_t)(1u << (p->cmd & 7));
+        if (pmu_reply[p->cmd] > 0) /* zeros of the reply's length: the host stays in step */
+            p->reply_size = pmu_reply[p->cmd] > 1 ? (unsigned)pmu_reply[p->cmd] - 1 : 1;
         break;
     }
 ready:
     p->state = p->reply_size || p->variable_response ? 2 : 0;
+    static int all = -1;
+    static unsigned shown;
+    if (all < 0) {
+        const char *v = getenv("PT_POWER_TRACE"); /* "all" (development): every command with its bytes and reply */
+        all = v && !strcmp(v, "all");
+    }
+    if (all && shown < 4000) {
+        shown++;
+        fprintf(stderr, "pmu %.3f s: cmd %02x in", (double)p->now / 1e9, p->cmd);
+        for (unsigned k = 0; k < n && k < 16; k++)
+            fprintf(stderr, " %02x", p->input[k]);
+        fprintf(stderr, "; reply %u:", p->reply_size);
+        for (unsigned k = 0; k < p->reply_size && k < 16; k++)
+            fprintf(stderr, " %02x", r[k]);
+        fprintf(stderr, "%s\n", p->unknown[p->cmd >> 3] & (1u << (p->cmd & 7)) ? " (unhandled)" : "");
+    }
     nd_pmu_irq(p);
 }
 /* A new PMU command byte arrived: resets the transfer and learns how many argument bytes follow. */
@@ -222,55 +281,9 @@ static void nd_pmu_start(PtPmu *p, uint8_t command) {
     p->received = p->sent = p->reply_size = 0;
     memset(p->input, 0, sizeof p->input);
     p->state = 1;
-    p->variable_input = 0;
-    p->variable_response = 0;
-    p->need = 0;
-    switch (command) {
-    case 0x10:
-    case 0x11:
-    case 0x40:
-    case 0x41:
-    case 0x70:
-    case 0xd9:
-        p->need = 1;
-        break;
-    case 0x30:
-    case 0x7e:
-    case 0x7f:
-        p->need = 4;
-        break;
-    case 0xe8:
-        p->need = 3;
-        p->variable_response = 1;
-        break;
-    case 0x20:
-        p->variable_input = 1;
-        break;
-    case 0x6f:
-    case 0x8f:
-    case 0x9a:
-    case 0xdf:
-        p->variable_input = p->variable_response = 1;
-        break;
-    case 0x78:
-        p->variable_response = 1;
-        break;
-    case 0x18:
-    case 0x19:
-    case 0x21:
-    case 0x38:
-    case 0x48:
-    case 0x49:
-    case 0x6b:
-    case 0xd0:
-    case 0xdc:
-    case 0xea:
-        break;
-    default:
-        p->variable_input = 1;
-        p->variable_response = !!(command & 8);
-        break;
-    }
+    p->need = pmu_args[command] > 0 ? (unsigned)pmu_args[command] : 0;
+    p->variable_input = pmu_args[command] < 0;
+    p->variable_response = pmu_reply[command] < 0;
     if (!p->need && !p->variable_input)
         nd_pmu_reply(p);
 }

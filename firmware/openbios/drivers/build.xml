@@ -41,5 +41,6 @@
  <fcode source="cgthree.fs" name="QEMU,cgthree.bin" condition="DRIVER_SBUS" />
  <fcode source="vga.fs" name="QEMU,VGA.bin" condition="DRIVER_VGA" />
  <fcode source="ptolemy-radeon.fs" name="Ptolemy,Radeon.bin" condition="DRIVER_VGA" />
+ <fcode source="ptolemy-vsa100.fs" name="Ptolemy,VSA100.bin" condition="DRIVER_VGA" />
 
 </build>

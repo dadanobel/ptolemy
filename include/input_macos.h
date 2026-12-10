@@ -23,6 +23,7 @@
 /* Guest image in view points (flipped); empty = whole view. The absolute pointer maps through it, and
  * inside it the host cursor is hidden: the guest draws its own. Set by the presenter, main thread. */
 @property(nonatomic) NSRect guestRect;
+@property(nonatomic) NSSize guestRasterSize;
 /* Keyboard stays active; used while a host-only surface owns the picture. */
 @property(nonatomic) BOOL pointerSuspended;
 /* The guest has hidden its cursor (a game): keep the host arrow visible over the guest image,

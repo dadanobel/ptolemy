@@ -5,6 +5,7 @@
  * until a socket, a deadline or a wake byte from a vCPU callback (job/transfer done, stop) needs it. */
 #include "pt_agent.h"
 #include "pt_export.h"
+#include "pt_forks.h"
 #include "optics/diagnostics.h"
 #include "pt_sha256.h"
 #include "net_stream.h"
@@ -25,7 +26,9 @@
 
 typedef struct { /* one host -> guest file, or clipboard text (mem, op 3) */
     int active, begun, committed, cancel, done, failed, fd, client;
+    int rfd; /* PTA_XFORKS: the resource fork, after head in the stream and before the data fork */
     uint32_t id, timeout_ms, kind;
+    uint8_t head[PTA_FORKS_HEAD];
     uint64_t size, served, start, last;
     uint8_t *mem; /* last: when the guest last took a new chunk */
     uint8_t sha[32];
@@ -96,10 +99,28 @@ static int valid_request(const uint8_t *b, uint32_t n) {
     }
     return at == n;
 }
+/* k bytes at off of the transfer's stream: the text, the file, or for PTA_XFORKS the head, the resource fork and
+ * the data fork one after another. 0 when read in full. */
+static int stream_read(const Transfer *x, uint8_t *out, uint32_t k, uint64_t off) {
+    if (!x->mem)
+        return pt_forks_read(x->fd, x->rfd, x->kind == PTA_XFORKS ? x->head : NULL, off, out, k) != 0;
+    memcpy(out, x->mem + off, k);
+    return 0;
+}
+/* A transfer's files closed and its buffer freed. */
+static void transfer_close(Transfer *x) {
+    if (x->fd >= 0)
+        close(x->fd);
+    if (x->rfd >= 0)
+        close(x->rfd);
+    free(x->mem);
+}
 /* Op 2 body: path length, absolute host path, name length, guest file name (no '/', not hidden, <=255 bytes).
  * The file is hashed here (serve thread, no lock held), before the guest sees it; COMMIT also needs the same hash
- * over what was served. */
-static const char *prepare_transfer(Transfer *x, const uint8_t *b, uint32_t n, uint32_t seconds, int fd) {
+ * over what was served. For a guest that takes them (caps), a file with a resource fork or Finder information goes
+ * as PTA_XFORKS: a classic Mac OS application is nothing without them. */
+static const char *prepare_transfer(Transfer *x, const uint8_t *b, uint32_t n, uint32_t seconds, int fd,
+                                    uint32_t caps) {
     if (n < 8)
         return "invalid transfer request\n";
     uint32_t pn = get32(b);
@@ -120,41 +141,47 @@ static const char *prepare_transfer(Transfer *x, const uint8_t *b, uint32_t n, u
         close(f);
         return "not a regular file\n";
     }
-    if ((uint64_t)st.st_size > PTA_XLIMIT) {
-        close(f);
+    memset(x, 0, sizeof *x);
+    x->fd = f;
+    x->rfd = -1;
+    x->size = (uint64_t)st.st_size;
+    if (caps & PTA_CAP_FORKS) {
+        static const uint8_t none[PTA_FORKS_HEAD];
+        x->rfd = pt_forks_source(path, x->head);
+        if (x->rfd >= 0)
+            fcntl(x->rfd, F_SETFD, FD_CLOEXEC);
+        pt_forks_clean(x->head);
+        if (memcmp(x->head, none, sizeof none)) {
+            x->kind = PTA_XFORKS;
+            x->size += PTA_FORKS_HEAD + pt_forks_rsize(x->head);
+        }
+    }
+    if (x->size > PTA_XLIMIT) {
+        transfer_close(x);
         return "larger than 4 GB, the limit for copying into the guest\n";
     }
     PtSha256 h;
     pt_sha256_init(&h);
     static uint8_t chunk[PTA_CHUNK];
-    uint64_t total = 0;
-    for (ssize_t k; (k = read(f, chunk, sizeof chunk)) != 0;) {
-        if (k < 0) {
-            if (errno == EINTR)
-                continue;
-            close(f);
+    for (uint64_t at = 0, k; at < x->size; at += k) {
+        k = x->size - at < sizeof chunk ? x->size - at : sizeof chunk;
+        if (stream_read(x, chunk, (uint32_t)k, at)) {
+            transfer_close(x);
             return "host read error\n";
         }
         pt_sha256_update(&h, chunk, (size_t)k);
-        total += (uint64_t)k;
     }
-    if (total != (uint64_t)st.st_size) {
-        close(f);
-        return "host file changed while hashing\n";
-    }
-    memset(x, 0, sizeof *x);
     pt_sha256_final(&h, x->sha);
     pt_sha256_init(&x->run);
     memcpy(x->name, b + 8 + pn, nn);
     x->name[nn] = 0;
-    x->fd = f;
-    x->size = total;
     x->client = fd;
     x->timeout_ms = seconds * 1000;
-    fprintf(stderr, "Ptolemy Agent: transfer: %s -> %s (%llu bytes)\n", path, x->name, (unsigned long long)total);
+    fprintf(stderr, "Ptolemy Agent: transfer: %s -> %s (%llu bytes%s)\n", path, x->name, (unsigned long long)x->size,
+            x->kind == PTA_XFORKS ? ", with its resource fork and Finder information" : "");
     return NULL;
 }
-/* Op 3 body: UTF-8 text (<= 1 MiB) for the Tiger pasteboard, sent as a kind-1 transfer from memory. */
+/* Op 3 body: UTF-8 text (<= 1 MiB) for the guest's pasteboard, sent as a kind-1 transfer from memory. */
 static void prepare_clipboard(Transfer *x, uint8_t *text, uint32_t n, uint32_t seconds, int fd) {
     PtSha256 h;
     memset(x, 0, sizeof *x);
@@ -165,7 +192,7 @@ static void prepare_clipboard(Transfer *x, uint8_t *text, uint32_t n, uint32_t s
     strcpy(x->name, "clipboard");
     x->kind = PTA_XCLIPBOARD;
     x->mem = text;
-    x->fd = -1;
+    x->fd = x->rfd = -1;
     x->size = n;
     x->client = fd;
     x->timeout_ms = seconds * 1000;
@@ -234,13 +261,14 @@ static void accept_request(PtAgent *a) {
         pthread_mutex_unlock(&a->lock);
         return;
     } else if (op == 2) {
+        uint32_t caps = a->caps;
         pthread_mutex_unlock(&a->lock);
         Transfer x;
-        if ((why = prepare_transfer(&x, b, n, seconds, fd)))
+        if ((why = prepare_transfer(&x, b, n, seconds, fd, caps)))
             snprintf(message, sizeof message, "%s", why);
         pthread_mutex_lock(&a->lock);
-        if (!why && (!a->token || a->version < PTA_TRANSFER_VERSION || a->pending || a->x.active)) {
-            close(x.fd);
+        if (!why && (!a->token || a->version < PTA_TRANSFER_VERSION || a->pending || a->x.active || a->caps != caps)) {
+            transfer_close(&x);
             strcpy(message, "the guest agent changed state; try again\n");
             why = message;
         }
@@ -267,10 +295,15 @@ static void accept_request(PtAgent *a) {
             directory[dn] = 0;
             memcpy(guest, b + 8 + dn, gn);
             guest[gn] = 0;
+            /* A guest that takes a file with its forks (PTA_XFORKS) sends one the same way. */
+            uint32_t forks = a->caps & PTA_CAP_FORKS;
             pthread_mutex_unlock(&a->lock);
             PtExport *export = pt_export_open(directory, strrchr(guest, '/') + 1);
+            if (forks)
+                pt_export_forks(export);
             pthread_mutex_lock(&a->lock);
-            if (export && (a->token != owner || !(a->caps & PTA_CAP_EXPORT) || a->pending || a->x.active)) {
+            if (export && (a->token != owner || !(a->caps & PTA_CAP_EXPORT) || (a->caps & PTA_CAP_FORKS) != forks ||
+                           a->pending || a->x.active)) {
                 pthread_mutex_unlock(&a->lock);
                 pt_export_close(export);
                 pthread_mutex_lock(&a->lock);
@@ -281,10 +314,10 @@ static void accept_request(PtAgent *a) {
             else {
                 a->export = export;
                 uint8_t *q = a->request;
-                put32(q, 2);
+                put32(q, forks ? 3 : 2);
                 q += 4;
-                const char *args[] = {"/Ptolemy/files", guest};
-                for (unsigned i = 0; i < 2; i++) {
+                const char *args[] = {"/Ptolemy/files", guest, "forks"};
+                for (unsigned i = 0; i < (forks ? 3u : 2u); i++) {
                     unsigned k = (unsigned)strlen(args[i]);
                     put32(q, k);
                     q += 4;
@@ -426,9 +459,7 @@ static void *serve(void *opaque) {
                 close(xc);
             }
             pthread_mutex_lock(&a->lock);
-            if (x->fd >= 0)
-                close(x->fd);
-            free(x->mem);
+            transfer_close(x);
             fprintf(stderr, "Ptolemy Agent: transfer %u: %s", x->id, result);
             memset(x, 0, sizeof *x);
             pthread_mutex_unlock(&a->lock);
@@ -445,9 +476,7 @@ static void *serve(void *opaque) {
             reply(a->x.client, 0, 1, m, sizeof m - 1);
             close(a->x.client);
         }
-        if (a->x.fd >= 0)
-            close(a->x.fd);
-        free(a->x.mem);
+        transfer_close(&a->x);
     }
     pt_export_close(a->export);
     a->export = NULL;
@@ -548,7 +577,7 @@ int pt_agent_register_caps(PtAgent *a, uint32_t version, uint32_t caps, uint32_t
         *token = a->token;
         a->heartbeat = ticks();
         a->version = version;
-        a->caps = version >= 3 ? caps & (PTA_CAP_EXPORT | PTA_CAP_POINTER) : 0;
+        a->caps = version >= 3 ? caps & (PTA_CAP_EXPORT | PTA_CAP_POINTER | PTA_CAP_FORKS) : 0;
         memset(&a->pointer, 0, sizeof a->pointer);
         rc = PTA_OK;
     }
@@ -711,8 +740,7 @@ int pt_agent_xchunk(PtAgent *a, uint32_t t, uint32_t id, uint32_t off, uint8_t o
         int ahead = off == x->served, repeat = (uint64_t)off + k <= x->served && off < x->served;
         /* pread on the vCPU thread under the lock (64 KiB, usually page cache); prefetch ahead if this ever stalls */
         if (off <= x->size && (ahead || repeat)) {
-            ssize_t r = !k ? 0 : x->mem ? (memcpy(out, x->mem + off, k), (ssize_t)k) : pread(x->fd, out, k, off);
-            if (r == (ssize_t)k) {
+            if (!stream_read(x, out, k, off)) {
                 if (ahead) {
                     pt_sha256_update(&x->run, out, k);
                     x->served += k;

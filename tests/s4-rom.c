@@ -91,11 +91,24 @@ int main(void) {
     }
     assert(cell(property(1, "interrupt-parent"), 0) == 42);
     Property *p = property(2, "model");
-    assert(p->n == 8 && !memcmp(p->bytes, "343S0184", 8));
+    /* Mac OS X (AppleScreamerAudio::probe): OSData::isEqualTo, the first eight bytes of a property at least as
+     * long. Mac OS 9 (SndHWPluginMgrLib): RegistryPropertyGet into a buffer nothing cleared, then a C string
+     * comparison, so the terminator has to come with the property. */
+    char buffer[256];
+    memset(buffer, 0xaa, sizeof buffer);
+    memcpy(buffer, p->bytes, p->n);
+    assert(p->n >= 8 && !memcmp(p->bytes, "343S0184", 8) && !strcmp(buffer, "343S0184"));
     assert(cell(property(2, "#-outputs"), 0) == 1 && !cell(property(2, "#-inputs"), 0));
     assert(cell(property(2, "sample-rates"), 0) == (44100u << 16));
     p = property(2, "sound-objects");
     assert(!p->bytes[p->n - 1] && strstr((char *)p->bytes, "model OutputPort") &&
            strstr((char *)p->bytes, "port-connection 2 ") && strstr((char *)p->bytes, "port-type 0x6973706b "));
+    /* Mac OS 9's port handler: version 1, the output in slot 0, key and value pairs only, an empty string last. */
+    assert(cell(property(2, "object-model-version"), 0) == 1 && strstr((char *)p->bytes, " index 0 "));
+    assert(p->n == strlen((char *)p->bytes) + 2 && !p->bytes[p->n - 2]);
+    unsigned words = 1;
+    for (const char *c = (char *)p->bytes; *c; c++)
+        words += *c == ' ' && c[1] != ' ';
+    assert(words % 2 && !strncmp((char *)p->bytes, "output ", 7));
     puts("PASS: exact fork sound-node builder, feature/signature gates, DMA offsets, IRQs and Apple probe bytes");
 }

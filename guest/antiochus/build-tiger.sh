@@ -8,7 +8,7 @@ case "${ANT_ICON_VARIANT:-tiger}" in tiger) icon=Tiger;; leopard) icon=Leopard;;
 app=build/Antiochus.app/Contents
 mkdir -p build/obj "$app/MacOS" "$app/Resources"
 flags='-std=gnu99 -O2 -Wall -Wextra -fno-common -fno-fast-math -mcpu=750 -mno-altivec -mno-fused-madd'
-for name in bench cpu ppc gpu image veclib panion panion_oracle panion_gl; do
+for name in bench cpu media422 ppc gpu image veclib panion panion_oracle panion_gl; do
     "$PT_TIGER_CC" $flags -Isrc -c "src/$name.c" -o "build/obj/$name.o"
 done
 "$PT_TIGER_CC" $flags -mcpu=7450 -maltivec -faltivec -Isrc -c src/vmx.c -o build/obj/vmx.o
@@ -16,7 +16,7 @@ done
 "$PT_TIGER_CC" $flags -fobjc-exceptions -Isrc -c src/conformance.m -o build/obj/conformance.o
 "$PT_TIGER_CC" $flags -fobjc-exceptions -Isrc -c src/window.m -o build/obj/window.o
 "$PT_TIGER_CC" $flags -Isrc -c src/presentation.c -o build/obj/presentation.o
-"$PT_TIGER_CC" $flags -fobjc-exceptions build/obj/panion.o build/obj/panion_oracle.o build/obj/panion_gl.o build/obj/conformance.o build/obj/fork-view.o build/obj/window.o build/obj/veclib.o build/obj/presentation.o build/obj/bench.o build/obj/cpu.o build/obj/ppc.o build/obj/gpu.o build/obj/image.o build/obj/vmx.o \
+"$PT_TIGER_CC" $flags -fobjc-exceptions build/obj/panion.o build/obj/panion_oracle.o build/obj/panion_gl.o build/obj/conformance.o build/obj/fork-view.o build/obj/window.o build/obj/veclib.o build/obj/presentation.o build/obj/bench.o build/obj/cpu.o build/obj/media422.o build/obj/ppc.o build/obj/gpu.o build/obj/image.o build/obj/vmx.o \
     -Wl,-force_cpusubtype_ALL -framework Cocoa -framework ApplicationServices -framework Accelerate -framework QuartzCore -framework OpenGL -o "$app/Resources/antiochus-worker"
 "$PT_TIGER_CC" $flags -Isrc -c src/score.c -o build/obj/score.o
 "$PT_TIGER_CC" $flags -fobjc-exceptions -Isrc -c src/Antiochus.m -o build/obj/Antiochus.o

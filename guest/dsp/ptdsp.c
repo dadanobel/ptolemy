@@ -18,8 +18,8 @@
 // The switch: ~/.MacOSX/ptdsp.off (made by hand; earlier builds' agent menu made it). With it the library registers
 // nothing and forwards everything. PTDSP_DEBUG=1: every call on stderr.
 #include <ApplicationServices/ApplicationServices.h>
-#include <dlfcn.h>
 #include <mach-o/dyld.h>
+#include <mach-o/ldsyms.h>
 #include <mach-o/loader.h>
 #include <mach-o/nlist.h>
 #include <stdint.h>
@@ -182,8 +182,7 @@ static const char *image_name(const struct mach_header *mh) /* the install name,
 /* Points one image's lazy and non-lazy symbol pointers for the calls in rebind at the shim's replacements. */
 static void point(const struct mach_header *mh, intptr_t slide)
 {
-    Dl_info self;
-    if (dladdr((const void *)point, &self) && self.dli_fbase == (const void *)mh)
+    if (mh == &_mh_dylib_header) /* the linker's name for this library's header: no dladdr before 10.3 */
         return; /* this library's own pointers stay on the originals */
     const struct load_command *lc = (const struct load_command *)(mh + 1);
     const struct segment_command *linkedit = NULL;

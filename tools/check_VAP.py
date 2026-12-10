@@ -97,5 +97,5 @@ for owner in ['0', '1']:
     for vte in ['0', '1']:
         r = run([exe], {'OPTICS_RENDER_OWNER': owner, 'OPTICS_GPU_VTE': vte})
         m = re.search(r'full GPU VTE draws (\d+)', r.stderr)
-        assert m and int(m[1]) == (512 if vte == '1' else 0), r.stderr
+        assert m and int(m[1]) == (1024 if vte == '1' else 0), r.stderr  # 512 VTE cases x 2 depth modes
 print('PASS: native VAP input and full VTE contracts')

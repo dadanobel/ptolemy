@@ -75,6 +75,9 @@ int optics_frontend_gpu_wait_begin(PtRadeon *);
 void optics_frontend_gpu_wait_end(PtRadeon *, int released);
 int optics_trace(void); /* OPTICS_TRACE=1: development traces on */
 uint32_t optics_frontend_register(const PtRadeon *, uint32_t offset); /* current register value, no side effects */
+/* A Radeon 9000 (R200 3D state, r200.h): its 24-bit depth words hold Z in bits 23:0 and stencil in 31:24 (the R300's
+ * and the executor's: Z in 31:8, stencil in 7:0). */
+int optics_frontend_r200(const PtRadeon *);
 int optics_frontend_vram_offset(const PtRadeon *, uint64_t gpu, uint64_t *offset);
 int optics_frontend_gpu_read(PtRadeon *, uint64_t gpu, void *, size_t);
 /* Trapped CPU aperture accesses so far, and their bytes (for the OPTICS_HITCH log). */

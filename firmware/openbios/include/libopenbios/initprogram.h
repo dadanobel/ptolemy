@@ -21,6 +21,8 @@ extern struct context * volatile __context;
 extern unsigned int start_elf(void);
 
 extern int	arch_init_program(void);
+/* PPC: r2 for the client program (XCOFF TOC) */
+void arch_set_toc(uint32_t toc);
 extern void	init_program(void);
 
 void init_fcode_context(void);

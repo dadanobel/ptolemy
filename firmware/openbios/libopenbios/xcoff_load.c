@@ -234,6 +234,11 @@ xcoff_init_program(void)
 	feval("xcoff load-state >ls.file-type !");
 
 	arch_init_program();
+#ifdef CONFIG_PPC
+	/* The XCOFF entry is a function descriptor: code address, then the TOC. Enter with r2 = TOC, as Apple's
+	   Open Firmware does (Apple Hardware Test's diags uses r2 from its first instruction). */
+	arch_set_toc(((uint32_t *)(uintptr_t)ahdr->entry)[1]);
+#endif
 	
 	feval("-1 state-valid !");
 }

@@ -8,6 +8,12 @@ int sys_call(CPU *c) {
     abort();
 }
 
+/* A fixture starts from the paths the engine runs by default on the product's CPU (the 7447A), then sets what it
+ * tests. */
+__attribute__((constructor)) static void jit_test_paths(void) {
+    fast_paths(0x80030102);
+}
+
 static uint64_t rng = 0x9e3779b97f4a7c15u; /* xorshift64 state; a fixture may seed it first */
 static inline uint32_t rnd(void) {
     rng ^= rng << 13;
@@ -19,6 +25,7 @@ static inline uint32_t rnd(void) {
 /* Translate the one instruction `in` (next pc 0x2000) at code, between stp/mov and ldp/ret, and run it on c. */
 static inline void run1(uint32_t *code, uint32_t in, CPU *c) {
     memset(cmap, -1, sizeof cmap);
+    memset(nmap, -1, sizeof nmap);
     cwr = 0;
     vflushed = 0; /* a fresh block, as body() starts one */
     pthread_jit_write_protect_np(0);
@@ -26,7 +33,10 @@ static inline void run1(uint32_t *code, uint32_t in, CPU *c) {
     E(0xa9bf7bfb);
     E(0xaa0003fb); /* stp x27, x30, [sp, #-16]!; mov x27, x0 */
     exit_common = code + 4096;
+    int linked = nolink; /* no jump cache here: an operation that ends its block (fp_directed) leaves by exit_common */
+    nolink = 1;
     assert(tr(in, 0x2000) == 0);
+    nolink = linked;
     b_to(exit_common);
     cp = exit_common;
     E(0xa8c17bfb);
@@ -34,6 +44,17 @@ static inline void run1(uint32_t *code, uint32_t in, CPU *c) {
     pthread_jit_write_protect_np(1);
     __builtin___clear_cache((char *)code, (char *)(exit_common + 2));
     ((void (*)(CPU *))(void *)code)(c);
+}
+
+/* The two lvsl byte orders, within ADRP reach of the generated code. */
+static inline void fixture_lvsl_table(uint32_t *table) {
+    assert(((uintptr_t)table & 15) == 0);
+    lvsl_tab = table;
+    uint8_t *bytes = (uint8_t *)table;
+    for (unsigned i = 0; i < 16; i++) {
+        bytes[i] = (uint8_t)i;
+        bytes[16 + i] = (uint8_t)(15 - i);
+    }
 }
 
 /* The engine's native trampoline at code, for enter(); leaves the JIT region writable. It preserves the host ABI:
@@ -62,5 +83,10 @@ static inline void trampoline(uint32_t *code) {
         E(0x6D400000u | (12 + 2 * i) << 15 | (9 + 2 * i) << 10 | 31u << 5 | (8 + 2 * i));
     E(0xA8C00000u | 20u << 15 | 30u << 10 | 31u << 5 | 29);
     E(0xD65F03C0u);
+    while ((uintptr_t)cp & 15)
+        E(0xD503201Fu);
+    fixture_lvsl_table(cp);
+    cp += 8;
+    assert(cp <= exit_common + 64); /* flush_all starts blocks at or after this boundary. */
     enter = (int (*)(CPU *, void *))(void *)code;
 }

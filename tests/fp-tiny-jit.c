@@ -2,7 +2,8 @@
  * fmuls, fdivs and the fmadds family with results at the bottom of the single range (under 2^-95, denormals, zeros
  * from nonzero operands, the boundary 2^-126 from both sides) and tiny dividends: the JIT keeps them (fp_tiny_status)
  * and must agree with interp_step on the FPR and the whole FPSCR (FI, FR, UX, FX, XX, FPRF), bit for bit. The double
- * forms of the same values still go to the interpreter and must leave everything untouched. */
+ * forms of the same values may go to the interpreter (fdiv, the FMA family) or stay (fmul: fp-tiny-dmul-jit); either
+ * way the result must be the interpreter's, and a hand-over must leave everything untouched. */
 #include "jit-test.h"
 #include <math.h>
 

@@ -15,7 +15,7 @@ typedef struct {
     _Atomic uint32_t *kick;
     void (*irq)(void *, int);
     void *irq_opaque;
-    unsigned width, height, vram_mb; /* Zero: 128 MiB. mac99 supports 128/256. */
+    unsigned width, height, vram_mb; /* Zero: 128 MiB. mac99 supports 64/128/256. */
     /* Experimental: CPU-owner hook, only while all CP/RQ/GPU work is idle.
      * Revoke finishes BEFORE publishing any new GPU command. NULL = trap all.
      * Interpreter aliases must be revoked together with the stage-2 mapping. */
@@ -71,6 +71,10 @@ void pt_radeon_remap(PtRadeon *);
 /* UI: acquire a completed immutable snapshot, release after its Metal read
  * completes. Never reuse a slot merely because a newer frame exists. */
 int pt_radeon_frame_acquire(PtRadeon *, PtRadeonFrame *);
+/* CPU owner: a second card (Voodoo Graphics, which switches the monitor to itself) shows its picture - width x height
+ * pixels, 0x00RRGGBB in host words, copied and published as one frame per call. NULL gives the monitor back to the
+ * Radeon's scanout. */
+void pt_radeon_monitor(PtRadeon *, const uint32_t *pixels, unsigned width, unsigned height);
 void pt_radeon_frame_release(PtRadeon *, const PtRadeonFrame *);
 /* CPU stopped, UI detached, final UI submission drained before close. */
 void pt_radeon_close(PtRadeon *);

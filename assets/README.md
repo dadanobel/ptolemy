@@ -7,12 +7,12 @@
 | `github-social-1280x640.jpg` | The README header and the repository's social preview |
 | `metal-banner.jpg` | The README's graphics section: the mark from the header with text set in Inter (SIL Open Font License) |
 | `mark-transparent-1024.png` | The mark alone, with transparency |
-| `launcher-metal.jpg`, `mark-glass.png` | The launcher's brushed metal and glass mark, made by `launcher-art.py` |
-| `tile-tiger.png`, `tile-leopard.png` | The list's tiles: each system's fur in a metal bezel, made by `launcher-art.py` |
-| `launcher-fur.jpg`, `launcher-leopard.jpg` | The procedural fur the tiles are cut from, made by `launcher-art.py` |
+| `launcher-metal.jpg` | The launcher's brushed metal, made by `launcher-art.py` |
+| `guest-tiger.png`, `guest-leopard.png`, `guest-panther.png`, `guest-jaguar.png`, `guest-mac-os-9.png` | The systems' emblems in the launcher's list and pane, 256 px, from the Ptolemy design kit (1 December 2026) |
 
 The mark shows a Ptolemaic king's profile on a stone shaped after the Rosetta Stone. The images were generated for
 Ptolemy with an image model and are licensed with the project (GPL-2.0-or-later).
 
-The launcher's art is drawn by `launcher-art.py` from random numbers alone: no artwork of Mac OS X or of Apple is used
-or imitated pixel for pixel - no logo, no fur "X", no box, no desktop picture, no system icon.
+The launcher's metal is drawn by `launcher-art.py` from random numbers alone. The emblems were generated for Ptolemy with
+an image model (the kit's prompts are in its `provenance/`): a modern interpretation of each system's era, not artwork of
+Apple - no logo file, box, desktop picture or system icon is used.

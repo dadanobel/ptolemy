@@ -73,6 +73,34 @@ def expected(case, x, y):
     name = case[3:]
     quadrant = 2*(y >= 16)+(x >= 16)
     inside = 2 <= x < 30 and 3 <= y < 29
+    if name == 'radeon-fbo-mip':
+        return GREEN if x<16 else (255,0,255,255)
+    if name == 'radeon-pn':
+        return WHITE if 8 <= x < 24 else CLEAR
+    if name in ('radeon-dot3-rgb','radeon-dot3-rgba'):
+        normal = (192,64,224)
+        diffuse = ((.75,.625,.75),(0,1,0),(1,0,1))[0 if x<10 else 1 if x<22 else 2]
+        dot = byte(255*max(0,min(1,4*sum((n/255-.5)*(d-.5) for n,d in zip(normal,diffuse)))))
+        return (dot,dot,dot,64 if name.endswith('-rgb') else dot)
+    if name == 'radeon-dot3':
+        normal = (0,159,191,255)[quadrant]/255
+        dot = max(0., min(1., 2*(normal-.5)+2/(255*255)))
+        return tuple(byte(c*dot) for c in (76,156,224))+(255,)
+    if name == 'radeon-cube-toon':
+        face = ((y//16)*4+x//8)%6
+        shade = ((200,40,20),(36,196,44),(44,52,216),(224,176,32),(180,40,172),(28,192,188))[face]
+        return tuple(c//(1 if x%8>=4 else 2) for c in shade)+(255,)
+    if name in ('radeon-volume','radeon-volume-mip'):
+        col = x//8
+        level = col if name.endswith('-mip') else 0
+        z = int(((3-col if y>=16 else col)+.5)*max(1,4>>level)/4)
+        return (28+64*level,32+60*z,224-32*level-16*z,255)
+    if name == 'radeon-aniso':
+        return (188,0,44,255) if y>=16 else (32,96,216,255)
+    if name == 'radeon-edge-linear':
+        s,t = (max(.25,min(.75,(p+.5)/16-.5)) for p in (x,y))
+        u,v = 2*s-.5,2*t-.5
+        return tuple(byte(sum(w*c for w,c in zip(((1-u)*(1-v),u*(1-v),(1-u)*v,u*v),channel))) for channel in zip(*TEXELS))
     if name.startswith('fbo-'):
         alpha = 255 if x >= 16 or name.endswith(('-rgb8','-rgb5')) else 0
         return TEXELS[quadrant][:3]+(alpha,)
@@ -131,8 +159,8 @@ def check_reference(case, data, probe='primary'):
                 any(a != 255 for a in data[3::4]) or data[:128]*32 != data):
             raise ValueError('CI reference failed opaque, row or inverted ramp invariants')
         return
-    tolerance = (0 if case.startswith('cf-logic-') else 4 if case.startswith('cf-fog-') else
-                 2 if case.startswith(('cf-blend-','cf-combine-')) or case.endswith('-linear') else 1)
+    tolerance = (0 if case.startswith('cf-logic-') or case=='cf-radeon-fbo-mip' else 4 if case.startswith('cf-fog-') else
+                 2 if case.startswith(('cf-blend-','cf-combine-','cf-radeon-dot3','cf-radeon-aniso')) or case.endswith('-linear') else 1)
     bad = 0
     first = None
     for y in range(32):
@@ -144,7 +172,7 @@ def check_reference(case, data, probe='primary'):
                 rgba = (220,175,45,255) if 7 <= x < 19 and 3 <= y < 8 else (30,70,130,255)
             k = 4*(y*32+x)
             actual = tuple(data[k:k+4])
-            if any(abs(a-b)>tolerance for a,b in zip(actual,rgba)):
+            if any(abs(a-b)>tolerance for i,(a,b) in enumerate(zip(actual,rgba)) if i!=1 or case!="cf-radeon-aniso" or y<16):
                 if first is None: first = (x,y,rgba,actual)
                 bad += 1
     if bad:

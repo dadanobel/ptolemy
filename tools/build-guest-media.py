@@ -57,6 +57,24 @@ def macho(path):
         raise ValueError('Expected a real 32-bit big-endian PPC Mach-O: ' + str(path))
 
 
+def without_libmx(path):
+    """10.2 has no /usr/lib/libmx.A.dylib (u531: the agent died in dyld) and the legacy binaries take no symbol from it:
+    its LC_LOAD_DYLIB names /usr/lib/libm.dylib instead, a link to libSystem there. In place, the name shorter; a
+    32-bit big-endian (PowerPC) Mach-O only, which the host's install_name_tool no longer reads."""
+    b = bytearray(path.read_bytes())
+    if b[:4] != b'\xfe\xed\xfa\xce':
+        return
+    at = 28
+    for _ in range(struct.unpack_from('>I', b, 16)[0]):
+        cmd, size = struct.unpack_from('>II', b, at)
+        if cmd == 0xC:  # LC_LOAD_DYLIB: the name at the offset in its first field, NUL-padded to the end
+            name = struct.unpack_from('>I', b, at + 8)[0] + at
+            if bytes(b[name:at + size]).rstrip(b'\0') == b'/usr/lib/libmx.A.dylib':
+                b[name:at + size] = b'/usr/lib/libm.dylib'.ljust(at + size - name, b'\0')
+        at += size
+    path.write_bytes(b)
+
+
 def antiochus(payload, app, stone, sums):
     """Astra's Antiochus.app and 'Rosetta Stone.app' into payload/Antiochus, every file as her SHA256SUMS lists it: the
     benchmark is compared between betas, so it stays the binary she built and is never rebuilt here. Packaging only:
@@ -127,6 +145,7 @@ def main():
     p.add_argument('--antiochus', type=Path, help="Astra's built Antiochus.app, as delivered; needs --antiochus-sums")
     p.add_argument('--rosettast', type=Path, help="Astra's built 'Rosetta Stone.app'; installed beside Antiochus as rosettast.app")
     p.add_argument('--antiochus-sums', type=Path, help="Astra's SHA256SUMS: every file of both applications must match it")
+    p.add_argument('--legacy', action='store_true', help='Mac OS X 10.2/10.3 medium (guest/build-legacy.sh binaries)')
     p.add_argument('--out', type=Path, required=True)
     a = p.parse_args()
     if a.out.suffix.lower() != '.dmg':
@@ -170,6 +189,10 @@ def main():
             shutil.copytree(video, payload / 'Ptolemy Video.component', symlinks=True)
         if a.antiochus:
             antiochus(payload, a.antiochus, a.rosettast, a.antiochus_sums)
+        if a.legacy:
+            for path in sorted(payload.rglob('*')):
+                if path.is_file():
+                    without_libmx(path)
         # Antiochus's icon (supplied by the owner, unedited) for the agent and the medium.
         icon = root / 'assets/tools-icon.icns'
         agent = payload / 'Ptolemy Agent.app/Contents'

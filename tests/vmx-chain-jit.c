@@ -59,10 +59,10 @@ static int vdsp_on; /* the program now run is vdsp: initial() sets its registers
 static const struct {
     const char *name;
     const uint32_t *code;
-    unsigned n, gain; /* gain: A64 instructions the VR cache takes off a pass of the loop, at least */
-} programs[] = {{"the butterfly", loop, sizeof loop / 4, 20}, {"the chain", chain, CHAIN, 20}, {"the dot product", dot, sizeof dot / 4, 10},
-                {"vDSP radix-4", vdsp, sizeof vdsp / 4, 20}, {"Stream Scale", scale, sizeof scale / 4, 0},
-                {"Stream Add", sadd, sizeof sadd / 4, 0}};
+    unsigned n, gain, loop_offset; /* Minimum A64 saving and byte offset of the backward branch target. */
+} programs[] = {{"the butterfly", loop, sizeof loop / 4, 20, 0}, {"the chain", chain, CHAIN, 20, 0},
+                {"the dot product", dot, sizeof dot / 4, 10, 0}, {"vDSP radix-4", vdsp, sizeof vdsp / 4, 20, 0},
+                {"Stream Scale", scale, sizeof scale / 4, 0, 16}, {"Stream Add", sadd, sizeof sadd / 4, 0, 4}};
 enum { PROGRAMS = sizeof programs / sizeof *programs };
 static CPU initial(uint8_t *mem) {
     CPU c = {0};
@@ -116,17 +116,22 @@ static CPU initial(uint8_t *mem) {
     }
     return c;
 }
-static unsigned steps, words; /* instructions left to the interpreter; a pass of the loop in A64 instructions */
+static unsigned steps, words;
+static uint32_t loop_pc;
+static uint32_t *measure_block(CPU *c) {
+    uint32_t *before = cp;
+    uint32_t *entry = block(c);
+    if (c->pc == loop_pc && cp != before)
+        words = (unsigned)(cp - loop_start); /* Freshly emitted loop block, without its prologue. */
+    return entry;
+}
 static void run(CPU *c) { /* as jit_run: translate, link, fill the jump cache */
     uint32_t *t = NULL;
+    words = 0;
     for (int fill = 0; c->pc != END;) {
         pthread_jit_write_protect_np(0);
-        if (!t) {
-            int first = c->pc == 0x1000;
-            t = block(c);
-            if (first)
-                words = (unsigned)(cp - loop_start); /* the block without its prologue */
-        }
+        if (!t)
+            t = measure_block(c);
         assert(t);
         if (fill)
             jc_fill(c, t, 0);
@@ -137,7 +142,7 @@ static void run(CPU *c) { /* as jit_run: translate, link, fill the jump cache */
         if (why == X_LINK) {
             uint32_t *site = (uint32_t *)c->jit_link;
             pthread_jit_write_protect_np(0);
-            t = block(c);
+            t = measure_block(c);
             assert(t);
             b_at(site, t);
             __builtin___clear_cache((char *)site, (char *)(site + 1));
@@ -194,6 +199,7 @@ int main(int argc, char **argv) {
     unsigned size[PROGRAMS][2];
     for (int p = 0; p < PROGRAMS; p++) {
         memset(memory + 0x1000, 0, 0x100);
+        loop_pc = 0x1000 + programs[p].loop_offset;
         vdsp_on = programs[p].code == vdsp;
         for (unsigned i = 0; i < programs[p].n; i++)
             wbe32(memory + 0x1000 + 4 * i, programs[p].code[i]);
@@ -224,6 +230,7 @@ int main(int argc, char **argv) {
             assert(!memcmp(c.vr, r.vr, sizeof c.vr) && c.vscr == r.vscr && !memcmp(memory, reference, GUEST));
             assert(c.fpr[1] == r.fpr[1] && c.fpscr == r.fpscr);
             assert(steps == 0); /* every operation of the loop is translated */
+            assert(words != 0);
             size[p][k >> 1 & 1] = words;
             pthread_jit_write_protect_np(0);
             flush_all();
@@ -233,7 +240,7 @@ int main(int argc, char **argv) {
     }
     if (!bench)
         printf("vmx-chain: %u passes of 6 loops equal to the interpreter (registers, VSCR, memory), lvx storing in one piece "
-               "and in two, the VR cache and the FPR cache on and off; a pass in A64 instructions, without the VR cache "
+               "and in two, the VR cache and the FPR cache on and off; emitted A64 words in the loop block, without the VR cache "
                "and with: %u -> %u, %u -> %u, %u -> %u, %u -> %u, %u -> %u, %u -> %u PASS\n",
                (unsigned)N, size[0][0], size[0][1], size[1][0], size[1][1], size[2][0], size[2][1], size[3][0], size[3][1],
                size[4][0], size[4][1], size[5][0], size[5][1]);

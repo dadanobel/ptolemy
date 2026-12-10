@@ -242,15 +242,26 @@ hfsp_files_open( hfsp_info_t *mi )
 
 	if( !search_files(&(mi->hfspfile->rec), 0, match_path, path, mi->hfspfile ) )
 		RET ( -1 );
-	
-	RET ( -1 );
+
+	/* Ptolemy: a path that names something not there fails, as the HFS package's open does (fs/hfs); only the volume
+	 * itself (no name in the path) opens without a match. Apple Hardware Test's loader looks for an updater with an
+	 * open of "hd:Diagnostic Updates\AHT_update.sc" and believed every open (b6-c263). */
+	while( *path == '\\' || *path == '/' )
+		path++;
+	RET ( *path ? 0 : -1 );
 }
 
 /* ( -- ) */
 static void
 hfsp_files_close( hfsp_info_t *mi )
 {
+	/* Ptolemy: the descriptor from open_ih() and the volume went with the file, as open made them; leaked, the 32
+	 * descriptors of libc/diskio.c ran out after some 30 files (Apple's Field Diagnostics opens and closes about 60). */
+	int fd = mi->vol->os_fd;
+
 	volume_close(mi->vol);
+	free(mi->vol);
+	close_io(fd);
 
 	if( mi->hfspfile->path )
 		free( mi->hfspfile->path );

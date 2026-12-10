@@ -11,7 +11,7 @@
 
 static uint8_t *memory, *reference;
 static uint32_t *code;
-static unsigned checks, exits, deferred_ops, fsf_exits;
+static unsigned checks, exits, deferred_ops, fsf_exits, interp_steps;
 static uint32_t afp(unsigned single, unsigned xo, unsigned d, unsigned a, unsigned b, unsigned k) {
     return (single ? 59u : 63u) << 26 | d << 21 | a << 16 | b << 11 | k << 6 | xo << 1;
 }
@@ -131,6 +131,7 @@ static CPU run_case(CPU c, const uint32_t *ins, unsigned n, unsigned test) {
             c.jit_exit = X_INTERP;
         } /* entry value not single */
         if (c.jit_exit == X_INTERP && c.pc < end) {
+            interp_steps++;
             assert(interp_step(&c) == 0 && interp_step(&expected) == 0);
             same(&c, &expected, test);
         }
@@ -154,7 +155,8 @@ static void differential(void) {
         unsigned len = 2 + rnd() % 30;
         for (unsigned i = 0; i < len; i++) {
             unsigned single = rnd() & 1, op = xo[rnd() % 8];
-            ins[n++] = afp(single, op, 1 + rnd() % 20, 1 + rnd() % 20, 1 + rnd() % 20, 1 + rnd() % 20);
+            ins[n++] = afp(single, op, 1 + rnd() % 20, 1 + rnd() % 20, 1 + rnd() % 20, 1 + rnd() % 20) |
+                       (t >> (i % 8) & 1);
             deferred_ops++;
             if (i % 4 == 0)
                 ins[n++] = xfp((unsigned[]){72, 40, 264, 136}[rnd() % 4], 1 + rnd() % 20, 0, 1 + rnd() % 20);
@@ -278,13 +280,13 @@ static void differential(void) {
         run_case(c, ins, n, 12100 + kind);
         maxblk = 128;
     }
-    { /* Largest supported block, including its cold fallback/link stubs. */
+    for (unsigned rc = 0; rc < 2; rc++) { /* Largest supported block, including its cold fallback/link stubs. */
         CPU c = initial(1);
         uint32_t ins[256];
         for (unsigned i = 0; i < 256; i++)
-            ins[i] = afp(i & 1, 29, 1 + i % 8, 10, 11, 12);
+            ins[i] = afp(i & 1, 29, 1 + i % 8, 10, 11, 12) | rc;
         maxblk = 256;
-        run_case(c, ins, 256, 12200);
+        run_case(c, ins, 256, 12200 + rc);
         maxblk = 128;
         for (int b = 0; b < nblk; b++)
             assert(blk[b].n <= 256 && blk[b].end - blk[b].code < 65536);
@@ -309,6 +311,64 @@ static void differential(void) {
         printf("lazy FPSCR: %llu translations with single-format FPRs, %u entries not single (an interpreter step, the fourth at a pc: translated again)\n",
                (unsigned long long)st_fsf_blocks, fsf_exits);
     }
+}
+/* Rc reads the high nibble at retirement, also when low FPSCR fields are still owed. */
+static void record_forms(void) {
+    static const unsigned arithmetic[] = {18, 20, 21, 25, 28, 29, 30, 31};
+    static const unsigned unary[] = {40, 72, 136, 264, 12, 14, 15, 26};
+    unsigned count = 0;
+    fp_more_enabled = 1;
+    for (unsigned nibble = 0; nibble < 16; nibble++) {
+        CPU c = initial(1);
+        c.fpr[1] = 2.;
+        c.fpr[2] = 4.;
+        c.fpr[3] = 8.;
+        /* VX needs a cause; FEX needs a pending exception with its enable set. */
+        c.fpscr = (nibble << 28) | 0x02000000u | (nibble & 2 ? 0x01000000u : 0) | (nibble & 4 ? 8 : 0);
+        cr_set_field(&c, 1, nibble ^ 15);
+        for (unsigned i = 0; i < 26; i++) {
+            uint32_t op;
+            if (i < 16) {
+                unsigned xo = arithmetic[i % 8];
+                op = afp(i / 8, xo, 5, 1, xo == 25 ? 0 : 2, xo == 25 || xo >= 28 ? 3 : 0);
+            } else if (i < 24)
+                op = xfp(unary[i - 16], 5, 0, 2);
+            else if (i == 24)
+                op = afp(1, 24, 5, 0, 2, 0);
+            else
+                op = afp(0, 23, 5, 1, 2, 3);
+            /* CR1 must be visible to the very next integer instruction. */
+            uint32_t ins[] = {op | 1, 0x7cc00026}; /* mfcr r6 */
+            unsigned start = interp_steps;
+            CPU got = run_case(c, ins, 2, count++);
+            assert(((got.gpr[6] >> 24) & 15) == nibble);
+            if (!(nibble & 4) || (i >= 16 && i <= 19) || i == 25)
+                assert(interp_steps == start);
+        }
+    }
+    /* FX may already be set or cleared. A new exception sets FX only on a transition. */
+    static const struct {
+        uint32_t status;
+        double a, b;
+        unsigned op, cr1;
+    } edge[] = {{0, 1., 0x1p-60, 21, 8}, {0x02000000, 1., 0x1p-60, 21, 0}, {0x82000000, 1., 0x1p-60, 21, 8},
+                {0, 0., 0., 18, 10},     {0x80, 0., 0., 18, 14},           {0, 0x1p1023, 0x1p1023, 21, 9}};
+    for (unsigned i = 0; i < sizeof edge / sizeof *edge; i++) {
+        CPU c = initial(1);
+        c.fpscr = edge[i].status;
+        c.fpr[1] = edge[i].a;
+        c.fpr[2] = edge[i].b;
+        uint32_t ins[] = {afp(0, edge[i].op, 5, 1, 2, 0) | 1, 0x7cc00026};
+        CPU got = run_case(c, ins, 2, count++);
+        assert(((got.gpr[6] >> 24) & 15) == edge[i].cr1);
+    }
+    /* Compile at RN=0, change RN within the block, and take the completing directed side exit. */
+    CPU c = initial(1);
+    cr_set_field(&c, 1, 0);
+    uint32_t directed[] = {63u << 26 | 7u << 23 | 2u << 12 | 134u << 1, afp(0, 30, 5, 1, 2, 3) | 1, 0x7cc00026};
+    CPU got = run_case(c, directed, 3, count++);
+    assert(((got.gpr[6] >> 24) & 15) == 8);
+    printf("FP record: %u cases with immediate CR1 observer PASS\n", count);
 }
 static void activation(void) { /* a record only with PT_FP_LAZY, never with PT_FP_OLD or PT_CHECK */
     for (unsigned mode = 0; mode < 3; mode++) {
@@ -477,13 +537,53 @@ static void bench(void) {
                    words[0], words[1]);
         }
 }
+/* The 40-op recurrence reported by Opus. The timed interval contains only translated code. */
+static void bench_record(void) {
+    const unsigned n = 40, iterations = 1000000;
+    double expected = 1.;
+    for (unsigned i = 0; i < n * iterations; ++i)
+        expected = -fma(1e-10, 0.5, -expected);
+    for (unsigned repeat = 0; repeat < 6; ++repeat)
+        for (unsigned j = 0; j < 3; ++j) {
+            unsigned mode = (repeat + (repeat & 1 ? 2 - j : j)) % 3;
+            CPU c = initial(1);
+            c.ctr = iterations;
+            c.fpr[1] = 1e-10;
+            c.fpr[2] = 0.5;
+            c.fpr[5] = 1.;
+            cr_set_field(&c, 1, 0);
+            memset(memory, 0, 65536);
+            for (unsigned i = 0; i < n; ++i)
+                wbe32(memory + 0x1000 + i * 4, afp(0, 30, 5, 1, 5, 2) | (mode == 1 || (mode == 2 && i < 23)));
+            wbe32(memory + 0x1000 + n * 4, 0x42000000u | (-(4u * n) & 0xfffcu));
+            reset_code(1, 1);
+            jsys = 0;
+            pthread_jit_write_protect_np(0);
+            uint32_t *target = block(&c);
+            pthread_jit_write_protect_np(1);
+            uint64_t start = jit_now();
+            enter(&c, target);
+            double seconds = (jit_now() - start) * 1e-9;
+            assert(c.pc == 0x1000 + 4 * (n + 1) && c.ctr == 0);
+            ppc_fp_settle(&c);
+            assert(c.fpr[5] == expected && c.fpscr == 0x82024000 && cr_field(&c, 1) == (mode == 0 ? 0 : 8));
+            printf("record-loop repeat=%u recording=%u operations=%u seconds=%.9f\n", repeat,
+                   mode == 0   ? 0
+                   : mode == 1 ? n
+                               : 23,
+                   iterations * n, seconds);
+        }
+}
 int main(int argc, char **argv) {
     setup();
     if (argc == 2 && !strcmp(argv[1], "--bench"))
         bench();
+    else if (argc == 2 && !strcmp(argv[1], "--bench-record"))
+        bench_record();
     else {
         assert(argc == 1);
         differential();
+        record_forms();
         fault_boundary();
         activation();
         firmware_exit();

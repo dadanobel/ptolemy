@@ -12,7 +12,7 @@ O=${O:-build/optics}
 OUT=${OUT:-build/ptolemy-engine}
 mkdir -p "$O"
 CF="-std=c11 -D_DARWIN_C_SOURCE -O2 -Wall -Wextra -Werror -Iinclude -I$P -I$P/foundation"
-CORE="src/platform.c $P/frontend.c $P/io.c $P/guard.c $P/address.c $P/timeline.c $P/diagnostics.c $P/draw.c $P/ring.c $P/command_stream.c $P/r300_state.c $P/pixel.c $P/foundation/pm4.c $P/foundation/shader_decode.c $P/foundation/shader_eval.c"
+CORE="src/platform.c $P/frontend.c $P/io.c $P/guard.c $P/address.c $P/timeline.c $P/diagnostics.c $P/draw.c $P/r200.c $P/r100.c $P/ring.c $P/command_stream.c $P/r300_state.c $P/pixel.c $P/foundation/pm4.c $P/foundation/shader_decode.c $P/foundation/shader_eval.c $P/gui2d.c"
 g5flags=""
 g5sources=""
 if [ "${PT_BUILD_970:-0}" != 0 ]; then
@@ -20,7 +20,7 @@ if [ "${PT_BUILD_970:-0}" != 0 ]; then
     g5sources="src/g5_bridge.c $E/interp970.c $E/mmu970.c experimental/g5/src/g5_memory.c experimental/g5/src/g5_mmu.c experimental/g5/src/g5_integer.c"
 fi
 objs=""
-for f in frontend draw ring command_stream r300_state pixel address io guard timeline diagnostics foundation/pm4 foundation/msaa foundation/resolve \
+for f in frontend gui2d draw r200 r100 ring command_stream r300_state pixel address io guard timeline diagnostics foundation/pm4 foundation/msaa foundation/resolve \
          foundation/shader_decode foundation/shader_eval foundation/shader_msl; do
     o="$O/$(echo "$f" | tr / _).o"
     clang $CF -c "$P/$f.c" -o "$o"
@@ -30,15 +30,29 @@ done
 D=$O/dev
 mkdir -p "$D"
 dev=""
-for unit in platform block dma scsi atapi ata hid input usb_msc usb_uvc ohci audio audio_macos pmu nvram board devices net_rtl net_user web; do
+for unit in platform block dma scsi atapi ata hid input usb_msc usb_uvc ohci audio audio_macos pmu i2c nvram board devices net_rtl net_gem net_user web voodoo1 vsa100 vsa100_2d vsa100_3d vsa100_fifo vsa100_gpu vsa100_pair vsa100_pixel vsa100_texture; do
     clang -std=c11 -D_DARWIN_C_SOURCE -O2 -Wall -Wextra -Werror -Iinclude -c "src/$unit.c" -o "$D/$unit.o" -pthread
     dev="$dev $D/$unit.o"
 done
 clang -fobjc-arc -O2 -Wall -Wextra -Werror -Iinclude -c src/input_macos.m -o "$D/input_macos.o"
+# The Voodoo5 on Metal: the shader's source is vsa100_metal.metal with pt_vsa100_pipe.h in place of its #include.
+{
+    echo 'R"PTVSA('
+    awk '/^#include "pt_vsa100_pipe.h"/ { while ((getline line < "include/pt_vsa100_pipe.h") > 0) print line; next } { print }' \
+        src/vsa100_metal.metal
+    echo ')PTVSA"'
+} > "$D/vsa100_metal_source.inc"
+clang++ -std=c++17 -fobjc-arc -O2 -Wall -Wextra -Werror -Iinclude -I"$D" -c src/vsa100_metal.mm -o "$D/vsa100_metal.o"
 rm -f "$D/libptdevices.a"
-ar rcs "$D/libptdevices.a" $dev "$D/input_macos.o"
-for unit in stand_window_macos display_macos guest_window_macos net_macos web_macos camera_macos; do
-    clang -fobjc-arc -O2 -Wall -Wextra -Werror -Iinclude -c "src/$unit.m" -o "$D/$unit.o"
+ar rcs "$D/libptdevices.a" $dev "$D/input_macos.o" "$D/vsa100_metal.o"
+# Antikythera's scripts as bytes for antikythera_macos.m: mirror_js[] runs in the Mac's WebKit, client_js[] in the guest.
+(cd src/antikythera && xxd -i mirror.js && xxd -i client.js) | sed 's/^unsigned char/static const unsigned char/; s/^unsigned int/static const unsigned int/' > "$D/antikythera_scripts.inc"
+clang -std=c11 -O2 -Wall -Wextra -Werror -c src/antikythera/qt_movie.c -o "$D/antikythera_movie.o"
+clang -fobjc-arc -O2 -Wall -Wextra -Werror -Iinclude -c src/antikythera/egress.m -o "$D/antikythera_egress.o"
+clang -O2 -Wall -Wextra -Werror -c src/antikythera/font.c -o "$D/font.o"
+clang -fobjc-arc -O2 -Wall -Wextra -Werror -c src/antikythera/font-html.m -o "$D/font-html.o"
+for unit in stand_window_macos display_macos guest_window_macos net_macos web_macos antikythera_macos camera_macos; do
+    clang -fobjc-arc -O2 -Wall -Wextra -Werror -Iinclude -I"$D" -c "src/$unit.m" -o "$D/$unit.o"
 done
 clang -std=c11 -D_DARWIN_C_SOURCE -O2 -Wall -Wextra -Werror -Iinclude -c src/agent.c -o "$D/agent.o" -pthread
 clang -std=c11 -D_DARWIN_C_SOURCE -O2 -Wall -Wextra -Werror -Iinclude -c src/export.c -o "$D/export.o" -pthread
@@ -59,14 +73,19 @@ done
 rm -f "$O/liboptics.a"
 ar rcs "$O/liboptics.a" $objs "$O"/frontend_host_macos.o "$O"/surface_metal.o "$O"/renderer.o "$O"/frontend_metal.o "$O"/diagnostics_metal.o
 
+icns= # the engine's Dock icon (assets/engine.icns, a copy of the owner's PowerPC-macOS15-27.icns), when the tree has it
+[ -f assets/engine.icns ] && icns="-Wl,-sectcreate,__DATA,__engine_icns,assets/engine.icns"
+# The name in the Mac's menu bar (owner 6.12: "Ptolemy Engine", not the file's name): the engine is a bare executable
+# in Ptolemy.app, so its Info.plist is linked into it (no bundle identifier: the code signature's identity stays).
+plist=; [ -f assets/engine-Info.plist ] && plist="-Wl,-sectcreate,__TEXT,__info_plist,assets/engine-Info.plist"
 clang -std=gnu11 -D_DARWIN_C_SOURCE -DPT_HVF -DPT_NO_MAIN $g5flags -O2 -Iinclude -I"$E" \
     src/firmware.c "$D"/export.o "$D"/agent.o "$D"/agent_guest.o "$D"/video_guest.o "$D"/video_macos.o -framework VideoToolbox \
     "$E"/hvf.c "$E"/interp.c "$E"/altivec.c "$E"/mmu.c "$E"/jit.c $g5sources "$D"/libptdevices.a -force_load "$O/liboptics.a" $hvfobjs \
-    "$D"/stand_window_macos.o "$D"/display_macos.o "$D"/guest_window_macos.o "$D"/net_macos.o "$D"/web_macos.o "$D"/camera_macos.o \
-    -framework Carbon -framework AppKit -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation \
+    "$D"/stand_window_macos.o "$D"/display_macos.o "$D"/guest_window_macos.o "$D"/net_macos.o "$D"/web_macos.o "$D"/antikythera_macos.o "$D"/antikythera_egress.o "$D"/antikythera_movie.o "$D"/font.o "$D"/font-html.o "$D"/camera_macos.o \
+    -framework CoreText -framework WebKit -framework Network -framework Carbon -framework AppKit -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation \
     -framework vmnet -framework ImageIO -framework CoreGraphics -framework Hypervisor -framework AudioUnit -framework AudioToolbox -framework CoreAudio \
     -framework AVFoundation -framework CoreMedia -framework CoreVideo -lc++ \
-    -Wl,-map,"$O/link.map" -o "$OUT"
+    -Wl,-map,"$O/link.map" $icns $plist -o "$OUT"
 codesign --force --sign - --entitlements "$E"/hv.entitlements "$OUT"
 if [ -z "${OPTICS_NO_TESTS:-}" ]; then
     sh tools/check_R1.sh
@@ -101,6 +120,18 @@ if [ -z "${OPTICS_NO_TESTS:-}" ]; then
     clang $CF tests/optics-draw-decode.c "$P/r300_state.c" "$P/pixel.c" "$P/foundation/pm4.c" "$P/foundation/shader_decode.c" "$P/foundation/shader_eval.c" \
         -o build/test-optics-draw-decode
     build/test-optics-draw-decode
+    # The R200 translator: a Quartz Extreme quad of the Radeon 9000 driver through the R300 builder (r200.h).
+    clang $CF tests/optics-r200.c "$P/r200.c" "$P/draw.c" "$P/r300_state.c" "$P/pixel.c" "$P/foundation/pm4.c" \
+        "$P/foundation/shader_decode.c" "$P/foundation/shader_eval.c" -o build/test-optics-r200
+    build/test-optics-r200
+    # Leopard's cross-fade at login on the Radeon 9000, from the guest's registers (u593) to the pixel.
+    clang $CF tests/optics-r200-fade.c "$P/r200.c" "$P/draw.c" "$P/r300_state.c" "$P/pixel.c" "$P/foundation/pm4.c" \
+        "$P/foundation/shader_decode.c" "$P/foundation/shader_eval.c" -o build/test-optics-r200-fade
+    build/test-optics-r200-fade
+    # The R100 rewriting: a Radeon 7500's state and packets as the R200's (r100.h).
+    clang $CF tests/optics-r100.c "$P/r100.c" "$P/r200.c" "$P/draw.c" "$P/r300_state.c" "$P/pixel.c" "$P/foundation/pm4.c" \
+        "$P/foundation/shader_decode.c" "$P/foundation/shader_eval.c" -o build/test-optics-r100
+    build/test-optics-r100
     clang $CF tests/optics-internal-scale.c -o build/test-optics-internal-scale
     build/test-optics-internal-scale
     # CP ring boundaries: across the end, N-1 and N words, MORE, BUSY hold, budget, WPTR, header race, errors.
@@ -150,6 +181,12 @@ if [ -z "${OPTICS_NO_TESTS:-}" ]; then
     clang $CF -c src/platform.c -o "$O/platform-test.o"
     clang++ -std=c++17 -fobjc-arc -O2 -Wall -Wextra -Werror -I"$P" -I"$P/foundation" tests/optics-internal-scale-metal.mm "$O/platform-test.o" \
         -Wl,-force_load,"$O/liboptics.a" -framework Metal -framework Foundation -o build/test-optics-internal-scale-metal
+    # The Voodoo5 pipeline on Metal against the walk on the CPU: random states and triangles, then the 3D scenes.
+    for t in gpu 3d; do
+        clang -std=c11 -O2 -Wall -Wextra -Werror -DPT_VSA_GPU=2 -Iinclude -Isrc tests/vsa100-$t.c src/vsa100*.c "$D/vsa100_metal.o" \
+            -framework Metal -framework Foundation -lc++ -o build/test-vsa100-$t-metal
+        build/test-vsa100-$t-metal
+    done
 fi
 # Link audit: the engine links system frameworks only (no GLib, shader cross-compilers, pixman or Vulkan).
 if otool -L "$OUT" | grep -E -i "glib|intl|shaderc|spirv|pixman|vulkan"; then echo "the engine links a third-party library" >&2; exit 1; fi

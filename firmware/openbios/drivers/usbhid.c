@@ -38,8 +38,72 @@
 #include "libc/vsprintf.h"
 #include "drivers/usb.h"
 #include "usb.h"
+#include "ptolemy-pointer.h"
 
 DECLARE_UNNAMED_NODE(usb_kbd, 0, sizeof(int));
+DECLARE_UNNAMED_NODE(usb_mouse, 0, sizeof(int));
+
+/* The machine's absolute pointer (USB 1209:0001; report: buttons, X and Y 0..32767 little-endian, wheel) behind
+ * the "mouse" node, whose get-event Apple's diagnostics shells poll (ptolemy-pointer.h). */
+static void *usb_pointer_queue;
+static int usb_pointer_seen, usb_pointer_buttons, usb_pointer_x, usb_pointer_y;
+static PtolemyPointer usb_pointer_cursor;
+
+static void
+usb_pointer_poll (usbdev_t *dev)
+{
+	const u8 *buf;
+
+	while ((buf = dev->controller->poll_intr_queue (usb_pointer_queue))) {
+		usb_pointer_seen = 1;
+		usb_pointer_buttons = buf[0] & 7;
+		usb_pointer_x = buf[1] | buf[2] << 8;
+		usb_pointer_y = buf[3] | buf[4] << 8;
+	}
+}
+
+static void
+mouse_open(int *idx)
+{
+	usb_pointer_cursor.homed = 0; /* a new caller's cursor is anywhere */
+	RET(-1);
+}
+
+static void
+mouse_close(int *idx)
+{
+}
+
+/* get-event ( ms -- dx dy buttons true | false ): never waits (the callers poll). */
+static void
+mouse_get_event(void)
+{
+	int dx, dy, buttons, width = 0, height = 0, len;
+	phandle_t screen = find_dev("screen");
+
+	(void)POP();
+	usb_poll();
+	if (screen) {
+		width = get_int_property(screen, "width", &len);
+		height = get_int_property(screen, "height", &len);
+	}
+	if (!usb_pointer_seen ||
+	    !ptolemy_pointer_event(&usb_pointer_cursor, usb_pointer_x, usb_pointer_y, usb_pointer_buttons, width,
+				   height, &dx, &dy, &buttons)) {
+		PUSH(0);
+		return;
+	}
+	PUSH(dx);
+	PUSH(dy);
+	PUSH(buttons);
+	PUSH(-1);
+}
+
+NODE_METHODS( usb_mouse ) = {
+	{ "open",		mouse_open		},
+	{ "close",		mouse_close		},
+	{ "get-event",		mouse_get_event		},
+};
 
 static void
 keyboard_open(int *idx)
@@ -469,7 +533,22 @@ usb_hid_init (usbdev_t *dev)
 {
 	configuration_descriptor_t *cd = (configuration_descriptor_t*)dev->configuration;
 	interface_descriptor_t *interface = (interface_descriptor_t*)(((char *) cd) + cd->bLength);
+	device_descriptor_t *dd = (device_descriptor_t *) dev->descriptor;
 
+	if (dd && __le16_to_cpu(dd->idVendor) == 0x1209 && __le16_to_cpu(dd->idProduct) == 0x0001) {
+		int i; /* the machine's absolute pointer: reports of 6 bytes */
+
+		for (i = 0; i <= dev->num_endp; i++)
+			if (dev->endpoints[i].endpoint && dev->endpoints[i].type == INTERRUPT &&
+			    dev->endpoints[i].direction == IN)
+				break;
+		if (i > dev->num_endp)
+			return;
+		usb_hid_set_idle(dev, interface, 0);
+		dev->poll = usb_pointer_poll;
+		usb_pointer_queue = dev->controller->create_intr_queue (&dev->endpoints[i], 6, 20, 10);
+		return;
+	}
 	if (interface->bInterfaceSubClass == hid_subclass_boot) {
 		u8 countrycode = 0;
 		usb_debug ("  supports boot interface..\n");
@@ -592,4 +671,23 @@ void ob_usb_hid_add_keyboard(const char *path)
 
 	aliases = find_dev("/aliases");
 	set_property(aliases, "keyboard", name, strlen(name) + 1);
+}
+
+/* The "mouse" node and alias, when the machine's pointer is on this controller. */
+void ob_usb_hid_add_mouse(const char *path)
+{
+	char name[128];
+	phandle_t aliases;
+
+	fword("new-device");
+	push_str("mouse");
+	fword("device-name");
+	push_str("mouse");
+	fword("device-type");
+	snprintf(name, sizeof(name), "%s/mouse", path);
+	BIND_NODE_METHODS(get_cur_dev(), usb_mouse);
+	fword("finish-device");
+
+	aliases = find_dev("/aliases");
+	set_property(aliases, "mouse", name, strlen(name) + 1);
 }

@@ -20,6 +20,14 @@ int main(void) {
     static PtR2ShaderIO io;
     PtR2ShaderError e;
     assert(pt_r2_shader_decode(PT_R2_SHADER_US, PT_R2_SHADER_FP32_SEPARATE, fs, 12, 0, &us, &e) == PT_R2_SHADER_OK);
+    /* RGB address bit 31 and the alpha STAT_WE bits, as Panther's window server sets them (u530), decode the same */
+    uint32_t fb[12];
+    memcpy(fb, fs, sizeof fb);
+    fb[8] |= 1u << 31;
+    fb[9] |= 0xfu << 28;
+    static PtR2ShaderIR bits;
+    assert(pt_r2_shader_decode(PT_R2_SHADER_US, PT_R2_SHADER_FP32_SEPARATE, fb, 12, 0, &bits, &e) == PT_R2_SHADER_OK &&
+           bits.step_count == us.step_count && bits.outputs == us.outputs);
     PtR2ShaderInterface fi = {0};
     fi.abi = PT_R2_SHADER_ABI;
     fi.input_count = 1;

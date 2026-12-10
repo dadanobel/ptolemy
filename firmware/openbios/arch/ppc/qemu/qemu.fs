@@ -103,6 +103,20 @@ variable keyboard-phandle 0 keyboard-phandle !
 : parse-2hex 2 parse-nhex ;
 : parse-3hex 3 parse-nhex ;
 
+\ Words of Apple's Open Firmware that Apple's Field Diagnostics (ASD and AHT "diags", an INDY client) interprets.
+\ ignore-output? silences Apple OF's console while diags draws its own screen; ours has nothing to silence.
+false value ignore-output?
+\ Before it reads its keyboard diags interprets "false to _normal-boot install-console true to use-console?": Apple
+\ OF's flags for a boot that keeps the firmware's console. Ours is kept anyway; without the names the line stopped at
+\ the first of them (error -19) and install-console did not run.
+true value _normal-boot
+false value use-console?
+\ The model's product code: diags only drives fans for some Power Mac G5 codes; 0 is none of them.
+: product-code ( -- n ) 0 ;
+: (chosen-mmu) ( -- ihandle ) " mmu" " /chosen" find-package drop get-package-property drop decode-int nip nip ;
+: do-map ( phys virt size mode -- ) " map" (chosen-mmu) $call-method ;
+: do-unmap ( virt size -- ) " unmap" (chosen-mmu) $call-method ;
+
 \ -------------------------------------------------------------------------
 \ copyright property handling
 \ -------------------------------------------------------------------------

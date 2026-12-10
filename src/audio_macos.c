@@ -4,6 +4,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <stdatomic.h>
+static _Atomic float gain = 1; /* View > Sound */
+void pt_audio_set_gain(float g) {
+    atomic_store_explicit(&gain, g < 0 ? 0 : g > 1 ? 1 : g, memory_order_relaxed);
+}
 struct PtAudioHost {
     AudioUnit unit;
 };
@@ -20,6 +25,10 @@ static OSStatus render(void *opaque, AudioUnitRenderActionFlags *flags, const Au
         return kAudio_ParamError;
     }
     pt_pcm_render(opaque, buffers->mBuffers[0].mData, n);
+    float g = atomic_load_explicit(&gain, memory_order_relaxed), *s = buffers->mBuffers[0].mData;
+    if (g != 1)
+        for (UInt32 i = 0; i < n * 2; i++)
+            s[i] *= g;
     return noErr;
 }
 /* Opens the host's default output (an AudioUnit) that renders the guest's PCM queue. */

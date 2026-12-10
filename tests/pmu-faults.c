@@ -101,5 +101,10 @@ int main(void) {
     assert(byte(0, 0) == 0);
     assert(!p.protocol_errors && !p.unhandled_commands && p.state == IDLE);
     assert(!strcmp(pt_pmu_error_name(PT_PMU_ERROR_COUNT), "unknown"));
+    init();
+    byte(0x82, 1); /* Jaguar: no arguments, no reply (u491); the byte after it is the next command */
+    assert(p.state == IDLE && p.unhandled_commands == 1);
+    byte(0x38, 1);
+    assert(p.state == RESPONSE && !p.protocol_errors);
     puts("PASS: all 10 PMU fault reasons, aggregate/first context, unsupported opcode remains separate");
 }

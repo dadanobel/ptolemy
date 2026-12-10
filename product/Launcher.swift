@@ -2,8 +2,9 @@
 // The launcher's window. Outside it is a plain macOS window: toolbar, sidebar, menus and sheets are the system's own, so they
 // take the system's material (Liquid Glass on macOS 26 and later), its light and dark appearance, accent colour and
 // accessibility settings. Inside, the selected machine's pane (StageView) is drawn here in the manner of that machine's
-// system: brushed metal and Aqua pills for Tiger, a dark unified panel with a shelf for Leopard. Everything is drawn by this
-// file or comes from assets/launcher-art.py; no system artwork of either Mac OS X is used.
+// system (Look): its ground, a strip like its menu bar, the card as its Finder window; each system's emblem comes
+// from the Ptolemy design kit (assets/guest-*.png), the metal from assets/launcher-art.py. No system artwork of Mac OS X or
+// Mac OS 9 is used.
 import AppKit
 import QuartzCore
 
@@ -17,18 +18,30 @@ enum Env {
     static var reduceMotion: Bool { motionOff ?? NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
 }
 
-enum Guest {
-    case tiger, leopard
-    init(_ identity: InstallerIdentity) { self = identity.system == "Leopard" ? .leopard : .tiger }
+enum Guest: String {  // the raw value: the system's name in the design kit (beta6 plan/design-kit)
+    case tiger, leopard, panther, jaguar, puma, cheetah, os9 = "mac-os-9"
+    init(_ identity: InstallerIdentity) {
+        switch identity.system {
+        case "Leopard": self = .leopard
+        case "Panther": self = .panther
+        case "Jaguar": self = .jaguar
+        case "Puma": self = .puma
+        case "Cheetah": self = .cheetah
+        case "Mac OS 9": self = .os9
+        default: self = .tiger
+        }
+    }
+    /* The pane's manner: 10.0 and 10.1 have their own emblems (design kit) but Jaguar's Aqua pinstripes. */
+    var look: Guest { self == .puma || self == .cheetah ? .jaguar : self }
 }
 
 enum Art {
     static func image(_ name: String) -> NSImage? {
         Bundle.main.url(forResource: name, withExtension: nil).flatMap { NSImage(contentsOf: $0) }
     }
-    static let metal = image("launcher-metal.jpg"), mark = image("mark-glass.png"),
-        tigerTile = image("tile-tiger.png"), leopardTile = image("tile-leopard.png")
-    static func tile(_ guest: Guest) -> NSImage? { guest == .leopard ? leopardTile : tigerTile }
+    static let metal = image("launcher-metal.jpg")
+    /* The system's emblem: assets/guest-<name>.png, 256 px (NSImage(named:) keeps it once loaded). */
+    static func tile(_ guest: Guest) -> NSImage? { NSImage(named: "guest-\(guest.rawValue)") }
     /* Inside the stage: Lucida Grande, the system font of both guests (it is still installed on macOS), else the system's. */
     static func font(_ size: CGFloat, bold: Bool = false) -> NSFont {
         NSFont(name: bold ? "LucidaGrande-Bold" : "LucidaGrande", size: size)
@@ -39,7 +52,7 @@ enum Art {
             srgbRed: CGFloat(v >> 16 & 255) / 255, green: CGFloat(v >> 8 & 255) / 255, blue: CGFloat(v & 255) / 255,
             alpha: a)
     }
-    /* "1.0 beta 5 · dev11": the bundle's version and the build label that tools/build-product.sh writes (PT_PRODUCT_LABEL).
+    /* "1.0 beta 6 · dev1": the bundle's version and the build label that tools/build-product.sh writes (PT_PRODUCT_LABEL).
      * The window's subtitle shows it. */
     static let version: String = {
         let info = Bundle.main.infoDictionary ?? [:]
@@ -48,7 +61,9 @@ enum Art {
         return s
     }()
     /* "Mac OS X Tiger 10.4.11": a system's full name, as the list and the pane show it. */
-    static func fullName(_ identity: InstallerIdentity) -> String { "Mac OS X \(identity.system) \(identity.version)" }
+    static func fullName(_ identity: InstallerIdentity) -> String {
+        identity.classic ? "Mac OS 9" : identity.early ? "Mac OS X \(identity.version)" : "Mac OS X \(identity.system) \(identity.version)"
+    }
     /* Aspect-fill an image into r (cropped by the current clip). */
     static func fill(_ image: NSImage?, _ r: NSRect, fraction: CGFloat = 1) {
         guard let i = image, i.size.width > 0, i.size.height > 0 else { return }
@@ -58,6 +73,15 @@ enum Art {
         i.draw(
             in: NSRect(x: r.midX - w / 2, y: r.midY - h / 2, width: w, height: h), from: .zero, operation: .sourceOver,
             fraction: fraction, respectFlipped: true, hints: nil)
+    }
+    /* Pinstripes: rows of a and b, step points each, from r's top. */
+    static func stripes(_ r: NSRect, _ a: UInt32, _ b: UInt32, _ step: CGFloat) {
+        rgb(a).setFill()
+        r.fill()
+        rgb(b).setFill()
+        for y in stride(from: r.minY + step, to: r.maxY, by: 2 * step) {
+            NSRect(x: r.minX, y: y, width: r.width, height: min(step, r.maxY - y)).fill()
+        }
     }
     static func symbol(_ name: String, _ size: CGFloat, _ color: NSColor) -> NSImage? {
         let c = NSImage.SymbolConfiguration(pointSize: size, weight: .regular).applying(
@@ -104,62 +128,161 @@ enum GlassPanel {
     }
 }
 
-/* The stage's colours: a guest system in a light or dark appearance, with the contrast and transparency options. */
+/* The stage in the manner of the machine's system (b6-c96, the owner's pick of the 1.12 mock-up): the ground as its
+ * desktop and windows (brushed metal for Tiger and Panther, Leopard's slate, Jaguar's pinstripes, Platinum), a strip in
+ * the manner of its menu bar along the top, and the card as one of its Finder windows - title bar, controls, body -
+ * around the white well with the text. Those systems had no dark appearance: in the Mac's dark appearance only the ground
+ * darkens. All of it is drawn here from gradients and lines; no artwork of Apple. */
 struct Look {
     let guest: Guest, dark: Bool, contrast: Bool, opaque: Bool
-    var text: NSColor {
-        guest == .tiger && !dark ? Art.rgb(contrast ? 0x000000 : 0x1c1e21) : Art.rgb(contrast ? 0xffffff : 0xf0f1f3)
-    }
-    var dim: NSColor {
-        if contrast { return text }
-        switch (guest, dark) {
-        case (.tiger, false): return Art.rgb(0x4a525d)
-        case (.tiger, true): return Art.rgb(0xa9b0ba)
-        case (.leopard, _): return Art.rgb(0xc3c8cf)
-        }
-    }
-    var accent: NSColor {
-        switch (guest, dark) {
-        case (.tiger, false): return Art.rgb(contrast ? 0x0b3a78 : 0x245a9c)
-        case (.tiger, true): return Art.rgb(0x9cc8ff)
-        case (.leopard, _): return Art.rgb(0xa9d0ff)
-        }
-    }
-    /* The well that holds the text: Tiger's inset white content area, Leopard's darker inset. */
-    var wellFill: NSColor {
-        switch (guest, dark) {
-        case (.tiger, false): return Art.rgb(0xf5f6f8, opaque ? 1 : 0.92)
-        case (.tiger, true): return Art.rgb(0x1b1d20, opaque ? 1 : 0.88)
-        case (.leopard, false): return opaque ? Art.rgb(0x3d4047) : NSColor(white: 0, alpha: 0.34)
-        case (.leopard, true): return opaque ? Art.rgb(0x1a1c1f) : NSColor(white: 0, alpha: 0.30)
-        }
-    }
-    var wellEdge: NSColor {
-        if contrast { return guest == .tiger && !dark ? .black : .white }
-        return guest == .tiger && !dark ? Art.rgb(0x5f6670) : NSColor(white: guest == .tiger ? 0 : 1, alpha: 0.22)
-    }
+    /* The card's text, on the white well. */
+    var text: NSColor { Art.rgb(contrast ? 0x000000 : 0x1c1e21) }
+    var dim: NSColor { contrast ? text : Art.rgb(0x4a525d) }
+    var accent: NSColor { Art.rgb(guest == .os9 ? (contrast ? 0x22226e : 0x3a3a7a) : (contrast ? 0x0b3a78 : 0x245a9c)) }
+    /* What stands on the ground (the dock): light on Leopard's slate and on the darkened ground. */
+    var groundText: NSColor { guest == .leopard || dark ? Art.rgb(contrast ? 0xffffff : 0xf0f1f3) : text }
+    var wellFill: NSColor { .white }
+    var wellEdge: NSColor { contrast ? .black : Art.rgb(guest == .os9 ? 0x555555 : 0x8c929a) }
     var rule: NSColor { text.withAlphaComponent(contrast ? 0.6 : 0.14) }
+    var titleHeight: CGFloat { guest == .leopard ? 36 : guest == .os9 ? 20 : 22 }
     /* A pill's gradient stops (top, above the middle, below it, bottom), ink and edge. */
     func pill(_ primary: Bool) -> (stops: [UInt32], ink: UInt32, edge: UInt32) {
-        if primary {
-            return guest == .tiger
-                ? ([0xb4dbff, 0x5fa6ee, 0x2f82e2, 0x8fcbff], 0x04203f, 0x1a4d92)
-                : ([0x86bbff, 0x4588f0, 0x1c62dc, 0x4f95f6], 0xffffff, 0x0c3a90)
+        if guest == .os9 { return ([0xf6f6f6, 0xe4e4e4, 0xdadada, 0xcfcfcf], 0x000000, 0x000000) }  // Platinum's grey button
+        if primary { return ([0xb4dbff, 0x5fa6ee, 0x2f82e2, 0x8fcbff], 0x04203f, 0x1a4d92) }
+        return ([0xffffff, 0xeef0f3, 0xdfe2e6, 0xf8f9fa], 0x1c1e21, 0x858b94)
+    }
+    /* The strip along the top in the manner of the system's menu bar: the machine's name in bold, two titles, its state
+     * at the right. A picture only: the commands are in the Mac's own menus and in the dock. */
+    func paintMenuStrip(_ r: NSRect, name: String, state: String) {
+        switch guest {
+        case .jaguar, .puma, .cheetah: Art.stripes(r, 0xffffff, 0xf1f1f1, 2)
+        case .panther: NSGradient(colors: [Art.rgb(0xffffff), Art.rgb(0xf2f2f2)])?.draw(in: r, angle: 90)
+        case .tiger:
+            NSGradient(colors: [0xfdfdfd, 0xefefef, 0xe1e1e1, 0xececec].map { Art.rgb($0) }, atLocations: [0, 0.5, 0.51, 1],
+                colorSpace: .sRGB)?.draw(in: r, angle: 90)
+        case .leopard:  // translucent over the slate
+            NSGradient(colors: [NSColor(white: 1, alpha: opaque ? 1 : 0.78), NSColor(white: 0.91, alpha: opaque ? 1 : 0.62)])?
+                .draw(in: r, angle: 90)
+        case .os9:
+            Art.rgb(0xdddddd).setFill()
+            r.fill()
+            NSColor.white.setFill()
+            NSRect(x: r.minX, y: r.minY, width: r.width, height: 1).fill()
         }
-        switch (guest, dark) {
-        case (.tiger, false): return ([0xffffff, 0xeef0f3, 0xdfe2e6, 0xf8f9fa], 0x1c1e21, 0x858b94)
-        case (.tiger, true): return ([0x62666c, 0x464a4f, 0x3a3d42, 0x4f5358], 0xf0f1f3, 0x0e0f11)
-        case (.leopard, _): return ([0x71757c, 0x50545a, 0x40434a, 0x595d64], 0xffffff, 0x101113)
+        let line: [Guest: UInt32] = [.jaguar: 0x8f8f8f, .panther: 0x9ea2a8, .tiger: 0x6f6f6f, .os9: 0x555555]
+        (guest == .leopard ? NSColor(white: 0, alpha: 0.35) : Art.rgb(line[guest] ?? 0)).setFill()
+        NSRect(x: r.minX, y: r.maxY - 1, width: r.width, height: 1).fill(using: .sourceOver)
+        func font(_ bold: Bool) -> NSFont {
+            guest == .os9 ? .systemFont(ofSize: 12, weight: bold ? .heavy : .semibold) : Art.font(13, bold: bold)
         }
+        /* The machine's name in bold, no menu titles: they would look like menus and do nothing (the owner, 1.12; lost
+         * after dev1, the owner 2.12); the commands are in the Mac's own menus and in the dock. */
+        let n: [NSAttributedString.Key: Any] = [.font: font(true), .foregroundColor: NSColor.black]
+        (name as NSString).draw(at: NSPoint(x: r.minX + 14, y: r.midY - (name as NSString).size(withAttributes: n).height / 2), withAttributes: n)
+        let a: [NSAttributedString.Key: Any] = [.font: font(false), .foregroundColor: Art.rgb(0x3b3b3b)]
+        let z = (state as NSString).size(withAttributes: a)
+        (state as NSString).draw(at: NSPoint(x: r.maxX - 14 - z.width, y: r.midY - z.height / 2), withAttributes: a)
+    }
+    /* The card as one of the system's Finder windows; r is the whole window, its title bar at the top. */
+    func paintWindow(_ r: NSRect, title: String) {
+        let t = titleHeight, radius: CGFloat = guest == .os9 ? 0 : 6, bar = NSRect(x: r.minX, y: r.minY, width: r.width, height: t)
+        let shape = NSBezierPath(roundedRect: r, xRadius: radius, yRadius: radius)
+        NSGraphicsContext.saveGraphicsState()
+        let shadow = NSShadow()  // a flipped view: a positive height goes down
+        shadow.shadowColor = NSColor(white: 0, alpha: guest == .os9 ? 0.22 : guest == .leopard ? 0.55 : 0.32)
+        shadow.shadowOffset = guest == .os9 ? NSSize(width: 3, height: 4) : NSSize(width: 0, height: 8)
+        shadow.shadowBlurRadius = guest == .os9 ? 0 : guest == .leopard ? 18 : 12
+        shadow.set()
+        Art.rgb(0xdddddd).setFill()
+        shape.fill()
+        NSGraphicsContext.restoreGraphicsState()
+        NSGraphicsContext.saveGraphicsState()
+        shape.addClip()
+        switch guest {
+        case .jaguar, .puma, .cheetah: Art.stripes(r, 0xf6f6f6, 0xececec, 2)
+        case .panther, .tiger:
+            Art.rgb(guest == .panther ? 0xdcdfe3 : 0xc4c8cd).setFill()
+            r.fill()
+            Art.fill(Art.metal, r, fraction: guest == .panther ? 0.35 : 0.55)
+        case .leopard:
+            Art.rgb(0xe8e8e8).setFill()
+            r.fill()
+            NSGradient(colors: [Art.rgb(0xd6d6d6), Art.rgb(0xa9a9a9)])?.draw(in: bar, angle: 90)
+        case .os9:
+            Art.rgb(0xdddddd).setFill()
+            r.fill()
+        }
+        if guest != .panther && guest != .tiger {  // metal runs on into the body; the others draw the bar's lower edge
+            Art.rgb(guest == .leopard ? 0x6a6a6a : guest == .os9 ? 0x777777 : 0xa9a9a9).setFill()
+            NSRect(x: r.minX, y: bar.maxY - 1, width: r.width, height: 1).fill()
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        let edges: [Guest: UInt32] = [.jaguar: 0x7d7d7d, .panther: 0x7e848c, .tiger: 0x6d737b, .leopard: 0x5d5d5d, .os9: 0x000000]
+        Art.rgb(edges[guest] ?? 0).setStroke()
+        let edge = NSBezierPath(roundedRect: r.insetBy(dx: 0.5, dy: 0.5), xRadius: radius, yRadius: radius)
+        edge.lineWidth = 1
+        edge.stroke()
+        let a: [NSAttributedString.Key: Any] = [
+            .font: guest == .os9 ? NSFont.systemFont(ofSize: 12, weight: .bold) : Art.font(13), .foregroundColor: Art.rgb(0x222222),
+        ]
+        let z = (title as NSString).size(withAttributes: a)
+        let tx = (r.midX - z.width / 2).rounded(), ty = guest == .leopard ? bar.minY + 4 : bar.midY - z.height / 2
+        if guest == .os9 {  // Platinum: a close box, stripes either side of the title, the zoom and collapse boxes
+            let y = bar.midY - 5.5
+            func box(_ x: CGFloat) {
+                let b = NSRect(x: x, y: y, width: 11, height: 11)
+                NSGradient(colors: [.white, Art.rgb(0xb5b5b5)])?.draw(in: b, angle: 90)
+                Art.rgb(0x444444).setStroke()
+                NSBezierPath(rect: b.insetBy(dx: 0.5, dy: 0.5)).stroke()
+            }
+            box(r.minX + 6)
+            box(r.maxX - 34)
+            box(r.maxX - 17)
+            Art.stripes(NSRect(x: r.minX + 23, y: y, width: max(0, tx - 6 - r.minX - 23), height: 11), 0xf4f4f4, 0x9a9a9a, 1)
+            let rx = tx + z.width + 6
+            Art.stripes(NSRect(x: rx, y: y, width: max(0, r.maxX - 40 - rx), height: 11), 0xf4f4f4, 0x9a9a9a, 1)
+        } else {  // the three buttons; in a flipped view the light sits at -y
+            let colours: [(UInt32, UInt32, UInt32)] = [(0xffd9d6, 0xe2463f, 0xa61e19), (0xfff1c9, 0xe9b32b, 0xa8760d), (0xdff7d6, 0x4fb33d, 0x23731a)]
+            for (i, c) in colours.enumerated() {
+                let o = NSRect(x: r.minX + 9 + CGFloat(i) * 19, y: guest == .leopard ? bar.minY + 5 : bar.midY - 6, width: 12, height: 12)
+                let p = NSBezierPath(ovalIn: o)
+                NSGradient(colors: [Art.rgb(c.0), Art.rgb(c.1), Art.rgb(c.2)], atLocations: [0, 0.6, 1], colorSpace: .sRGB)?
+                    .draw(in: p, relativeCenterPosition: NSPoint(x: 0, y: -0.45))
+                NSColor(white: 0, alpha: 0.45).setStroke()
+                p.lineWidth = 0.5
+                p.stroke()
+            }
+        }
+        var shade = a
+        if guest != .jaguar && guest != .os9 {
+            let s = NSShadow()
+            s.shadowColor = NSColor(white: 1, alpha: 0.7)
+            s.shadowOffset = NSSize(width: 0, height: 1)
+            shade[.shadow] = s
+        }
+        (title as NSString).draw(at: NSPoint(x: tx, y: ty), withAttributes: shade)
     }
     func paintStage(_ r: NSRect) {
         NSGraphicsContext.saveGraphicsState()
         NSBezierPath(rect: r).addClip()
         switch guest {
-        case .tiger:
+        case .jaguar, .puma, .cheetah, .os9:
+            /* Jaguar: Aqua's white with fine grey pinstripes; Mac OS 9: Platinum's flat light grey with a pinstriped band */
+            Art.rgb(dark ? 0x2c2e32 : guest == .os9 ? 0xdcdcdc : 0xf2f2f2).setFill()
+            r.fill()
+            let step: CGFloat = guest == .os9 ? 2 : 4
+            NSColor(white: dark ? 1 : 0, alpha: guest == .os9 ? 0.07 : 0.045).setFill()
+            for y in stride(from: r.minY, to: guest == .os9 ? min(r.maxY, r.minY + 22) : r.maxY, by: step) {
+                NSRect(x: r.minX, y: y, width: r.width, height: 1).fill(using: .sourceOver)
+            }
+        case .tiger, .panther:
             Art.rgb(dark ? 0x3a3d41 : 0xb9bcc1).setFill()
             r.fill()
             Art.fill(Art.metal, r)
+            if guest == .panther && !dark {  // Panther's metal: lighter and cooler than Tiger's
+                Art.rgb(0xeef2f8, 0.30).setFill()
+                r.fill(using: .sourceOver)
+            }
             if dark {
                 Art.rgb(0x1e2023, 0.74).setFill()
                 r.fill(using: .sourceOver)
@@ -271,7 +394,7 @@ final class DockItem: NSButton {
         NSBezierPath(roundedRect: bounds.insetBy(dx: 4, dy: 4), xRadius: 6, yRadius: 6).fill()
     }
     var symbolRect: NSRect { NSRect(x: bounds.midX - 22, y: 2, width: 44, height: 40) }
-    func image(_ alpha: CGFloat = 1) -> NSImage? { Art.symbol(symbol, 30, look.text.withAlphaComponent(alpha)) }
+    func image(_ alpha: CGFloat = 1) -> NSImage? { Art.symbol(symbol, 30, look.groundText.withAlphaComponent(alpha)) }
     /// Where the symbol is drawn: centred in symbolRect, never scaled up. Its foot is where it stands on Leopard's shelf.
     func symbolFrame(_ i: NSImage) -> NSRect {
         let k = min(symbolRect.width / max(i.size.width, 1), symbolRect.height / max(i.size.height, 1), 1)
@@ -284,13 +407,14 @@ final class DockItem: NSButton {
         if let i = image() {
             i.draw(in: symbolFrame(i), from: .zero, operation: .sourceOver, fraction: f, respectFlipped: true, hints: nil)
         }
-        let a: [NSAttributedString.Key: Any] = [.font: Art.font(11), .foregroundColor: look.text.withAlphaComponent(f)]
+        let a: [NSAttributedString.Key: Any] = [.font: Art.font(11), .foregroundColor: look.groundText.withAlphaComponent(f)]
         let s = (title as NSString).size(withAttributes: a)
         (title as NSString).draw(at: NSPoint(x: bounds.midX - s.width / 2, y: bounds.height - s.height - 3), withAttributes: a)
     }
 }
 
-/* The dock of the machine's actions: Tiger's flat translucent strip, or Leopard's shelf with the symbols' reflections. */
+/* The dock of the machine's actions: a flat translucent strip, Platinum's grey one, or Leopard's shelf with the symbols'
+ * reflections. */
 final class DockView: NSView {
     let items: [DockItem]
     var look = Look(guest: .tiger, dark: false, contrast: false, opaque: false) {
@@ -318,7 +442,16 @@ final class DockView: NSView {
     }
     override func draw(_ dirty: NSRect) {
         let b = bounds.insetBy(dx: 0.5, dy: 0.5)
-        if look.guest == .tiger {
+        if look.guest == .os9 && !look.dark {  // Platinum: square, grey, a light top-left edge
+            Art.rgb(0xdddddd).setFill()
+            b.fill()
+            Art.rgb(0x555555).setStroke()
+            NSBezierPath(rect: b).stroke()
+            NSColor.white.setFill()
+            NSRect(x: b.minX + 1, y: b.minY + 1, width: b.width - 2, height: 1).fill()
+            return
+        }
+        if look.guest != .leopard {
             let p = NSBezierPath(roundedRect: b, xRadius: 5, yRadius: 5)
             (look.opaque
                 ? Art.rgb(look.dark ? 0x2a2c30 : 0xdfe2e6) : NSColor(white: 1, alpha: look.dark ? 0.08 : 0.34)).setFill()
@@ -376,7 +509,7 @@ final class StageView: NSView {
         note = NSTextField(wrappingLabelWithString: ""), sharedHead = NSTextField(labelWithString: "SHARED WITH THE MAC"),
         sharedText = NSTextField(labelWithString: "Clipboard, dropped files, sound"),
         netHead = NSTextField(labelWithString: "NETWORK"), netText = NSTextField(labelWithString: "On · Web gateway on"),
-        hint = NSTextField(wrappingLabelWithString: "Drop a Tiger or Leopard install DVD image here"),
+        hint = NSTextField(wrappingLabelWithString: "Drop a Mac OS 9, Jaguar, Panther, Tiger or Leopard install disc image here"),
         spinner = NSProgressIndicator(), plate = NSImageView()
     private let badge: NSView
     init(target: AnyObject?) {
@@ -416,7 +549,7 @@ final class StageView: NSView {
     override var isFlipped: Bool { true }
     var look: Look {
         Look(
-            guest: model.guest ?? .tiger, dark: effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua,
+            guest: (model.guest ?? .tiger).look, dark: effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua,
             contrast: Env.increaseContrast, opaque: Env.reduceTransparency)
     }
     func show(_ m: StageModel) {
@@ -463,17 +596,19 @@ final class StageView: NSView {
         dock.isHidden = !has
         [sharedHead, sharedText, netHead, netText].forEach { $0.isHidden = !has }
         if model.busy { spinner.startAnimation(nil) } else { spinner.stopAnimation(nil) }
-        spinner.appearance = NSAppearance(named: k.guest == .tiger && !k.dark ? .aqua : .darkAqua)
+        spinner.appearance = NSAppearance(named: .aqua)  // on the white well
         needsLayout = true
         needsDisplay = true
     }
     /* Under the toolbar the pane goes on (full-size content); its own content - the well and, below it, the dock - sits
      * in the middle of what is left under the safe area. */
     private var well: NSRect {
-        let has = model.guest != nil, top = safeAreaInsets.top
-        let h: CGFloat = has ? 262 : 204, group = h + (has ? 24 + DockView.height : 0)
-        return NSRect(x: 24, y: top + max(20, ((bounds.height - top - group) / 2).rounded() - 10), width: bounds.width - 48, height: h)
+        let has = model.guest != nil, top = safeAreaInsets.top + (has ? Self.strip : 0), frame = has ? look.titleHeight + 12 : 0
+        let h: CGFloat = has ? 262 : 204, group = h + (has ? frame + 12 + 24 + DockView.height : 0)
+        return NSRect(
+            x: 24, y: top + max(20, ((bounds.height - top - group) / 2).rounded() - 10) + frame, width: bounds.width - 48, height: h)
     }
+    static let strip: CGFloat = 22  // the menu strip's height
     private var side: NSRect {  // the tile, or the place to drop an image
         let w = well
         return NSRect(x: w.maxX - 24 - 132, y: w.minY + 24, width: 132, height: 132)
@@ -481,7 +616,14 @@ final class StageView: NSView {
     override func draw(_ dirty: NSRect) {
         let k = look, w = well.insetBy(dx: 0.5, dy: 0.5)
         k.paintStage(bounds)
-        let p = NSBezierPath(roundedRect: w, xRadius: 9, yRadius: 9)
+        var radius: CGFloat = 9
+        if model.guest != nil {
+            k.paintMenuStrip(NSRect(x: 0, y: safeAreaInsets.top, width: bounds.width, height: Self.strip), name: model.name, state: model.status)
+            let t = k.titleHeight
+            k.paintWindow(NSRect(x: w.minX - 12, y: w.minY - 12 - t, width: w.width + 24, height: w.height + 24 + t), title: model.name)
+            radius = k.guest == .panther || k.guest == .tiger ? 4 : 0
+        }
+        let p = NSBezierPath(roundedRect: w, xRadius: radius, yRadius: radius)
         k.wellFill.setFill()
         p.fill()
         k.wellEdge.setStroke()
@@ -527,7 +669,7 @@ final class StageView: NSView {
         netHead.frame = NSRect(x: x + half, y: w.minY + 212, width: half - 12, height: 13)
         netText.frame = NSRect(x: x + half, y: w.minY + 228, width: half - 12, height: 16)
         let dw = min(dock.fittingWidth, bounds.width - 48)
-        dock.frame = NSRect(x: ((bounds.width - dw) / 2).rounded(), y: w.maxY + 24, width: dw, height: DockView.height)
+        dock.frame = NSRect(x: ((bounds.width - dw) / 2).rounded(), y: w.maxY + 36, width: dw, height: DockView.height)
         badge.frame = NSRect(x: bounds.midX - 130, y: bounds.midY - 22, width: 260, height: 44)
     }
 }
@@ -581,9 +723,10 @@ final class MachineCell: NSTableCellView {
 /* The sidebar: the machines in the system's source list (selection, arrow keys, VoiceOver are the table's own). */
 final class SidebarController: NSViewController, NSTableViewDataSource, NSTableViewDelegate {
     private let table = NSTableView(), scroll = NSScrollView()
-    private let foot = NSTextField(wrappingLabelWithString: "Drop a Tiger or Leopard install DVD image onto the window to add a machine.")
+    private let foot = NSTextField(wrappingLabelWithString: "Drop a Mac OS 9, Jaguar, Panther, Tiger or Leopard install disc image onto the window to add a machine.")
     private var rows = [RowModel](), setting = false
     var selected: ((Int) -> Void)?
+    var moved: ((Int, Int) -> Void)?  // a row dragged from one place to the gap before another
     /* Snapshots: no sidebar material and no vibrant rows - drawn off screen those come out as a hole in the window. */
     var flat = false
     var geometry: String { "\(table.numberOfRows) rows, table \(table.frame), drawn rows \(table.rows(in: table.visibleRect))" }
@@ -601,6 +744,8 @@ final class SidebarController: NSViewController, NSTableViewDataSource, NSTableV
         table.dataSource = self
         table.delegate = self
         table.setAccessibilityLabel("Machines")
+        table.registerForDraggedTypes([.ptMachineRow])
+        table.draggingDestinationFeedbackStyle = .gap
         scroll.documentView = table
         scroll.hasVerticalScroller = true
         scroll.drawsBackground = false
@@ -641,7 +786,31 @@ final class SidebarController: NSViewController, NSTableViewDataSource, NSTableV
     func tableViewSelectionDidChange(_ notification: Notification) {
         if !setting && table.selectedRow >= 0 { selected?(table.selectedRow) }
     }
+    /* Rows are rearranged by dragging; a disc image dropped on the window is not a row and goes to the window. */
+    func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> NSPasteboardWriting? {
+        let item = NSPasteboardItem()
+        item.setString(String(row), forType: .ptMachineRow)
+        return item
+    }
+    func tableView(
+        _ tableView: NSTableView, validateDrop info: NSDraggingInfo, proposedRow row: Int,
+        proposedDropOperation op: NSTableView.DropOperation
+    ) -> NSDragOperation {
+        guard info.draggingSource as? NSTableView === table else { return [] }
+        if op == .on { tableView.setDropRow(row, dropOperation: .above) }
+        return .move
+    }
+    func tableView(
+        _ tableView: NSTableView, acceptDrop info: NSDraggingInfo, row: Int, dropOperation: NSTableView.DropOperation
+    ) -> Bool {
+        guard let s = info.draggingPasteboard.pasteboardItems?.first?.string(forType: .ptMachineRow), let from = Int(s),
+            row != from, row != from + 1
+        else { return false }
+        moved?(from, row)
+        return true
+    }
 }
+extension NSPasteboard.PasteboardType { static let ptMachineRow = NSPasteboard.PasteboardType("org.ptolemy.machine-row") }
 
 /* A titled window that stays where it is put, off any screen: snapshots draw it without showing it (Snapshot.swift). */
 final class OffscreenWindow: NSWindow {
@@ -650,7 +819,7 @@ final class OffscreenWindow: NSWindow {
 
 extension NSToolbarItem.Identifier {
     static let ptNew = NSToolbarItem.Identifier("ptolemy.new"), ptPrimary = NSToolbarItem.Identifier("ptolemy.primary"),
-        ptSettings = NSToolbarItem.Identifier("ptolemy.settings")
+        ptSettings = NSToolbarItem.Identifier("ptolemy.settings"), ptReport = NSToolbarItem.Identifier("ptolemy.report")
 }
 
 /* The window: a toolbar, the sidebar of machines and the stage, in a split view. target: PtolemyApp (nil in snapshots). */
@@ -692,7 +861,7 @@ final class MainWindow: NSObject, NSToolbarDelegate {
         window.registerForDraggedTypes([.fileURL])  // the window's delegate receives the drop (PtolemyApp)
     }
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.toggleSidebar, .sidebarTrackingSeparator, .flexibleSpace, .ptNew, .ptPrimary, .ptSettings]
+        [.toggleSidebar, .sidebarTrackingSeparator, .flexibleSpace, .ptNew, .ptPrimary, .ptSettings, .ptReport]
     }
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         toolbarDefaultItemIdentifiers(toolbar) + [.space]
@@ -705,6 +874,7 @@ final class MainWindow: NSObject, NSToolbarDelegate {
         case .ptNew: spec = ("New Machine", "plus", #selector(PtolemyApp.newMachine))
         case .ptPrimary: spec = ("Start", "play.fill", #selector(PtolemyApp.primaryAction))
         case .ptSettings: spec = ("Settings", "gearshape", #selector(PtolemyApp.settings))
+        case .ptReport: spec = ("Report a Problem", "exclamationmark.bubble", #selector(PtolemyApp.report))
         default: return nil
         }
         let item = NSToolbarItem(itemIdentifier: id)
@@ -730,9 +900,9 @@ final class MainWindow: NSObject, NSToolbarDelegate {
 final class NewMachineForm: NSObject {
     let window: NSWindow
     let name = NSTextField(string: "Tiger"),
-        chosen = NSTextField(wrappingLabelWithString: "Choose a Tiger or Leopard install DVD image, or drop it onto the window."),
+        chosen = NSTextField(wrappingLabelWithString: "Choose a Mac OS 9, Jaguar, Panther, Tiger or Leopard install disc image, or drop it onto the window."),
         diskLabel = NSTextField(labelWithString: "40 GB"),
-        slider = NSSlider(value: 40, minValue: 8, maxValue: 120, target: nil, action: nil)
+        slider = NSSlider(value: 40, minValue: 8, maxValue: 2047, target: nil, action: nil)
     var choose: (() -> Void)?, create: (() -> Void)?, cancel: (() -> Void)?
     override init() {
         window = NSWindow(
@@ -806,10 +976,29 @@ func displayName(_ mode: String) -> String {
     return "\(p[0]) × \(p[1]) (\(ratio))"
 }
 
-/* The machine's settings: an alert with processor, memory, display, picture and disk. Returns the alert and its controls. */
+/* Settings: the display profile; the display mode counts only for Custom. */
+final class ProfilePopUp: NSPopUpButton {
+    var custom: NSControl?
+    @objc func changed() { custom?.isEnabled = indexOfSelectedItem == displayProfiles.firstIndex(of: "custom") }
+}
+
+/* The Mac's screen for the display profiles (profileMode): the display of that name, else the main one; a titled
+ * window's title bar on it. */
+func hostScreen(_ name: String? = nil) -> HostScreen? {
+    guard let s = NSScreen.screens.first(where: { $0.localizedName == name }) ?? NSScreen.main else { return nil }
+    let f = s.frame, i = s.safeAreaInsets, v = s.visibleFrame, c = NSRect(x: 0, y: 0, width: 100, height: 100)
+    let title = NSWindow.frameRect(forContentRect: c, styleMask: [.titled, .closable, .miniaturizable, .resizable]).height - 100
+    return HostScreen(
+        safeW: f.width - i.left - i.right, safeH: f.height - i.top - i.bottom, visibleX: v.minX, visibleY: v.minY,
+        visibleW: v.width, visibleH: v.height, title: title, scale: s.backingScaleFactor)
+}
+
+/* The machine's settings: an alert with display profile, processor, graphics, memory, display, picture and disk. Returns
+ * the alert and its controls. */
 func settingsAlert(_ item: Installation) -> (
-    alert: NSAlert, cpu: NSPopUpButton, ram: NSPopUpButton, disk: NSTextField, display: NSPopUpButton, upscale: NSButton,
-    scale: NSPopUpButton
+    alert: NSAlert, profile: NSPopUpButton, screen: NSPopUpButton, cpu: NSPopUpButton, gpu: NSPopUpButton, vram: NSPopUpButton,
+    ram: NSPopUpButton, disk: NSTextField,
+    display: NSPopUpButton, upscale: NSButton, scale: NSPopUpButton
 ) {
     let alert = NSAlert()
     alert.messageText = "Settings for \(item.name)"
@@ -820,12 +1009,40 @@ func settingsAlert(_ item: Installation) -> (
     let cpu = NSPopUpButton()
     cpu.addItems(withTitles: cpuChoices(item).map { "PowerPC " + $0.name })
     cpu.selectItem(at: cpuChoices(item).firstIndex(where: { $0.id == item.cpu }) ?? 0)
+    /* The card is the system's (gpuChoices); with Option held, or a card taken that way before, the others too. */
+    let gpu = NSPopUpButton()
+    for c in gpuChoices(item, all: NSEvent.modifierFlags.contains(.option) || item.gpu != nil) {
+        gpu.addItem(withTitle: c.name)
+        gpu.lastItem?.representedObject = c.id
+    }
+    gpu.selectItem(at: max(0, gpu.indexOfItem(withRepresentedObject: item.card)))
+    gpu.isEnabled = gpu.numberOfItems > 1
+    /* Tiger and Leopard: the card's memory (vramChoices); the row is hidden for the other systems. */
+    let vram = NSPopUpButton()
+    for v in vramChoices(item) {
+        vram.addItem(withTitle: "\(v) MB")
+        vram.lastItem?.representedObject = v
+    }
+    if let v = item.videoMemory { vram.selectItem(at: max(0, vram.indexOfItem(withRepresentedObject: v))) }
     let ram = NSPopUpButton()
     ram.addItems(withTitles: stride(from: 512, through: 2048, by: 64).map(String.init))
     ram.selectItem(withTitle: String(item.ram))
     let display = NSPopUpButton()
     display.addItems(withTitles: displayModes.map(displayName))
     display.selectItem(at: displayModes.firstIndex(of: item.display ?? "screen") ?? 0)
+    let profile = ProfilePopUp()
+    profile.addItems(withTitles: ["Recommended (Window)", "Recommended (Full Screen)", "Custom"])
+    profile.selectItem(at: displayProfiles.firstIndex(of: item.displayProfile) ?? 0)
+    profile.toolTip = "Window: the widest window that fits this screen. Full Screen: its own desktop. Both pick the size "
+        + "and scale for the system and card, sharp at whole scales. Custom: the display mode below, full screen."
+    profile.custom = display
+    profile.target = profile
+    profile.action = #selector(ProfilePopUp.changed)
+    profile.changed()
+    /* With a second display connected: which one it shows on (the main one: where Ptolemy is). */
+    let screen = NSPopUpButton()
+    screen.addItems(withTitles: NSScreen.screens.map { $0.localizedName })
+    screen.selectItem(withTitle: item.screenName ?? NSScreen.main?.localizedName ?? "")
     let upscale = NSButton(checkboxWithTitle: "Smooth Scaling (MetalFX)", target: nil, action: nil)
     upscale.state = item.upscale ?? true ? .on : .off
     let scale = NSPopUpButton()
@@ -838,7 +1055,7 @@ func settingsAlert(_ item: Installation) -> (
         l.alignment = .right
         return l
     }
-    let note = NSTextField(labelWithString: "GB (it can only grow, up to 120)")
+    let note = NSTextField(labelWithString: "GB (it can only grow, up to \(max(maxDiskGiB(item.installerIdentity), item.diskGiB)))")
     note.textColor = .secondaryLabelColor
     let size = NSStackView(views: [disk, note])
     size.spacing = 6
@@ -847,7 +1064,8 @@ func settingsAlert(_ item: Installation) -> (
     let memory = NSStackView(views: [ram, mb])
     memory.spacing = 6
     let grid = NSGridView(views: [
-        [head("Processor:"), cpu], [head("Memory:"), memory], [head("Display:"), display], [head("Picture:"), upscale],
+        [head("Profile:"), profile], [head("Show On:"), screen], [head("Processor:"), cpu], [head("Graphics:"), gpu],
+        [head("Video Memory:"), vram], [head("Memory:"), memory], [head("Display:"), display], [head("Picture:"), upscale],
         [head("3D Graphics:"), scale],
         [head("Disk:"), size],
     ])
@@ -855,15 +1073,21 @@ func settingsAlert(_ item: Installation) -> (
     grid.columnSpacing = 8
     grid.column(at: 0).xPlacement = .trailing
     grid.rowAlignment = .firstBaseline
+    grid.row(at: 1).isHidden = NSScreen.screens.count < 2
+    grid.row(at: 4).isHidden = vramChoices(item).isEmpty  // Video Memory
     grid.frame = NSRect(origin: .zero, size: grid.fittingSize)
+    profile.setAccessibilityLabel("Display profile")
+    screen.setAccessibilityLabel("The Mac display the machine shows on")
     cpu.setAccessibilityLabel("Processor")
+    gpu.setAccessibilityLabel("Graphics card")
+    vram.setAccessibilityLabel("Video memory of the graphics card in megabytes")
     ram.setAccessibilityLabel("Memory in megabytes")
     disk.setAccessibilityLabel("Disk size in gigabytes")
     display.setAccessibilityLabel("Display mode at startup")
     upscale.setAccessibilityLabel("Smooth a picture shown larger than the guest draws it, with MetalFX")
     scale.setAccessibilityLabel("How much larger than the system asks its 3D graphics are drawn")
     alert.accessoryView = grid
-    return (alert, cpu, ram, disk, display, upscale, scale)
+    return (alert, profile, screen, cpu, gpu, vram, ram, disk, display, upscale, scale)
 }
 
 /* The menu bar: the commands of the window with their shortcuts, and the standard application, edit, view and window menus. */
@@ -883,12 +1107,20 @@ func mainMenu(target: AnyObject) -> NSMenu {
         items.forEach { top.submenu?.addItem($0) }
         return top
     }
+    func command(_ title: String, _ name: String) -> NSMenuItem {
+        let i = item(title, #selector(PtolemyApp.machineCommand(_:)), to: target)
+        i.representedObject = name
+        return i
+    }
+    let recent = NSMenuItem(title: "Recent Disk Images", action: nil, keyEquivalent: "")
+    recent.submenu = NSMenu(title: "Recent Disk Images")
+    recent.submenu?.delegate = target as? NSMenuDelegate  // PtolemyApp fills it as it opens
     let bar = NSMenu()
     bar.addItem(
         menu(
             "Ptolemy",
             [
-                item("About Ptolemy", #selector(NSApplication.orderFrontStandardAboutPanel(_:))), .separator(),
+                item("About Ptolemy", #selector(PtolemyApp.about), to: target), .separator(),
                 item("Settings…", #selector(PtolemyApp.settings), ",", to: target), .separator(),
                 item("Hide Ptolemy", #selector(NSApplication.hide(_:)), "h"),
                 item("Hide Others", #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option]),
@@ -899,8 +1131,10 @@ func mainMenu(target: AnyObject) -> NSMenu {
         menu(
             "File",
             [
-                item("New Machine…", #selector(PtolemyApp.newMachine), "n", to: target), .separator(),
+                item("New Machine…", #selector(PtolemyApp.newMachine), "n", to: target),
+                item("Duplicate", #selector(PtolemyApp.duplicate), "d", to: target), .separator(),
                 item("Show in Finder", #selector(PtolemyApp.reveal), "r", [.command, .shift], to: target),
+                item("Machines Folder…", #selector(PtolemyApp.machinesFolder), to: target),
                 item("Move to Trash…", #selector(PtolemyApp.remove), "\u{8}", to: target), .separator(),
                 item("Close", #selector(NSWindow.performClose(_:)), "w"),
             ]))
@@ -918,7 +1152,14 @@ func mainMenu(target: AnyObject) -> NSMenu {
             "Machine",
             [
                 item("Start", #selector(PtolemyApp.primaryAction), "r", to: target), .separator(),
-                item("Web Pages…", #selector(PtolemyApp.aboutWeb), to: target),
+                // The running machine's own commands (owner 6.12): its window may be in full screen on another desktop,
+                // where the menu bar is the guest's. Each item carries the engine's command (guest_window_macos.m).
+                command("Show the Machine", "show"), command("Pause or Resume", "pause"), command("Restart", "reset"),
+                command("Shut Down", "shutdown"), .separator(), command("Insert Disk Image…", "insert"), recent,
+                command("Eject CD/DVD", "eject-cd"), command("Eject Disk Image", "eject-disk"), .separator(),
+                command("Send Files to the Machine…", "files"), command("Get Files from the Machine", "export"),
+                .separator(), command("Full Screen On or Off", "fullscreen"), command("Move to Other Display", "display"),
+                command("Take Screenshot", "screenshot"), command("Mute or Unmute Sound", "mute"),
             ]))
     bar.addItem(
         menu(
@@ -933,5 +1174,14 @@ func mainMenu(target: AnyObject) -> NSMenu {
         [item("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m"), item("Zoom", #selector(NSWindow.performZoom(_:)))])
     bar.addItem(windows)
     NSApp.windowsMenu = windows.submenu
+    let help = menu(
+        "Help",
+        [
+            item("Web Pages in Older Systems", #selector(PtolemyApp.aboutWeb), to: target), .separator(),
+            item("Report a Problem…", #selector(PtolemyApp.report), to: target),
+            item("Show Session Logs", #selector(PtolemyApp.logs), to: target),
+        ])
+    bar.addItem(help)
+    NSApp.helpMenu = help.submenu
     return bar
 }

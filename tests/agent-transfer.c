@@ -1,10 +1,14 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * The host side of protocol-2 transfers (src/agent.c) driven as the vCPU would drive it, with a real
  * PTA1 socket client: 0 B and multi-chunk files, repeated/gap/straddling chunks, repeated COMMIT, guest hash
- * mismatch, a host file changed mid-transfer, client disconnect (cancel), timeout, a version-1 guest, busy. */
+ * mismatch, a host file changed mid-transfer, client disconnect (cancel), timeout, a version-1 guest, busy.
+ * And a Mac file with a resource fork and Finder information, from the host's file to the file the Mac OS X guest's
+ * own writer (pt_forks.h) makes of the chunks: both forks and the Finder information, to the byte. */
 #include "pt_agent.h"
 #include "pt_sha256.h"
+#include "pt_forks.h"
 #include <assert.h>
+#include <sys/xattr.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -220,11 +224,74 @@ int main(void) {
     pthread_create(&th, NULL, client, &c9);
     pthread_join(th, NULL);
     assert(c9.kind == 2 && strstr(c9.reply, "invalid transfer"));
+    /* A classic application: 5000 bytes of data fork, 100000 of resource fork (its end inside the second chunk), type,
+     * creator, the bundle bit - and what belongs to its folder: "has been inited", the icon's place, where it was put
+     * away from. */
+    char app[96], app_rsrc[128], copy[96], copy_rsrc[128];
+    uint8_t info[32] = "APPLTEST\x21\x00\x00\x10\x00\x20\x00\x07", forks[PTA_FORKS_HEAD], back[32];
+    static uint8_t rsrc[100000], read_back[100000];
+    for (unsigned i = 0; i < sizeof rsrc; i++)
+        rsrc[i] = (uint8_t)(i * 40503u >> 7);
+    memset(info + 16, 0x5a, 16);
+    snprintf(app, sizeof app, "%s/App", dir);
+    snprintf(app_rsrc, sizeof app_rsrc, "%s%s", app, _PATH_RSRCFORKSPEC);
+    snprintf(copy, sizeof copy, "%s/copy", dir);
+    snprintf(copy_rsrc, sizeof copy_rsrc, "%s%s", copy, _PATH_RSRCFORKSPEC);
+    file(app, data, 5000);
+    file(app_rsrc, rsrc, sizeof rsrc);
+    assert(!setxattr(app, XATTR_FINDERINFO_NAME, info, 32, 0, 0));
+    info[8] = 0x20; /* as the guest is to get it: not inited, no place, no reserved words, not put away */
+    memset(info + 10, 0, 6);
+    memset(info + 16, 0, 8);
+    memset(info + 28, 0, 4);
+    for (int pass = 0; pass < 3; pass++) {
+        /* 0: a guest that takes forks; 1: one that does not gets the data fork alone, as before; 2: a file without
+         * a resource fork or Finder information goes to the first guest as a plain file */
+        assert(pt_agent_unregister(a, t) == PTA_OK &&
+               pt_agent_register_caps(a, PTA_VERSION, pass == 1 ? 0 : PTA_CAP_FORKS, &t) == PTA_OK);
+        Client cf = {pass == 2 ? big : app, "App", 30, 0, "", 0, 0, NULL};
+        pthread_create(&th, NULL, client, &cf);
+        id = begin(a, t, head);
+        uint32_t size = get32(head + 4), kind = get32(head + 40);
+        if (pass) {
+            assert(kind == PTA_XFILE && size == (pass == 1 ? 5000 : sizeof data));
+            assert(pt_agent_xdone(a, t, id, 9, "") == PTA_OK);
+            pthread_join(th, NULL);
+            continue;
+        }
+        assert(kind == PTA_XFORKS && size == PTA_FORKS_HEAD + sizeof rsrc + 5000);
+        file(copy, data, 0); /* the guest's temporary file, and (elsewhere than Mac OS X) its resource fork */
+        file(copy_rsrc, data, 0);
+        int fd = open(copy, O_WRONLY);
+        PtSha256 h;
+        pt_sha256_init(&h);
+        assert(fd >= 0);
+        for (uint32_t off = 0; off < size; off += n) {
+            assert(pt_agent_xchunk(a, t, id, off, out, &n) == PTA_OK && n);
+            assert(!pt_forks_chunk(copy, fd, forks, off, out, n));
+            pt_sha256_update(&h, out, n);
+        }
+        pt_sha256_final(&h, want);
+        assert(!memcmp(want, head + 8, 32) && pt_agent_xcommit(a, t, id, want) == PTA_OK);
+        assert(!pt_forks_finish(copy, forks) && !close(fd));
+        assert(pt_agent_xdone(a, t, id, 0, "/Users/u/Desktop/App") == PTA_OK);
+        pthread_join(th, NULL);
+        assert(cf.status == 0 && !memcmp(forks, info, 32) && get32(forks + 32) == sizeof rsrc);
+        FILE *f = fopen(copy, "rb");
+        assert(f && fread(read_back, 1, sizeof read_back, f) == 5000 && !memcmp(read_back, data, 5000) && !fclose(f));
+        f = fopen(copy_rsrc, "rb");
+        assert(f && fread(read_back, 1, sizeof read_back, f) == sizeof rsrc && fgetc(f) == EOF && !fclose(f));
+        assert(!memcmp(read_back, rsrc, sizeof rsrc) && "the resource fork, to the byte");
+        assert(getxattr(copy, XATTR_FINDERINFO_NAME, back, 32, 0, 0) == 32 && !memcmp(back, info, 32));
+    }
     pt_agent_close(a);
+    unlink(app);
+    unlink(copy);
     unlink(big);
     unlink(empty);
     rmdir(dir);
     puts("PASS: agent transfers: 0 B / 3-chunk files, repeat/gap/straddle chunks, repeated COMMIT, guest hash mismatch, "
-         "host file changed, cancel by disconnect, clipboard text, timeout, busy, version-1 guest, bad path");
+         "host file changed, cancel by disconnect, clipboard text, timeout, busy, version-1 guest, bad path, a file "
+         "with its resource fork and Finder information");
     return 0;
 }

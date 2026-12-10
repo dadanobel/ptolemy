@@ -8,6 +8,7 @@
 #include "frontend.h"
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 enum {
     G = 16384
@@ -130,12 +131,12 @@ int main(void) {
     assert(s.cpu_vram_accesses == trapped + 1);
     /* the scanout shows the CPU's pixels: 8 bits through aperture 1, linear also after Tiger's driver swaps aperture 0 */
     uint32_t fb;
-    assert(!pt_radeon_display_mode(dev, 640, 480, 8, &fb) && fb == 128u << 20 && mapped == 3 && !prot[0]);
+    assert(!pt_radeon_display_mode(dev, 640, 480, 8, &fb) && fb == (128u << 20) + 0x8000 && mapped == 3 && !prot[0]);
     mmio(0x0b00, 0x00200001);
     cpu_put(0x40000, "\x01\x02\x03\x04");
     PtRadeonFrame f;
     pt_radeon_service(dev, 20000000);
-    assert(pt_radeon_frame_acquire(dev, &f) && f.bpp == 8 && !memcmp(f.pixels + 0x40000, "\x01\x02\x03\x04", 4));
+    assert(pt_radeon_frame_acquire(dev, &f) && f.bpp == 8 && !memcmp(f.pixels + 0x40000 - 0x8000, "\x01\x02\x03\x04", 4));
     pt_radeon_frame_release(dev, &f);
     assert(prot[0x40000 / G] == 0);
     assert(!pt_radeon_display_mode(dev, 640, 480, 32, NULL) && mapped == 2 &&
@@ -163,13 +164,33 @@ int main(void) {
     boot.height = 480;
     assert(!pt_radeon_create(&dev, &boot) && view); /* the boot console's mode: the view is mapped */
     uint8_t held[4];
-    assert(!pt_radeon_mmio(dev, 0x0b00, held, 4, 0) && !(held[2] & 0x30)); /* the register itself says "no swap" */
+    assert(!pt_radeon_mmio(dev, 0x0b00, held, 4, 0) && (held[2] & 0x30) == 0x20); /* the register says swap32 too */
     gpu_put(0x8000, "\x04\x03\x02\x01");
     assert(cpu_is(0x8000, "\x01\x02\x03\x04"));
     cpu_put(0x8004, "\x0d\x0c\x0b\x0a");
-    assert(!pt_radeon_mmio(dev, 0x0b00, held, 4, 1)); /* the same value: only "the driver wrote it" is new */
-    assert(gpu_is(0x8004, "\x0a\x0b\x0c\x0d") && cpu_is(0x8004, "\x0a\x0b\x0c\x0d")); /* back as swap32; now none */
+    assert(!pt_radeon_mmio(dev, 0x0b00, held, 4, 1)); /* a driver's read and write-back: the lanes stay */
+    assert(gpu_is(0x8004, "\x0a\x0b\x0c\x0d") && cpu_is(0x8004, "\x0d\x0c\x0b\x0a"));
+    mmio(0x0b00, 0); /* a driver that turns the swap off: back as swap32; now none */
+    assert(gpu_is(0x8004, "\x0a\x0b\x0c\x0d") && cpu_is(0x8004, "\x0a\x0b\x0c\x0d"));
     pt_radeon_close(dev);
-    puts("PASS: CPU view lanes (swap32, swap16 region, none), grants, device syncs, snapshots, lane changes, trapped accesses, scanout");
+    /* A Radeon 9000's SURFACE INFO: aperture 0's swap for reads in bits 23:22 (Tiger's RV250 glReadPixels region, u399),
+     * for writes in 21:20 (Mac OS 9's 2vuy region, u758zzt0) */
+    memset(prot, 0, sizeof prot);
+    setenv("PT_RADEON_ID", "4966", 1);
+    assert(!pt_radeon_create(&dev, &c));
+    unsetenv("PT_RADEON_ID");
+    mmio(0x0b00, 2u << 20);
+    mmio(0x0b04, 0x20000);
+    mmio(0x0b08, 0x20fff);
+    mmio(0x0b0c, 0x00800000);
+    gpu_put(0x20000, "\x04\x03\x02\x01");
+    assert(cpu_is(0x20000, "\x01\x02\x03\x04")); /* swap32 through aperture 0 */
+    mmio(0x0b0c, 0x00200000);
+    assert(cpu_is(0x20000, "\x04\x03\x02\x01")); /* bits 21:20 are aperture 1's: none here */
+    mmio(0x0b0c, 0x00410020);
+    cpu_put(0x20004, "\x55\x10\x66\x20"); /* a write through aperture 0 takes bits 21:20: none */
+    assert(gpu_is(0x20004, "\x55\x10\x66\x20") && gpu_is(0x20000, "\x04\x03\x02\x01")); /* the rest round-trips */
+    pt_radeon_close(dev);
+    puts("PASS: CPU view lanes (swap32, swap16 region, none), grants, device syncs, snapshots, lane changes, trapped accesses, scanout, R200 region order (reads, writes)");
     return 0;
 }

@@ -8,7 +8,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-UNITS = ('platform block dma scsi atapi ata hid input usb_msc usb_uvc ohci audio audio_macos pmu nvram board devices').split()
+UNITS = ('platform block dma scsi atapi ata hid input usb_msc usb_uvc ohci audio audio_macos pmu i2c nvram board devices').split()
 
 
 def anchor(text, s):  # the one span of text that s matches, whitespace aside (the sources are clang-formatted)
@@ -72,6 +72,8 @@ def main():
         's4-native',
         's4-audio',
         's4-storage',
+        'ata-lba48',
+        'ata-empty',
         's4-pci',
         'peripherals',
         'product',
@@ -79,8 +81,13 @@ def main():
         'pmu-faults',
         'optical',
         'media-lifetime',
+        'media-readonly',
         'usb-uvc',
         'devices-late',
+        'classic-hit',
+        'classic-motion',
+        'i2c',
+        'of-spd',
     ]
     for test in tests:
         run(cc + [root / 'tests' / f'{test}.c', archive, '-o', out / test] + frameworks)
@@ -101,6 +108,33 @@ def main():
     (out / 's4-rom-function.inc').write_text(source[start:end] + '\n')
     run(cc + ['-I' + str(out), root / 'tests/s4-rom.c', '-o', out / 's4-rom'])
     run([out / 's4-rom'])
+    # The ROM's ATA driver, its own functions, against the ATA model on a disk past 28-bit addresses.
+    drivers = root / 'firmware/openbios/drivers'
+    source = (drivers / 'ide.c').read_text()
+    parts = []
+    for name in (
+        'ob_ide_pio_readb ob_ide_pio_writeb ob_ide_pio_insw ob_ide_400ns_delay ob_ide_error ob_ide_wait_stat '
+        'ob_ide_select_drive ob_ide_write_tasklet ob_ide_write_registers ob_ide_pio_data_in ob_ide_read_ata_chs '
+        'ob_ide_read_ata_lba28 ob_ide_read_ata_lba48 ob_ide_read_ata ob_ide_fixup_string ob_ide_fixup_id '
+        'ob_ide_identify_drive'
+    ).split():
+        at = source.index('\n' + name + '(')
+        start = source.rindex('\n', 0, at)  # the return type is on the line before the name
+        end = source.index('\n}\n', at) + 3
+        parts.append(source[start:end])
+    (out / 'ata-lba48-rom.inc').write_text(''.join(parts))
+    assert '"CONFIG_IDE_LBA48" type="boolean" value="true"' in (
+        root / 'firmware/openbios/config/examples/ppc_config.xml'
+    ).read_text(), 'the ROM is built without CONFIG_IDE_LBA48'
+    # Mac OS X's KeyLargoATA sets up 48-bit addressing only when its node has the property "lba-48".
+    assert 'set_property(dnode, "lba-48", "", 0);' in source, 'the ATA node says nothing of 48-bit addresses'
+    run(
+        cc
+        + ['-Wno-unused-function', '-Wno-unused-parameter', '-I' + str(out), '-I' + str(drivers), root / 'tests/ata-lba48-rom.c', archive]
+        + ['-o', out / 'ata-lba48-rom']
+        + frameworks
+    )
+    run([out / 'ata-lba48-rom'])
     # Mutation controls change observable protocol facts, not the assertions.
     with tempfile.TemporaryDirectory(prefix='s4-mutation-', dir=out) as tmp:
         tmp = Path(tmp)

@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* The host side of Ptolemy Agent's private calls. Every guest buffer is checked page by page (RAM only, user
  * mappings, write permission) before a command is read or answered. */
+#include <stdio.h>
+#include <time.h>
 #include "ppc.h"
 #include "pt_agent.h"
 #include "pt_video.h"
@@ -114,6 +116,45 @@ static int video(CPU *c, uint32_t op) {
     }
     return op == PTA_VIDEO_DROP ? pt_video_drop(session, frame) : pt_video_close(session);
 }
+int pt_classic_hypercall(CPU *c, uint32_t instruction, char line[PTA_CLASSIC_LINE]) {
+    uint32_t op = c->gpr[3];
+    if (instruction != PTA_INSN || c->gpr[0] != PTA_MAGIC || op < PTA_CLASSIC_PULSE || op > PTA_CLASSIC_HOST)
+        return 0;
+    line[0] = 0;
+    c->gpr[3] = PTA_OK;
+    if (!c->sys)
+        c->gpr[3] = PTA_DENIED;
+    else if (op == PTA_CLASSIC_PULSE)
+        snprintf(line, PTA_CLASSIC_LINE, "pulse %u", c->gpr[4]);
+    else if (op == PTA_CLASSIC_ERROR)
+        snprintf(line, PTA_CLASSIC_LINE, "system error %d", (int)(int32_t)c->gpr[4]);
+    else if (op == PTA_CLASSIC_HOST) { /* 2082844800 s from 1904 to 1970; Mac OS 9 keeps local time */
+        time_t now = time(NULL);
+        struct tm local;
+        localtime_r(&now, &local);
+        c->gpr[4] = (uint32_t)((int64_t)now + local.tm_gmtoff + 2082844800);
+    }
+    else { /* the text through the translation the caller runs under: Mac OS 9 code is not always in user state */
+        uint8_t b[255];
+        uint32_t ea = c->gpr[5], n = c->gpr[6], physical[2], k = 0;
+        int wr, bad = n > sizeof b || (uint64_t)ea + n > 0x100000000ull || !c->npreg || c->preg[0].base || !c->preg[0].host;
+        for (uint32_t at = ea; !bad && at < ea + n; at = (at | 4095) + 1, k++)
+            bad = pt_xlate(c, at, 0, (c->msr & MSR_PR) != 0, &physical[k], &wr) ||
+                  (uint64_t)physical[k] + 4096 - (at & 4095) > c->preg[0].size;
+        if (bad) {
+            c->gpr[3] = PTA_FAULT;
+            snprintf(line, PTA_CLASSIC_LINE, "text of %u bytes at %08x not readable", n, ea);
+        } else {
+            if (n)
+                copy_pages(c, ea, b, n, 0, physical);
+            int w = snprintf(line, PTA_CLASSIC_LINE, "%s: ", c->gpr[4] ? "note" : "DebugStr");
+            for (uint32_t i = 0; i < n; i++) /* printable ASCII as it is; the rest of Mac Roman as '?' */
+                line[w++] = b[i] >= 32 && b[i] < 127 ? (char)b[i] : '?';
+            line[w] = 0;
+        }
+    }
+    return 1;
+}
 /* The Tools agent's hypercall: validates every guest buffer in full, then dispatches hello, pull, transfers,
  * export, input, pointer and Optics status; the video calls need no agent. */
 int pt_agent_hypercall(CPU *c, uint32_t instruction, PtAgent *a) {
@@ -131,6 +172,8 @@ int pt_agent_hypercall(CPU *c, uint32_t instruction, PtAgent *a) {
     }
     if (is_video) {
         c->gpr[3] = (uint32_t)video(c, op);
+        if (op == PTA_VIDEO_PROBE)
+            c->gpr[6] = PTA_PROBE_TOOLS | (a != NULL);
         return 1;
     }
     uint8_t b[PTA_MAX_REQUEST];

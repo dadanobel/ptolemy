@@ -102,6 +102,7 @@ int main(void) {
                         fp_hoist = fp_round_fast = 1;
                         fp_checked = fp_guarded = 0;
                         fcache_active = cached;
+                        nolink = 1; /* no jump cache here: fp_directed leaves its block by exit_common */
                         fvalid = 0;
                         memset(fmap, -1, sizeof fmap);
                         for (unsigned r = 1; r <= 7; r++)

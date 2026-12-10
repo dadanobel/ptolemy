@@ -213,6 +213,11 @@ static int raw_stream_snapshot(OpticsDraw *d, const Stream *stream, unsigned ns,
         unsigned dst = stream[s].dst, type = stream[s].type & 15, method = normalization >> (2 * s) & 3;
         if (mask & (1u << dst))
             return 0;
+        /* A float array narrower than its stream is fetched narrower: the absent components read (0, 0, 0, 1), not
+         * the pack's zeros (the R200's position arrays of three under W0 had w = 0: Cartoon, Specular, PearDemo,
+         * VolumeTexture invisible, u452). */
+        if (!immediate && type < 4 && aos->array[s].components && aos->array[s].components < type + 1)
+            type = aos->array[s].components - 1;
         mask |= 1u << dst;
         unsigned format = type < 4 ? OPTICS_RAW_FLOAT + type + 4 * swap
                                    : OPTICS_RAW_INT + (type - 4) + ((stream[s].type >> 14 & 1) << 2) +
@@ -477,6 +482,67 @@ int optics_draw_passthrough(unsigned n, PtR2ShaderIR *ir) {
     return pt_r2_shader_decode(PT_R2_SHADER_PVS, PT_R2_SHADER_FP32_SEPARATE, w, 2 + 4 * n, 0, ir, &e) ==
            PT_R2_SHADER_OK;
 }
+/* OPTICS_MIP_LEVELS, for comparisons: 1 (default) the levels and anisotropy the registers ask for, 2 the levels without
+ * anisotropy, 0 the base level only. */
+static int mip_mode(void) {
+    static int mode = -1;
+    if (mode < 0) {
+        const char *v = getenv("OPTICS_MIP_LEVELS");
+        mode = v ? atoi(v) : 1;
+    }
+    return mode;
+}
+
+/* R200 enables anisotropy independently of the ordinary nearest/linear bits.
+ * Keep both filters and the mip choice the builder has already encoded. */
+void optics_draw_r200_sampler(OpticsDraw *d, uint32_t txfilter) {
+    if (!(d->texture_mask & 1) || !(txfilter & 0x10) || mip_mode() != 1)
+        return;
+    unsigned ratio_log2 = txfilter >> 5 & 7;
+    if (ratio_log2 > 4) {
+        ratio_log2 = 4;
+        d->approx |= OPTICS_APPROX_ANISO;
+    }
+    d->texture[0].sampler |= ratio_log2 << 10;
+}
+
+/* The Radeon 9000 driver clears stencil with one quad of window positions drawn without TCL (VTE: XY_FMT, no viewport):
+ * corners v0, v1, v2 of the target's rectangle, v0 the corner next to both, and a v3 of v0 + v2 - v1 - (128, -128) for a
+ * 128x128 target (u758zzn1, gl-features stencil.*: every clear the same). Drawn as given the quad covered half the
+ * rectangle, cut on its diagonal: the other half kept the old stencil (stencil.ref-128, .count, .zfail failed on the 9000,
+ * passed on the 9700). The card must make the rectangle of the three corners; here the fourth is v1 + v2 - v0 (every
+ * input, as a parallelogram) and the corners go round the rectangle for the quad's triangles (0 1 2, 0 2 3). */
+void optics_draw_r200_rect(OpticsDraw *d, uint32_t vf) {
+    if ((vf & 15) != 13 || vf >> 16 != 4 || d->vertices != 4 || (!d->vertex && !d->raw_vertex) || (d->vte & 0x13f) != 0x100)
+        return;
+    /* The packet's vertices are a raw snapshot (raw_stream_snapshot): decoded into d->vertex here, which replaces it. */
+    float (*v)[OPTICS_DRAW_INPUTS][4] = d->vertex ? d->vertex : malloc(4 * sizeof *v);
+    if (!v)
+        return;
+    if (!d->vertex)
+        for (uint32_t k = 0; k < 4; k++)
+            optics_draw_input(d, k, v[k]);
+    int across = v[1][0][0] == v[0][0][0] && v[2][0][1] == v[0][0][1], down = v[1][0][1] == v[0][0][1] && v[2][0][0] == v[0][0][0];
+    if (!across && !down) {
+        if (v != d->vertex)
+            free(v);
+        return;
+    }
+    float corner[OPTICS_DRAW_INPUTS][4];
+    for (unsigned i = 0; i < OPTICS_DRAW_INPUTS; i++)
+        for (unsigned c = 0; c < 4; c++)
+            corner[i][c] = v[1][i][c] + v[2][i][c] - v[0][i][c];
+    memcpy(v[3], v[2], sizeof v[3]);
+    memcpy(v[2], corner, sizeof corner);
+    if (v != d->vertex) {
+        free(d->raw_vertex);
+        d->raw_vertex = NULL;
+        d->raw_stride = 0;
+        d->raw_general = 0;
+        d->vertex = v;
+    }
+}
+
 /* One draw packet (IMMD_2, VBUF_2 or INDX_2) with the register state into an OpticsDraw: target, scissor, viewport,
  * programs, constants, textures, blending, depth and stencil, vertices and indices. 0: refused, with the reason. */
 static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR300State *st, uint8_t opcode,
@@ -696,8 +762,12 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
      * 640x480 buffer, so unclamped the surface takes the first 2560 bytes of the next VRAM object: every read of that
      * object then writes the whole surface back after a GPU wait (measured: 8.7k write-backs of ~2 ms, 54 -> 40-44 fps),
      * and a clear of the surface reaches into it. With the viewport transform on, a draw covers no pixel centre below
-     * the viewport. */
-    if ((d->vte & 0xc) == 0xc) {
+     * the viewport. Window coordinates say nothing of the kind: ATI's RAVE on Mac OS 9 sends them with VTX_XY_FMT and
+     * a viewport scale of one row (scale 1, offset 0), and its 640x480 buffer became a surface of one row - drawn,
+     * written back and copied to the screen as one row (u738: "colour target 0x8bb63000 640x1", and the old picture
+     * stayed on the screen). */
+    int window = d->vte >> 8 & 1 && fabsf(d->viewport[2]) == 1.0f;
+    if ((d->vte & 0xc) == 0xc && !window) {
         int32_t vb = (int32_t)ceilf(fabsf(d->viewport[2]) + d->viewport[3] - 0.5f);
         if (vb > y0 && vb < y1)
             y1 = vb;
@@ -917,6 +987,11 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
                 return refuse(reason, "signed normalization method 2 disabled or method 3 reserved");
             }
         }
+    /* Polygons as points (GL_POINT for both faces) before the raw-vertex choice: points expand into quads on the CPU
+     * from d->vertex, which a raw snapshot leaves unset (u370: gl-features crashed the engine on a NULL d->vertex). */
+    if (!d->poly_front && !d->poly_back &&
+        (prim == 4 || prim == 5 || prim == 6 || prim == 13 || prim == 14 || prim == 15))
+        prim = 1;
     int raw = opcode != 0x35 && prim != 1 && raw_snapshot(d, stream, ns, aos, swap, fetch, fetch_context);
     if (!raw && prim != 1)
         raw = raw_stream_snapshot(d, stream, ns, aos, opcode == 0x35 ? payload + 1 : NULL, vsize,
@@ -950,6 +1025,7 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
             }
             for (unsigned s = 0; s < ns; s++) {
                 uint32_t w[4] = {0, 0, 0, 0};
+                unsigned got = 4;
                 if (in) {
                     for (unsigned c = 0; c < stream[s].dwords; c++)
                         w[c] = in[at + c];
@@ -964,9 +1040,15 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
                         memcpy(&x, b + 4 * c, 4);
                         w[c] = vap_swap(x, sw);
                     } /* LE host: one load, not four (measured: the CP's hottest loop) */
+                    got = n;
                 }
                 float raw[4];
                 decode_stream(stream[s].type, R(VAP_PSC_SGN_NORM_CNTL) >> (2 * s) & 3, w, raw);
+                /* A float array narrower than its stream reads (0, 0, 0, 1) for the absent components: the R200's
+                 * position arrays of three under W0 (Cartoon, Specular, PearDemo, VolumeTexture, u452) had w = 0. */
+                if (got < stream[s].dwords && (stream[s].type & 15) <= 3)
+                    for (unsigned c = got; c < 4; c++)
+                        raw[c] = c == 3 ? 1.0f : 0.0f;
                 for (unsigned c = 0; c < 4; c++) {
                     if (!(stream[s].ext >> (12 + c) & 1))
                         continue;
@@ -978,9 +1060,6 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
         for (unsigned s = 0; s < ns; s++)
             free(array[s]);
     }
-    if (!d->poly_front && !d->poly_back &&
-        (prim == 4 || prim == 5 || prim == 6 || prim == 13 || prim == 14 || prim == 15))
-        prim = 1; /* polygons as points */
     if (!indices && d->poly_front && d->poly_back && (d->poly_front == 1 || d->poly_back == 1) &&
         (prim == 4 || prim == 5 || prim == 6 || prim == 13 || prim == 14 || prim == 15)) {
         d->polyline = 1;
@@ -1505,11 +1584,7 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
         if (mip == 3)
             return refuse(reason, "texture MIP_FILTER 3 (reserved)");
         t->levels = 1;
-        static int mips = -1;
-        if (mips < 0) {
-            const char *v = getenv("OPTICS_MIP_LEVELS");
-            mips = v ? atoi(v) : 1;
-        } /* diagnostic switch: 0 level 0 only, 2 no anisotropy */
+        int mips = mip_mode(); /* 0 level 0 only, 2 no anisotropy */
         if (mips != 1)
             aniso = 0;
         if (mip && levels && mips) {
@@ -1851,7 +1926,10 @@ int optics_draw_vertices(const OpticsDraw *d, OpticsVertexOut *out, const char *
         out[v].window[0] = x;
         out[v].window[1] = y;
         out[v].window[2] = z;
-        out[v].window[3] = (d->vte & 0x100) || d->sprite ? 1.0f : w;
+        /* Window coordinates (VTX_XY_FMT) still interpolate with perspective: by W0, which VTX_W0_FMT (10) says is W,
+         * otherwise 1/W (R3xx register spec, VAP_VTE_CNTL). ATI's RAVE on Mac OS 9 sends VTE 0x33f; with w 1 here
+         * Carmageddon 2's textures swam as the camera turned (owner 9.12), affine. */
+        out[v].window[3] = d->sprite ? 1.0f : !(d->vte & 0x100) || d->vte & 0x400 ? w : w > 0 ? 1.0f / w : 1.0f;
         for (unsigned k = 0; k < d->varyings; k++)
             for (unsigned q = 0; q < 4; q++) {
                 unsigned sel = d->component[k][q];

@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* The window that shows the guest: its menus (Machine, Media, View), pause, and the button that captures the mouse. */
 #import "guest_window_macos.h"
+#include "audio.h"
+@interface PTGuestWindow () <NSMenuDelegate>
+@end
 @implementation PTGuestWindow {
     __weak id<PTGuestWindowActions> _actions;
     PTDisplayView *_displayView;
@@ -10,6 +13,14 @@
     NSString *_baseTitle;
     BOOL _paused, _stopped;
     unsigned _fullScreenRetries;
+    id _commandObserver, _revealMonitor, _screenObserver;
+    NSScreen *_moveTo; /* View > Move to Other Display from full screen: the display, once out of full screen */
+    NSUInteger _displays;
+    NSMenu *_recentMenu, *_soundMenu;
+    int _volume; /* View > Sound: percent; the guest's sound plays at it unless muted */
+    BOOL _muted;
+    BOOL _menuReveal;
+    NSView *_hint;
 }
 @synthesize displayView = _displayView, machineMenu = _machineMenu, mediaMenu = _mediaMenu, viewMenu = _viewMenu;
 - (NSMenuItem *)item:(NSString *)name selector:(SEL)selector menu:(NSMenu *)menu tag:(NSInteger)tag {
@@ -54,9 +65,9 @@
         _displayView.filesDropped = ^(NSArray<NSURL *> *files) {
             PTGuestWindow *owner = weakSelf;
             if (owner)
-                [owner->_actions exchangeFiles:files];
+                [owner->_actions dropFiles:files];
         };
-        /* Mac text goes to Tiger only while this window is key and the pointer is over it. */
+        /* Mac text goes to the guest only while this window is key and the pointer is over it. */
         [_displayView addTrackingArea:[[NSTrackingArea alloc]
                                               initWithRect:NSZeroRect
                                                    options:NSTrackingMouseEnteredAndExited |
@@ -65,8 +76,8 @@
                                                   userInfo:nil]];
         if (_displayView.inputPolicyEnabled) {
             window.acceptsMouseMovedEvents = YES;
-            /* No tooltip over the image: it came up whenever the pointer rested on Tiger (GitHub report); the shortcuts
-             * are in the View menu, the release key in the title while the mouse is captured. */
+            /* No tooltip over the image: it came up whenever the pointer rested on the guest (GitHub report); the
+             * shortcuts are in the View menu, the release key in the title while the mouse is captured. */
             _displayView.captureChanged = ^(BOOL captured) {
                 PTGuestWindow *owner = weakSelf;
                 if (!owner)
@@ -94,10 +105,15 @@
         [self item:[NSString stringWithFormat:@"Force Quit in %@…", PTGuestName()] selector:@selector(forceQuit:) menu:_machineMenu tag:0];
         _mediaMenu = [[NSMenu alloc] initWithTitle:@"Media"];
         [self item:@"Insert Disk Image…" selector:@selector(insert:) menu:_mediaMenu tag:0];
+        [self item:@"Insert External Disk (Experimental)…" selector:@selector(insertDisk:) menu:_mediaMenu tag:0];
+        /* the images given lately, kept for the launcher and every machine (PTRecentImages) */
+        _recentMenu = [[NSMenu alloc] initWithTitle:@"Recent Disk Images"];
+        _recentMenu.delegate = self;
+        [_mediaMenu addItemWithTitle:@"Recent Disk Images" action:NULL keyEquivalent:@""].submenu = _recentMenu;
         [self item:@"Eject CD/DVD" selector:@selector(eject:) menu:_mediaMenu tag:0];
         [self item:@"Eject Disk Image" selector:@selector(eject:) menu:_mediaMenu tag:1];
-        [self item:@"Send Files to Ptolemy…" selector:@selector(files:) menu:_mediaMenu tag:0];
-        [self item:@"Get Files from Ptolemy…" selector:@selector(export:) menu:_mediaMenu tag:0];
+        [self item:[NSString stringWithFormat:@"Send Files to %@…", PTGuestName()] selector:@selector(files:) menu:_mediaMenu tag:0];
+        [self item:[NSString stringWithFormat:@"Get Files from %@…", PTGuestName()] selector:@selector(export:) menu:_mediaMenu tag:0];
         _viewMenu = [[NSMenu alloc] initWithTitle:@"View"];
         NSMenuItem *fullscreen = [self item:@"Full Screen" selector:@selector(fullscreen:) menu:_viewMenu tag:0];
         fullscreen.keyEquivalent = @"f";
@@ -118,6 +134,52 @@
         [self item:@"Stretch" selector:@selector(scaling:) menu:_viewMenu tag:2];
         [self item:@"MetalFX Upscaling" selector:@selector(upscale:) menu:_viewMenu tag:0].state =
                 [actions guestUpscale:NO] ? NSControlStateValueOn : NSControlStateValueOff;
+        NSInteger v5 = [actions guestVoodoo5Screen:NO];
+        if (v5 >= 0) { /* Mac OS 9 with both cards: its second screen */
+            NSMenuItem *screen = [self item:@"Voodoo5 Screen" selector:@selector(voodoo5Screen:) menu:_viewMenu tag:0];
+            screen.state = v5 ? NSControlStateValueOn : NSControlStateValueOff;
+            screen.keyEquivalent = @"5";
+            screen.keyEquivalentModifierMask = NSEventModifierFlagControl | NSEventModifierFlagCommand;
+        }
+        [self item:@"Move to Other Display" selector:@selector(moveDisplay:) menu:_viewMenu tag:0];
+        [_viewMenu addItem:[NSMenuItem separatorItem]];
+        NSMenuItem *shot = [self item:@"Take Screenshot" selector:@selector(screenshot:) menu:_viewMenu tag:0];
+        shot.keyEquivalent = @"s";
+        shot.keyEquivalentModifierMask = NSEventModifierFlagControl | NSEventModifierFlagCommand;
+        /* View > Sound: the guest's volume on the Mac and Mute (owner 6.12: in full screen there was no way to quiet it) */
+        _volume = 100;
+        _soundMenu = [[NSMenu alloc] initWithTitle:@"Sound"];
+        [self item:@"Mute" selector:@selector(sound:) menu:_soundMenu tag:0];
+        [_soundMenu addItem:[NSMenuItem separatorItem]];
+        for (int v = 100; v >= 25; v -= 25)
+            [self item:[NSString stringWithFormat:@"Volume %d%%", v] selector:@selector(sound:) menu:_soundMenu tag:v];
+        [_viewMenu addItemWithTitle:@"Sound" action:NULL keyEquivalent:@""].submenu = _soundMenu;
+        [self showSound];
+        /* A display connected while the machine runs: a note where the command is (owner 6.12). */
+        _displays = NSScreen.screens.count;
+        _screenObserver = [[NSNotificationCenter defaultCenter]
+                addObserverForName:NSApplicationDidChangeScreenParametersNotification
+                            object:nil
+                             queue:NSOperationQueue.mainQueue
+                        usingBlock:^(NSNotification *n) {
+                            (void)n;
+                            [weakSelf screensChanged];
+                        }];
+        /* Ptolemy's window offers this machine's commands in its Machine menu while it runs (owner 6.12: in full screen
+         * on its own desktop the menu bar is the guest's); they come as a distributed notification for this process. */
+        _commandObserver = [[NSDistributedNotificationCenter defaultCenter]
+                addObserverForName:@"org.ptolemy.machine"
+                            object:[NSString stringWithFormat:@"%d", (int)getpid()]
+                             queue:NSOperationQueue.mainQueue
+                        usingBlock:^(NSNotification *n) {
+                            [weakSelf launcherCommand:n.userInfo];
+                        }];
+        /* Option at the top edge in full screen shows the Mac's menu bar (owner 6.12); without it the edge is the guest's. */
+        _revealMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskFlagsChanged | NSEventMaskMouseMoved
+                                                               handler:^NSEvent *(NSEvent *e) {
+                                                                   [weakSelf menuReveal:e];
+                                                                   return e;
+                                                               }];
         [window center];
         /* Restart: the previous process handed over its frame; used once, the next restart sets it again. */
         const char *frame = getenv("PT_WINDOW_FRAME");
@@ -158,7 +220,8 @@
     [_displayView setRelativeCapture:NO];
     [_actions forceStopGuest:sender.tag == 1];
 }
-/* Option-Command-Esc opens the Mac's own Force Quit window, so the menu sends it to Tiger: Left GUI, Left Alt, Escape. */
+/* Option-Command-Esc opens the Mac's own Force Quit window, so the menu sends it to the guest: Left GUI, Left Alt,
+ * Escape. */
 - (void)forceQuit:(id)sender {
     (void)sender;
     static const unsigned chord[] = {227, 226, 41};
@@ -170,6 +233,10 @@
 - (void)insert:(id)sender {
     (void)sender;
     [_actions chooseMediaImage];
+}
+- (void)insertDisk:(id)sender {
+    (void)sender;
+    [_actions chooseExternalDisk];
 }
 - (void)eject:(NSMenuItem *)sender {
     [_actions ejectMedia:sender.tag];
@@ -210,6 +277,9 @@
 - (void)upscale:(NSMenuItem *)sender {
     sender.state = [_actions guestUpscale:YES] ? NSControlStateValueOn : NSControlStateValueOff;
 }
+- (void)voodoo5Screen:(NSMenuItem *)sender {
+    sender.state = [_actions guestVoodoo5Screen:YES] > 0 ? NSControlStateValueOn : NSControlStateValueOff;
+}
 - (BOOL)windowShouldClose:(NSWindow *)sender {
     (void)sender;
     if (_stopped)
@@ -236,19 +306,210 @@
     if (!_stopped)
         [_actions guestWindowFocused:NO];
 }
+/* The commands of Ptolemy's Machine menu for this machine (product/PtolemyApp.swift, machineCommand). */
+- (void)launcherCommand:(NSDictionary *)info {
+    NSString *c = info[@"command"];
+    NSArray *paths = info[@"paths"];
+    if (_stopped || ![c isKindOfClass:NSString.class])
+        return;
+    if (![paths isKindOfClass:NSArray.class])
+        paths = @[];
+    if ([c isEqual:@"show"] || [c isEqual:@"export"]) {
+        [NSApp activateIgnoringOtherApps:YES];
+        [self.window makeKeyAndOrderFront:nil];
+    }
+    if ([c isEqual:@"pause"])
+        [self pause:nil];
+    else if ([c isEqual:@"reset"])
+        [self reset:nil];
+    else if ([c isEqual:@"shutdown"])
+        [self shutdown:nil];
+    else if ([c isEqual:@"fullscreen"])
+        [self fullscreen:nil];
+    else if ([c isEqual:@"display"])
+        [self moveDisplay:nil];
+    else if ([c isEqual:@"screenshot"])
+        [self screenshot:nil];
+    else if ([c isEqual:@"mute"])
+        [self sound:nil];
+    else if ([c isEqual:@"eject-cd"] || [c isEqual:@"eject-disk"])
+        [_actions ejectMedia:[c isEqual:@"eject-disk"]];
+    else if ([c isEqual:@"export"])
+        [_actions exportExchangeFiles];
+    else if ([c isEqual:@"insert"] && paths.count == 1 && [paths[0] isKindOfClass:NSString.class])
+        [_actions insertMediaImage:paths[0]];
+    else if ([c isEqual:@"files"]) {
+        NSMutableArray<NSURL *> *urls = [NSMutableArray array];
+        for (id p in paths)
+            if ([p isKindOfClass:NSString.class])
+                [urls addObject:[NSURL fileURLWithPath:p]];
+        if (urls.count)
+            [_actions exchangeFiles:urls];
+    }
+}
+/* In full screen: Option down lets the Mac's menu bar come at the top edge; back below the bar without Option, the
+ * edge is the guest's again. Options are switched between the two full-screen pairs AppKit accepts. */
+- (void)menuReveal:(NSEvent *)e {
+    if (_stopped || !(self.window.styleMask & NSWindowStyleMaskFullScreen))
+        return;
+    const NSApplicationPresentationOptions hide = NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar,
+                                           show = NSApplicationPresentationAutoHideDock |
+                                                  NSApplicationPresentationAutoHideMenuBar;
+    BOOL option = (e.modifierFlags & NSEventModifierFlagOption) != 0;
+    BOOL change = NO;
+    if (option && !_menuReveal)
+        change = _menuReveal = YES;
+    else if (!option && _menuReveal && e.type == NSEventTypeMouseMoved &&
+             NSEvent.mouseLocation.y < NSMaxY(self.window.screen.frame) - 40) {
+        _menuReveal = NO;
+        change = YES;
+    }
+    if (change) {
+        NSApplicationPresentationOptions o = NSApp.presentationOptions & ~(hide | show);
+        @try {
+            NSApp.presentationOptions = o | (_menuReveal ? show : hide);
+        } @catch (NSException *x) {
+            _menuReveal = NO;
+        }
+    }
+}
+- (void)screenshot:(id)sender {
+    (void)sender;
+    [_actions takeScreenshot];
+}
+/* View > Sound: an item's tag is its volume, 0 is Mute (toggled); nil (the launcher's Mute or Unmute) toggles Mute. */
+- (void)sound:(NSMenuItem *)sender {
+    if (sender.tag > 0) {
+        _volume = (int)sender.tag;
+        _muted = NO;
+    } else
+        _muted = !_muted;
+    [self showSound];
+}
+/* The Sound menu's checkmarks and the gain from the volume and mute. */
+- (void)showSound {
+    pt_audio_set_gain(_muted ? 0 : _volume / 100.0f);
+    for (NSMenuItem *i in _soundMenu.itemArray)
+        i.state = (i.tag ? !_muted && i.tag == _volume : _muted) && !i.isSeparatorItem ? NSControlStateValueOn
+                                                                                         : NSControlStateValueOff;
+}
+/* Media > Recent Disk Images, made as it opens. */
+- (void)menuNeedsUpdate:(NSMenu *)menu {
+    if (menu != _recentMenu)
+        return;
+    [menu removeAllItems];
+    for (NSString *p in PTRecentImages()) {
+        NSMenuItem *i = [self item:p.lastPathComponent selector:@selector(recent:) menu:menu tag:0];
+        i.representedObject = p;
+        i.toolTip = p;
+    }
+    if (menu.numberOfItems) {
+        [menu addItem:[NSMenuItem separatorItem]];
+        [self item:@"Clear Menu" selector:@selector(clearRecent:) menu:menu tag:0];
+    } else
+        [menu addItemWithTitle:@"No Recent Disk Images" action:NULL keyEquivalent:@""];
+}
+- (void)recent:(NSMenuItem *)sender {
+    if ([sender.representedObject isKindOfClass:NSString.class])
+        [_actions insertMediaImage:sender.representedObject];
+}
+- (void)clearRecent:(id)sender {
+    (void)sender;
+    PTSetRecentImages(@[]);
+}
+/* The engine's Dock icon (PTStandActions, applicationDockMenu): the commands one most wants without the window. */
+- (NSMenu *)dockMenu {
+    NSMenu *m = [NSMenu new];
+    [self item:_paused ? @"Resume" : @"Pause" selector:@selector(pause:) menu:m tag:0];
+    [self item:@"Take Screenshot" selector:@selector(screenshot:) menu:m tag:0];
+    [self item:_muted ? @"Unmute Sound" : @"Mute Sound" selector:@selector(sound:) menu:m tag:0];
+    [self item:@"Full Screen" selector:@selector(fullscreen:) menu:m tag:0];
+    [m addItem:[NSMenuItem separatorItem]];
+    [self item:@"Shut Down" selector:@selector(shutdown:) menu:m tag:0];
+    return m;
+}
+- (BOOL)validateMenuItem:(NSMenuItem *)item {
+    return item.action != @selector(moveDisplay:) || (!_stopped && NSScreen.screens.count > 1);
+}
+/* View > Move to Other Display (owner 6.12; two displays): the window to the other display, centred, its size kept where
+ * it fits; from full screen it goes out, over and back in. The guest's mode stays as it is: the picture is fitted. */
+- (void)moveDisplay:(id)sender {
+    (void)sender;
+    NSScreen *to = nil;
+    for (NSScreen *s in NSScreen.screens)
+        if (!to && s != self.window.screen)
+            to = s;
+    if (!to || _stopped)
+        return;
+    if (self.window.styleMask & NSWindowStyleMaskFullScreen) {
+        _moveTo = to;
+        [self.window toggleFullScreen:nil];
+    } else
+        [self placeOn:to];
+}
+/* The window centred on screen s, no larger than its visible area. */
+- (void)placeOn:(NSScreen *)s {
+    NSRect v = s.visibleFrame, f = self.window.frame;
+    f.size = NSMakeSize(fmin(f.size.width, v.size.width), fmin(f.size.height, v.size.height));
+    f.origin = NSMakePoint(round(NSMidX(v) - f.size.width / 2), round(NSMidY(v) - f.size.height / 2));
+    [self.window setFrame:f display:YES];
+}
+/* A display connected: a hint where to move the window. */
+- (void)screensChanged {
+    NSUInteger n = NSScreen.screens.count;
+    if (!_stopped && n > _displays)
+        [self showHint:[NSString stringWithFormat:@"%@ connected · View › Move to Other Display",
+                                                  NSScreen.screens.lastObject.localizedName]];
+    _displays = n;
+}
+/* A note over the picture for a few seconds (the way to the Mac's menu bar when full screen starts). */
+- (void)showHint:(NSString *)text {
+    [_hint removeFromSuperview];
+    NSView *box = [NSView new];
+    box.wantsLayer = YES;
+    box.layer.backgroundColor = [NSColor colorWithWhite:0 alpha:0.72].CGColor;
+    box.layer.cornerRadius = 10;
+    box.translatesAutoresizingMaskIntoConstraints = NO;
+    NSTextField *label = [NSTextField labelWithString:text];
+    label.font = [NSFont systemFontOfSize:14 weight:NSFontWeightMedium];
+    label.textColor = NSColor.whiteColor;
+    label.translatesAutoresizingMaskIntoConstraints = NO;
+    [box addSubview:label];
+    [_displayView addSubview:box];
+    [NSLayoutConstraint activateConstraints:@[
+        [label.leadingAnchor constraintEqualToAnchor:box.leadingAnchor constant:16],
+        [label.trailingAnchor constraintEqualToAnchor:box.trailingAnchor constant:-16],
+        [label.topAnchor constraintEqualToAnchor:box.topAnchor constant:8],
+        [label.bottomAnchor constraintEqualToAnchor:box.bottomAnchor constant:-8],
+        [box.centerXAnchor constraintEqualToAnchor:_displayView.centerXAnchor],
+        [box.topAnchor constraintEqualToAnchor:_displayView.topAnchor constant:48]
+    ]];
+    _hint = box;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)6 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        [NSAnimationContext
+                runAnimationGroup:^(NSAnimationContext *ctx) {
+                    ctx.duration = 0.6;
+                    box.animator.alphaValue = 0;
+                }
+                completionHandler:^{
+                    [box removeFromSuperview];
+                }];
+    });
+}
 - (void)windowDidEnterFullScreen:(NSNotification *)note {
     (void)note;
+    [self showHint:@"Hold ⌥ Option at the top edge for the Mac menu bar · ⌃⌘F leaves full screen"];
     [self.window makeFirstResponder:_displayView];
     if (_displayView.viewportChanged)
         _displayView.viewportChanged(_displayView.metalLayer, _displayView.bounds.size, self.window.backingScaleFactor,
                                      YES);
 }
-/* In full screen the bottom edge belongs to Tiger's Dock, so the Mac Dock stays hidden. The Mac menu bar still slides
- * in at the top: without it there is no way to reach Capture Mouse. */
+/* Both edges belong to the guest. Ctrl+Cmd+F leaves full screen. */
 - (NSApplicationPresentationOptions)window:(NSWindow *)window
         willUseFullScreenPresentationOptions:(NSApplicationPresentationOptions)proposed {
     (void)window;
-    return (proposed & ~NSApplicationPresentationAutoHideDock) | NSApplicationPresentationHideDock;
+    return (proposed & ~(NSApplicationPresentationAutoHideDock | NSApplicationPresentationAutoHideMenuBar)) |
+           NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar;
 }
 /* Right after a restart the previous process's full-screen Space is still closing and the request fails: try again. */
 - (void)windowDidFailToEnterFullScreen:(NSWindow *)window {
@@ -260,6 +521,7 @@
 }
 - (void)windowWillExitFullScreen:(NSNotification *)note {
     (void)note;
+    _menuReveal = NO;
     if (_displayView.inputPolicyEnabled)
         [_displayView setRelativeCapture:NO];
 }
@@ -269,12 +531,26 @@
     if (_displayView.viewportChanged)
         _displayView.viewportChanged(_displayView.metalLayer, _displayView.bounds.size, self.window.backingScaleFactor,
                                      NO);
+    if (_moveTo && !_stopped) { /* Move to Other Display from full screen: over, then full screen there (retries below) */
+        [self placeOn:_moveTo];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self.window toggleFullScreen:nil];
+        });
+    }
+    _moveTo = nil;
 }
 - (void)updateCaptureSuggestion {
     _captureButton.hidden = !pt_env_flag("PT_R1_UX") || _stopped || !_displayView.captureSuggested;
 }
 - (void)guestStopped {
     _stopped = YES;
+    if (_commandObserver)
+        [[NSDistributedNotificationCenter defaultCenter] removeObserver:_commandObserver];
+    if (_revealMonitor)
+        [NSEvent removeMonitor:_revealMonitor];
+    if (_screenObserver)
+        [[NSNotificationCenter defaultCenter] removeObserver:_screenObserver];
+    _commandObserver = _revealMonitor = _screenObserver = nil;
     for (NSTrackingArea *t in _displayView.trackingAreas.copy)
         if (t.owner == self)
             [_displayView removeTrackingArea:t]; /* owner is not retained */

@@ -97,8 +97,11 @@ include config.fs
 [IFDEF] CONFIG_DRIVER_VGA
   -1 value vga-driver-fcode
   " QEMU,VGA.bin" $encode-file to vga-driver-fcode
+  \ Each value directly before its file: the loaders find the FCode at the value's body + 1 cell (pci.c, ptolemy-vsa100.h)
   -1 value pmd-radeon-fcode
   " Ptolemy,Radeon.bin" $encode-file to pmd-radeon-fcode
+  -1 value pmd-vsa-fcode
+  " Ptolemy,VSA100.bin" $encode-file to pmd-vsa-fcode
 [THEN]
 
 \ -------------------------------------------------------------------------

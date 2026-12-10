@@ -88,6 +88,12 @@ typedef struct {
      * each row's bits from the right), computed in the fragment function. */
     uint8_t stuff, stipple_reset, stipple_shift[2];
     float stipple_scale, line_s[2];
+    /* R200 polygon stipple (RE_CNTL STIPPLE_ENABLE, r200.h): poly_stipple 1 drops the fragments of the target's pixel
+     * (x, y) whose bit 31 - (x & 31) of stipple_rows[31 - (y & 31)] is clear (u426: rows from the last, as the
+     * R300's negated window position). 2, lines: the last varying is stuffed (stuff 1),
+     * its t the pattern position; a fragment whose bit (t & 15) of stipple_rows[0] is clear is dropped. */
+    uint8_t poly_stipple;
+    uint32_t stipple_rows[32];
     /* RB3D_CBLEND DISCARD_SRC_PIXELS [5:3], with or without blending: the source pixel is not written when its alpha (1),
      * colour (2) or both (3) are 0, or 1 (4, 5, 6), as 8-bit values (r300_reg.h; no Tiger draw seen using it yet). */
     uint8_t discard;
@@ -189,6 +195,10 @@ struct OpticsR300State;
 int optics_draw_build(OpticsDraw *, const uint32_t *reg, const struct OpticsR300State *, uint8_t opcode,
                       const uint32_t *payload, uint32_t words, const OpticsAos *, OpticsFetch, void *fetch_context,
                       const char **reason);
+/* Apply the R200 unit 0 anisotropic filter after building its translated draw. */
+void optics_draw_r200_sampler(OpticsDraw *, uint32_t txfilter);
+/* The R200 driver's clear quad: its rectangle completed from three corners (draw.c). vf: the packet's VF_CNTL. */
+void optics_draw_r200_rect(OpticsDraw *, uint32_t vf);
 void optics_draw_free(OpticsDraw *);
 /* Valid vertex ordinal; decodes either representation for CPU fallback/debugging. */
 void optics_draw_input(const OpticsDraw *, uint32_t vertex, float out[OPTICS_DRAW_INPUTS][4]);

@@ -26,7 +26,7 @@ int ant_view_open(const char *title,int width,int height) {
     window=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,540,310) styleMask:NSTitledWindowMask
         backing:NSBackingStoreBuffered defer:NO];
     if(!window) return 0;
-    [window setReleasedWhenClosed:NO]; [window setTitle:[NSString stringWithFormat:@"Antiochus · Piglit fork · %s",title]];
+    [window setReleasedWhenClosed:NO]; [window setTitle:[NSString stringWithFormat:@"Antiochus · %@ · %s",strncmp(title,"cf-radeon-",10)?@"Piglit fork":@"Radeon",title]];
     [window center];
     canvas=[[[NSView alloc] initWithFrame:NSMakeRect(10,45,width,height)] autorelease];
     image=[[[NSImageView alloc] initWithFrame:NSMakeRect(275,45,250,250)] autorelease];
@@ -39,11 +39,16 @@ int ant_view_open(const char *title,int width,int height) {
     ant_number("window_number",[window windowNumber]); ant_number("window_visible",[window isVisible]);
     return [window isVisible];
 }
+/* The case's context stays current across the window's event handling. Tiger's CGLSetCurrentContext takes NULL as
+ * "the library's own empty context" and stores into that object; before the process has made its first context the
+ * object does not exist yet and the store faults (address 0xab0, u437: every cf-radeon case, whose window opens
+ * before its context). CGLGetCurrentContext returns NULL then: nothing to put back. */
+static void restore(CGLContextObj saved) { if(saved) CGLSetCurrentContext(saved); }
 void ant_view_note(const char *text) {
     if(!window) return;
     CGLContextObj saved=CGLGetCurrentContext();
     [lastNote release];lastNote=[[NSString alloc] initWithUTF8String:text];
-    [label setStringValue:lastNote]; pump(); CGLSetCurrentContext(saved);
+    [label setStringValue:lastNote]; pump(); restore(saved);
 }
 void ant_view_frame(const unsigned char *rgba,int w,int h) {
     if(!window) return;
@@ -55,7 +60,7 @@ void ant_view_frame(const unsigned char *rgba,int w,int h) {
     int x,y; unsigned char *pixels=[rep bitmapData];
     for(y=0;y<h;++y) for(x=0;x<w;++x) memcpy(pixels+3*(y*w+x),rgba+4*((h-1-y)*w+x),3);
     NSImage *frame=[[[NSImage alloc] initWithSize:NSMakeSize(w,h)] autorelease];
-    [frame addRepresentation:rep]; [image setImage:frame]; pump(); CGLSetCurrentContext(saved);
+    [frame addRepresentation:rep]; [image setImage:frame]; pump(); restore(saved);
 }
 int ant_view_gl(int depth,CGLContextObj *ctx,CGLPixelFormatObj *pf) {
     NSOpenGLPixelFormatAttribute a[]={NSOpenGLPFAWindow,NSOpenGLPFAAccelerated,NSOpenGLPFANoRecovery,
@@ -73,7 +78,8 @@ void ant_view_close(const char *verdict) {
         [label setStringValue:summary];pump();
         NSDate *end=[NSDate dateWithTimeIntervalSinceNow:1.0];
         while([end timeIntervalSinceNow]>0) { pump(); [NSThread sleepUntilDate:[NSDate dateWithTimeIntervalSinceNow:.025]]; }
-        [context clearDrawable]; [NSOpenGLContext clearCurrentContext]; [context release]; [format release];
+        if(context) { [context clearDrawable]; [NSOpenGLContext clearCurrentContext]; } /* as restore(): only with a context */
+        [context release]; [format release];
         [window close]; [window release];
     }
     window=nil; context=nil; format=nil; [lastNote release];lastNote=nil; [pool drain]; pool=nil;
