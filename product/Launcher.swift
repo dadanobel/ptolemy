@@ -809,7 +809,7 @@ func displayName(_ mode: String) -> String {
 /* The machine's settings: an alert with processor, memory, display, picture and disk. Returns the alert and its controls. */
 func settingsAlert(_ item: Installation) -> (
     alert: NSAlert, cpu: NSPopUpButton, ram: NSPopUpButton, disk: NSTextField, display: NSPopUpButton, upscale: NSButton,
-    scale: NSPopUpButton
+    scale: NSPopUpButton, exposeToken: NSButton, generateToken: NSButton, tokenField: NSTextField
 ) {
     let alert = NSAlert()
     alert.messageText = "Settings for \(item.name)"
@@ -862,8 +862,76 @@ func settingsAlert(_ item: Installation) -> (
     display.setAccessibilityLabel("Display mode at startup")
     upscale.setAccessibilityLabel("Smooth a picture shown larger than the guest draws it, with MetalFX")
     scale.setAccessibilityLabel("How much larger than the system asks its 3D graphics are drawn")
-    alert.accessoryView = grid
-    return (alert, cpu, ram, disk, display, upscale, scale)
+    /* Remote access / security token controls (app-level, not per-machine). */
+    let remoteBox = NSBox()
+    remoteBox.boxType = .custom
+    remoteBox.borderWidth = 1
+    remoteBox.borderColor = .separatorColor
+    remoteBox.cornerRadius = 6
+    remoteBox.fillColor = .controlBackgroundColor
+    remoteBox.title = "Remote Access"
+    remoteBox.titlePosition = .atTop
+
+    let exposeToken = NSButton(checkboxWithTitle: "Expose token via AppleScript", target: nil, action: nil)
+    exposeToken.state = UserDefaults.standard.bool(forKey: "PtolemyExposeTokenViaAppleScript") ? .on : .off
+    exposeToken.setAccessibilityLabel("Expose Ptolemy security token via AppleScript")
+
+    let tokenField = NSTextField()
+    tokenField.isEditable = false
+    tokenField.isBordered = false
+    tokenField.backgroundColor = .clear
+    tokenField.textColor = .secondaryLabelColor
+    tokenField.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+    tokenField.widthAnchor.constraint(equalToConstant: 200).isActive = true
+
+    let generateToken = NSButton(title: "Generate New Token", target: nil, action: nil)
+    generateToken.bezelStyle = .rounded
+    generateToken.setAccessibilityLabel("Generate a new Ptolemy security token")
+
+    let tokenRow = NSStackView(views: [exposeToken, generateToken])
+    tokenRow.orientation = .horizontal
+    tokenRow.spacing = 10
+    tokenRow.translatesAutoresizingMaskIntoConstraints = false
+
+    let fieldRow = NSStackView(views: [tokenField])
+    fieldRow.orientation = .horizontal
+    fieldRow.spacing = 6
+    fieldRow.translatesAutoresizingMaskIntoConstraints = false
+
+    remoteBox.contentView?.addSubview(tokenRow)
+    remoteBox.contentView?.addSubview(fieldRow)
+
+    NSLayoutConstraint.activate([
+        tokenRow.leadingAnchor.constraint(equalTo: remoteBox.contentView!.leadingAnchor, constant: 10),
+        tokenRow.trailingAnchor.constraint(equalTo: remoteBox.contentView!.trailingAnchor, constant: -10),
+        tokenRow.topAnchor.constraint(equalTo: remoteBox.contentView!.topAnchor, constant: 10),
+        fieldRow.leadingAnchor.constraint(equalTo: remoteBox.contentView!.leadingAnchor, constant: 10),
+        fieldRow.trailingAnchor.constraint(equalTo: remoteBox.contentView!.trailingAnchor, constant: -10),
+        fieldRow.topAnchor.constraint(equalTo: tokenRow.bottomAnchor, constant: 8),
+        fieldRow.bottomAnchor.constraint(equalTo: remoteBox.contentView!.bottomAnchor, constant: -10),
+    ])
+
+    remoteBox.frame = NSRect(origin: .zero, size: remoteBox.fittingSize)
+
+    /* Stack the machine settings grid above the remote access box. */
+    let container = NSView()
+    container.addSubview(grid)
+    container.addSubview(remoteBox)
+    grid.translatesAutoresizingMaskIntoConstraints = false
+    remoteBox.translatesAutoresizingMaskIntoConstraints = false
+    NSLayoutConstraint.activate([
+        grid.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+        grid.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+        grid.topAnchor.constraint(equalTo: container.topAnchor),
+        remoteBox.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+        remoteBox.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+        remoteBox.topAnchor.constraint(equalTo: grid.bottomAnchor, constant: 10),
+        remoteBox.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+    ])
+    container.frame = NSRect(origin: .zero, size: container.fittingSize)
+    alert.accessoryView = container
+
+    return (alert, cpu, ram, disk, display, upscale, scale, exposeToken, generateToken, tokenField)
 }
 
 /* The menu bar: the commands of the window with their shortcuts, and the standard application, edit, view and window menus. */

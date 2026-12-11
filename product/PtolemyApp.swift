@@ -9,6 +9,12 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
     private var urls = [URL](), items = [Installation?](), index = 0, installer: URL?, identity: InstallerIdentity?,
         message = ""
     private var busy = false, quitting = false, running: URL?, started: Date?, pendingOpen: URL?, restartPending: URL?
+    /* Security token for ptolemy:// URI validation (Option D). Every ptolemy:// URL must carry
+     * ?token=<value> or it is rejected. Stored in Application Support; generated on first launch.
+     * The token can be exposed to AppleScript only when exposeTokenViaAppleScript is on. */
+    private var securityToken: String?, exposeTokenViaAppleScript = false
+    private weak var tokenFieldRef: NSTextField?
+    private let tokenFileName = "security-token"
     private let lock = NSLock()
     private var process: Process?, cancelled = false
     private var resources: ProductResources { ProductResources(root: Bundle.main.resourceURL!) }
@@ -32,6 +38,9 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
         // double-clicking it launches Ptolemy instead of browsing its contents. Newly created folders
         // get the bit in ProductLibrary.create().
         for url in urls { try? setBundleBit(url) }
+        // Load or generate the security token for ptolemy:// URI validation.
+        securityToken = loadSecurityToken()
+        exposeTokenViaAppleScript = loadExposeTokenPref()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         if let url = pendingOpen { pendingOpen = nil; _ = openMachine(url) }
@@ -405,7 +414,14 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
         guard !busy, let folder = selected else { return }
         do {
             var item = try Installation.load(folder)
-            let (alert, cpu, ram, disk, display, upscale, scale) = settingsAlert(item)
+            let (alert, cpu, ram, disk, display, upscale, scale, exposeToken, generateToken, tokenField) =
+                settingsAlert(item)
+            /* Show the current security token in the settings alert. */
+            tokenField.stringValue = securityToken ?? ""
+            tokenFieldRef = tokenField
+            exposeToken.state = exposeTokenViaAppleScript ? .on : .off
+            generateToken.target = self
+            generateToken.action = #selector(settingsGenerateToken)
             alert.beginSheetModal(for: window) { response in
                 if response == .alertThirdButtonReturn {
                     self.work {
@@ -442,8 +458,21 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
                     }
                     self.state("Settings saved.")
                 }
+                /* Save app-level remote access preferences. */
+                let expose = exposeToken.state == .on
+                if expose != self.exposeTokenViaAppleScript {
+                    self.exposeTokenViaAppleScript = expose
+                    self.saveExposeTokenPref(expose)
+                }
             }
         } catch { show(error) }
+    }
+
+    /* Generate a new random security token immediately. Called from the settings alert's "Generate New Token" button. */
+    @objc func settingsGenerateToken() {
+        let newToken = self.generateNewToken()
+        self.tokenFieldRef?.stringValue = newToken
+        self.state("New security token generated: \(newToken)")
     }
     @objc func remove() {
         guard !busy, let folder = selected else { return }
@@ -544,6 +573,12 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
      */
     func application(_ app: NSApplication, open urls: [URL]) {
         for url in urls where url.scheme == "ptolemy" {
+            /* Option D security gate: every ptolemy:// URL must carry ?token=<security token>.
+             * This prevents random web pages or apps from sending URI commands to the VM. */
+            guard validateToken(url) else {
+                show(InstallError("Rejected ptolemy:// URL: missing or invalid security token."))
+                continue
+            }
             let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
             let action = url.host ?? components?.queryItems?.first(where: { $0.name == "action" })?.value ?? "open"
             guard let pathItem = components?.queryItems?.first(where: { $0.name == "path" }),
@@ -784,19 +819,20 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
     /* Apple events from AppleScript. The four-char codes match the sdef dictionary. */
     private func registerAppleEventHandlers() {
         let manager = NSAppleEventManager.shared()
-        let ec = aeCode("Pto ")
-        manager.setEventHandler(self, andSelector: #selector(handleOpen(_:_:)), forEventClass: ec, andEventID: aeCode("PtoO"))
-        manager.setEventHandler(self, andSelector: #selector(handlePause(_:_:)), forEventClass: ec, andEventID: aeCode("PtoP"))
-        manager.setEventHandler(self, andSelector: #selector(handleResume(_:_:)), forEventClass: ec, andEventID: aeCode("PtoR"))
-        manager.setEventHandler(self, andSelector: #selector(handleShutDown(_:_:)), forEventClass: ec, andEventID: aeCode("PtoS"))
-        manager.setEventHandler(self, andSelector: #selector(handleStop(_:_:)), forEventClass: ec, andEventID: aeCode("PtoX"))
-        manager.setEventHandler(self, andSelector: #selector(handleRestart(_:_:)), forEventClass: ec, andEventID: aeCode("PtoT"))
-        manager.setEventHandler(self, andSelector: #selector(handleAgentStatus(_:_:)), forEventClass: ec, andEventID: aeCode("PtoA"))
-        manager.setEventHandler(self, andSelector: #selector(handleAgentCommand(_:_:)), forEventClass: ec, andEventID: aeCode("PtoC"))
-        manager.setEventHandler(self, andSelector: #selector(handleSendFile(_:_:)), forEventClass: ec, andEventID: aeCode("PtoF"))
-        manager.setEventHandler(self, andSelector: #selector(handleGetFile(_:_:)), forEventClass: ec, andEventID: aeCode("PtoG"))
-        manager.setEventHandler(self, andSelector: #selector(handleClipboard(_:_:)), forEventClass: ec, andEventID: aeCode("PtoB"))
-        manager.setEventHandler(self, andSelector: #selector(handleMachineInfo(_:_:)), forEventClass: ec, andEventID: aeCode("PtoM"))
+        let ec = aeCode("PTOMSUIT")
+        manager.setEventHandler(self, andSelector: #selector(handleOpen(_:_:)), forEventClass: ec, andEventID: aeCode("PTOPOPEN"))
+        manager.setEventHandler(self, andSelector: #selector(handlePause(_:_:)), forEventClass: ec, andEventID: aeCode("PTOPAUSE"))
+        manager.setEventHandler(self, andSelector: #selector(handleResume(_:_:)), forEventClass: ec, andEventID: aeCode("PTORESUM"))
+        manager.setEventHandler(self, andSelector: #selector(handleShutDown(_:_:)), forEventClass: ec, andEventID: aeCode("PTOSHDWN"))
+        manager.setEventHandler(self, andSelector: #selector(handleStop(_:_:)), forEventClass: ec, andEventID: aeCode("PTOSTOP"))
+        manager.setEventHandler(self, andSelector: #selector(handleRestart(_:_:)), forEventClass: ec, andEventID: aeCode("PTORESTR"))
+        manager.setEventHandler(self, andSelector: #selector(handleAgentStatus(_:_:)), forEventClass: ec, andEventID: aeCode("PTOAGTST"))
+        manager.setEventHandler(self, andSelector: #selector(handleAgentCommand(_:_:)), forEventClass: ec, andEventID: aeCode("PTOAGTCM"))
+        manager.setEventHandler(self, andSelector: #selector(handleSendFile(_:_:)), forEventClass: ec, andEventID: aeCode("PTOSENDF"))
+        manager.setEventHandler(self, andSelector: #selector(handleGetFile(_:_:)), forEventClass: ec, andEventID: aeCode("PTOGETF"))
+        manager.setEventHandler(self, andSelector: #selector(handleClipboard(_:_:)), forEventClass: ec, andEventID: aeCode("PTOCLIPB"))
+        manager.setEventHandler(self, andSelector: #selector(handleMachineInfo(_:_:)), forEventClass: ec, andEventID: aeCode("PTOMACHN"))
+        manager.setEventHandler(self, andSelector: #selector(handleGetToken(_:_:)), forEventClass: ec, andEventID: aeCode("PTOKENTK"))
         /* Also handle standard Apple events that AppleScript sends by default
          * (aevt = 'aevt', odoc = open document, quit = quit application). */
         let aevt = aeCode("aevt")
@@ -832,6 +868,54 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
             return URL(fileURLWithPath: path)
         }
         return nil
+    }
+
+    /* The security token file: Application Support/Ptolemy/security-token. */
+    private var tokenURL: URL {
+        library.root.appendingPathComponent(tokenFileName)
+    }
+
+    /* Load the stored security token, or generate a new 128-bit random one and store it. */
+    private func loadSecurityToken() -> String {
+        if let existing = try? String(contentsOf: tokenURL, encoding: .utf8), !existing.isEmpty {
+            return existing
+        }
+        let hex = Array("0123456789abcdef")
+        let newToken = (0..<16).map { _ in String(hex[Int.random(in: 0..<16)]) }.joined()
+        try? newToken.write(to: tokenURL, atomically: true, encoding: .utf8)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tokenURL.path)
+        return newToken
+    }
+
+    /* Whether the user has chosen to expose the token via AppleScript. */
+    private func loadExposeTokenPref() -> Bool {
+        UserDefaults.standard.bool(forKey: "PtolemyExposeTokenViaAppleScript")
+    }
+
+    /* Save the expose-token preference. */
+    private func saveExposeTokenPref(_ value: Bool) {
+        UserDefaults.standard.set(value, forKey: "PtolemyExposeTokenViaAppleScript")
+    }
+
+    /* Generate a new random 128-bit token, store it, and return it. */
+    private func generateNewToken() -> String {
+        let hex = Array("0123456789abcdef")
+        let newToken = (0..<16).map { _ in String(hex[Int.random(in: 0..<16)]) }.joined()
+        securityToken = newToken
+        try? newToken.write(to: tokenURL, atomically: true, encoding: .utf8)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tokenURL.path)
+        return newToken
+    }
+
+    /* Validate a ptolemy:// URL's ?token= parameter against the stored security token.
+     * Returns true when the URL is allowed, false when it should be rejected. */
+    private func validateToken(_ url: URL) -> Bool {
+        guard let token = securityToken else { return true }
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let provided = components.queryItems?.first(where: { $0.name == "token" })?.value else {
+            return false
+        }
+        return provided == token
     }
 
     /* Send a text reply back to the AppleScript caller. */
@@ -1004,6 +1088,20 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
             return
         }
         sendReply(replyEvent, result.output.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    /* Get the security token for ptolemy:// URI access. Only available when
+     * exposeTokenViaAppleScript is on (prefs item "Expose token via AppleScript"). */
+    @objc private func handleGetToken(_ coreEvent: NSAppleEventDescriptor, _ replyEvent: NSAppleEventDescriptor) {
+        guard exposeTokenViaAppleScript else {
+            sendReply(replyEvent, "Error: token exposure via AppleScript is disabled. Enable it in Settings…")
+            return
+        }
+        guard let token = securityToken else {
+            sendReply(replyEvent, "Error: no security token available.")
+            return
+        }
+        sendReply(replyEvent, token)
     }
 
     /* Standard Apple event: open document (aevt/odoc). AppleScript sends this for "open". */
