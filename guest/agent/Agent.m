@@ -15,6 +15,7 @@
     NSButton *toggle;
     NSTextView *text;
     NSStatusItem *item;
+    NSImage *iconOn, *iconOff;
     NSTask *task;
     NSPipe *pipe;
     NSTimer *timer;
@@ -189,7 +190,9 @@ static NSString *shim_path(void) {
     [scroll setDocumentView:text];
     [[window contentView] addSubview:scroll];
     item = [[[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength] retain];
-    [item setTitle:@"Ptolemy: OFF"];
+    iconOn = [[NSImage alloc] initWithContentsOfFile:[[NSBundle mainBundle] pathForResource:@"PtolemyAgentOn" ofType:@"png"]];
+    iconOff = [[NSImage alloc] initWithContentsOfFile:[[NSBundle mainBundle] pathForResource:@"PtolemyAgentOff" ofType:@"png"]];
+    [item setImage:iconOff];
     NSMenu *menu = [[[NSMenu alloc] initWithTitle:@"Ptolemy"] autorelease];
     NSMenuItem *show = [menu addItemWithTitle:@"Show status and command log" action:@selector(show:) keyEquivalent:@""];
     [show setTarget:self];
@@ -329,7 +332,7 @@ static NSString *shim_path(void) {
     }
     stopping = NO;
     [toggle setTitle:@"Stop development access"];
-    [item setTitle:@"Ptolemy: ON"];
+    [item setImage:iconOn];
     [status setStringValue:
                     @"ON - Commands and results are logged below and in ~/Library/Application Support/Ptolemy/agent.log"];
 }
@@ -355,7 +358,7 @@ static NSString *shim_path(void) {
         [log closeFile];
         [log release];
         log = nil;
-        [item setTitle:@"Ptolemy: OFF"];
+        [item setImage:iconOff];
         [toggle setTitle:@"Enable development access"];
         [toggle setEnabled:YES];
         stopping = NO;
@@ -385,6 +388,8 @@ static NSString *shim_path(void) {
     [timer release];
     [[NSStatusBar systemStatusBar] removeStatusItem:item];
     [item release];
+    [iconOn release];
+    [iconOff release];
     [window release];
     [text release];
     [status release];

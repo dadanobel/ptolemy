@@ -14,6 +14,9 @@ mkdir -p "$app/MacOS" "$app/Resources"
 "$PT_TIGER_CC" $common -fobjc-exceptions guest/agent/Agent.m -framework Cocoa -framework ApplicationServices \
     -o "$app/MacOS/PtolemyAgent"
 cp guest/agent/Info.plist "$app/Info.plist"
+# Status bar icons: dark green when development access is on, dark red when off.
+cp guest/agent/PtolemyAgentOn.png "$app/Resources/PtolemyAgentOn.png"
+cp guest/agent/PtolemyAgentOff.png "$app/Resources/PtolemyAgentOff.png"
 # The DrawSprocket shim (guest/dsp): one library, which Ptolemy Agent puts into the DrawSprocket games it starts.
 # Not -dynamiclib: Apple GCC 4.0's driver runs /usr/bin/libtool for it (absolute path, absent in Tiger without Xcode);
 # ld makes the library itself, as libtool would: -dylib with dylib1.o in place of crt1.o.
