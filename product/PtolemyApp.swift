@@ -10,7 +10,15 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
     private var window: NSWindow!, library: ProductLibrary!, ui: MainWindow!, form: NewMachineForm?
     private var urls = [URL](), items = [Installation?](), index = 0, installer: URL?, identity: InstallerIdentity?,
         message = ""
-    private var busy = false, quitting = false, running: URL?, started: Date?
+    private var busy = false, quitting = false, running: URL?, started: Date?, pendingOpen: URL?, restartPending: URL?
+    /* ptolemy:// URLs can arrive before applicationDidFinishLaunching (token/library not ready): queue, handle after launch. */
+    private var pendingURLs = [URL]()
+    /* Security token for ptolemy:// URI validation (Option D). Every ptolemy:// URL must carry
+     * ?token=<value> or it is rejected. Stored in Application Support; generated on first launch.
+     * The token can be exposed to AppleScript only when exposeTokenViaAppleScript is on. */
+    private var securityToken: String?, exposeTokenViaAppleScript = false
+    private weak var tokenFieldRef: NSTextField?
+    private let tokenFileName = "security-token"
     private let lock = NSLock()
     private var process: Process?, cancelled = false
     private var resources: ProductResources { ProductResources(root: Bundle.main.resourceURL!) }
@@ -51,8 +59,19 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
         }
         _ = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.updateCard() }
         reload()
+        // One-time migration: give every existing .ptolemy machine folder the Finder bundle bit so
+        // double-clicking it launches Ptolemy instead of browsing its contents. Newly created folders
+        // get the bit in ProductLibrary.create().
+        for url in urls { try? setBundleBit(url) }
+        // Load or generate the security token for ptolemy:// URI validation.
+        securityToken = loadSecurityToken()
+        exposeTokenViaAppleScript = loadExposeTokenPref()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        registerAppleEventHandlers()
+        if let url = pendingOpen { pendingOpen = nil; _ = openMachine(url) }
+        let queued = pendingURLs; pendingURLs = []
+        for url in queued { handleOpenURL(url) }
     }
     private func reload() {
         do {
@@ -192,6 +211,20 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
         DispatchQueue.global(qos: .userInitiated).async {
             let result = Result { try body() }
             DispatchQueue.main.async {
+                if let restartFolder = self.restartPending {
+                    self.restartPending = nil
+                    do {
+                        try self.run(restartFolder)
+                        return  // busy stays true; run() sets running and starts the new engine
+                    } catch {
+                        self.busy = false
+                        self.running = nil
+                        self.started = nil
+                        self.reload()
+                        self.show(error)
+                        return
+                    }
+                }
                 self.busy = false
                 self.running = nil
                 self.started = nil
@@ -695,7 +728,14 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
         guard !busy, let folder = selected else { return }
         do {
             var item = try Installation.load(folder)
-            let (alert, profile, screen, cpu, gpu, vram, ram, disk, display, upscale, scale) = settingsAlert(item)
+            let (alert, profile, screen, cpu, gpu, vram, ram, disk, display, upscale, scale,
+                 exposeToken, generateToken, tokenField) = settingsAlert(item)
+            /* Show the current security token in the settings alert. */
+            tokenField.stringValue = securityToken ?? ""
+            tokenFieldRef = tokenField
+            exposeToken.state = exposeTokenViaAppleScript ? .on : .off
+            generateToken.target = self
+            generateToken.action = #selector(settingsGenerateToken)
             alert.beginSheetModal(for: window) { response in
                 if response == .alertThirdButtonReturn {
                     self.work {
@@ -740,8 +780,21 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
                     }
                     self.state("Settings saved.")
                 }
+                /* Save app-level remote access preferences. */
+                let expose = exposeToken.state == .on
+                if expose != self.exposeTokenViaAppleScript {
+                    self.exposeTokenViaAppleScript = expose
+                    self.saveExposeTokenPref(expose)
+                }
             }
         } catch { show(error) }
+    }
+
+    /* Generate a new random security token immediately. Called from the settings alert's "Generate New Token" button. */
+    @objc func settingsGenerateToken() {
+        let newToken = self.generateNewToken()
+        self.tokenFieldRef?.stringValue = newToken
+        self.state("New security token generated: \(newToken)")
     }
     @objc func remove() {
         guard !busy, let folder = selected else { return }
@@ -809,6 +862,644 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
         NSApp.terminate(nil)
         return true
     }
+
+    /* A .ptolemy folder opened from Finder (double-click, or passed at launch) runs its machine inside Ptolemy. */
+    func application(_ app: NSApplication, openFile filename: String) -> Bool {
+        let url = URL(fileURLWithPath: filename)
+        guard url.pathExtension == "ptolemy" else { return false }
+        /* The library and window exist only after applicationDidFinishLaunching. A folder opened at launch
+         * is remembered and opened once the UI is up. */
+        guard window != nil else {
+            pendingOpen = url
+            return true
+        }
+        return openMachine(url)
+    }
+
+    /* ptolemy:// URLs. The operator is the URL host: ptolemy://pause?..., or ?action=pause.
+     * Every URL must carry ?token=<security token> (Option D). A machine is named by ?machine=
+     * or ?path= (a .ptolemy folder path or a library machine name); when omitted, the running
+     * (else selected) machine is meant. send/get payloads use ?host=/?guest= (see docs/uri-control.md);
+     * as a fallback, a ?path= that is not a .ptolemy machine is taken as the payload file path.
+     * There is no Apple-event reply here (application(_:open:) gets bare URLs), so results go to
+     * the window message or an alert. URLs arriving before launch are queued in pendingURLs. */
+    func application(_ app: NSApplication, open urls: [URL]) {
+        for url in urls where url.scheme == "ptolemy" {
+            guard window != nil else { pendingURLs.append(url); continue }
+            handleOpenURL(url)
+        }
+    }
+
+    /* Handle one ptolemy:// URL. Returns the result text via show()/message; see handleOpenURLResult. */
+    private func handleOpenURL(_ url: URL) {
+        let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        func q(_ name: String) -> String? {
+            components?.queryItems?.first(where: { $0.name == name })?.value
+        }
+        func qAll(_ name: String) -> [String] {
+            components?.queryItems?.filter { $0.name == name }.map { $0.value ?? "" } ?? []
+        }
+        func qInt(_ name: String, _ fallback: Int) -> Int {
+            q(name).flatMap { Int($0) } ?? fallback
+        }
+        /* Query values use x-www-form-urlencoding: '+' means space; percent escapes are URLComponents'
+         * job, except it leaves '+' alone. Paths in ?host=/?guest=/?path= need the same treatment. */
+        func decode(_ s: String?) -> String? {
+            guard var s = s else { return nil }
+            if s.contains("+") { s = s.replacingOccurrences(of: "+", with: " ") }
+            if s.contains("%") { s = s.removingPercentEncoding ?? s }
+            return s
+        }
+        /* Payload paths from form-encoded URLs may carry '+' for a space; prefer the spaced path when it exists. */
+        func plusPath(_ s: String?) -> String? {
+            guard let s = s else { return nil }
+            if s.contains("+"), !FileManager.default.fileExists(atPath: s) {
+                let spaced = s.replacingOccurrences(of: "+", with: " ")
+                if FileManager.default.fileExists(atPath: spaced) { return spaced }
+            }
+            return s
+        }
+        /* Operator: host part (ptolemy://pause) or ?action=. ptolemy:///tmp/file has neither: an error, not an open. */
+        let action = (url.host.flatMap { $0.isEmpty ? nil : $0.lowercased() })
+            ?? q("action")?.lowercased()
+        guard let action = action, !action.isEmpty else {
+            show(InstallError("Invalid ptolemy:// URL \(url.absoluteString): expected ptolemy://<operator>?… (open, pause, resume, shut-down, stop, restart, agent, send, get, clipboard, machine)"))
+            return
+        }
+        guard validateToken(url) else {
+            show(InstallError("Rejected ptolemy:// URL: missing or invalid security token (add ?token=…)."))
+            return
+        }
+        let pathQ = q("path"), machineQ = q("machine")
+        let pathAsMachine = pathQ.flatMap { machine(namedOrPath: $0) }
+        let pathAsFile = pathQ.flatMap { machine(namedOrPath: $0) == nil ? $0 : nil }
+        /* Explicit ?machine= must resolve; ?path=/ ?machine= otherwise resolve, else running/selected. */
+        let specified: URL?
+        if machineQ != nil {
+            specified = machineQ.flatMap { machine(namedOrPath: $0) }
+            if specified == nil {
+                show(InstallError("No such .ptolemy machine: \(machineQ!)"))
+                return
+            }
+        } else {
+            specified = pathAsMachine
+        }
+        let result: String
+        switch action {
+        case "open":
+            let text = machineQ ?? pathQ ?? (url.path.isEmpty ? nil : url.path)
+            if let folder = text.flatMap({ machine(namedOrPath: $0) }) {
+                result = coreOpen(folder, reportErrors: false)
+            } else if let text = text, !text.isEmpty {
+                result = "Error: No such .ptolemy machine: \(text)"
+            } else {
+                result = "Error: open needs ?path=<machine.ptolemy> (or ?machine=)."
+            }
+        case "pause", "resume", "shut-down", "stop":
+            let sig: Int32 = action == "pause" ? SIGUSR1 : action == "resume" ? SIGUSR2 : action == "shut-down" ? SIGHUP : SIGTERM
+            let label = action == "pause" ? "Pause" : action == "resume" ? "Resume" : action == "shut-down" ? "Shut down" : "Stop"
+            if let pathQ = pathQ, machineQ == nil, specified == nil, pathAsFile != nil {
+                result = "Error: No such .ptolemy machine: \(pathQ)"
+            } else {
+                result = coreSignal(sig, label, specifiedFolder: specified)
+            }
+        case "restart":
+            let target = specified ?? running ?? selected
+            result = target.map { coreRestart($0, specifiedFolder: specified) }
+                ?? "Error: restart needs a machine (?machine=/ ?path=, or a running/selected machine)."
+        case "agent":
+            if let err = specifiedError(specified, machineQ: machineQ, pathQ: pathQ) { result = err } else {
+                switch q("op") ?? "status" {
+                case "status": result = coreAgentStatus(specifiedFolder: specified)
+                case "command":
+                    var argv = qAll("argv")
+                    if argv.isEmpty, let text = q("command") {
+                        argv = text.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
+                    }
+                    result = argv.isEmpty
+                        ? "Error: agent?op=command needs argv= parameters (repeat argv= per argument)."
+                        : coreAgentCommand(argv, timeout: qInt("timeout", 10), specifiedFolder: specified)
+                default: result = "Error: Unknown agent op \(q("op") ?? ""). Use op=status or op=command."
+                }
+            }
+        case "send":
+            let hostFile = plusPath(q("host") ?? q("file") ?? pathAsFile ?? (url.path.isEmpty ? nil : url.path))
+            if let err = specifiedError(specified, machineQ: machineQ, pathQ: pathQ, payloadPath: pathAsFile) {
+                result = err
+            } else if let hostFile = hostFile, !hostFile.isEmpty {
+                result = coreSend(hostPath: hostFile, guestName: q("guest") ?? q("name"),
+                                  timeout: qInt("timeout", 60), specifiedFolder: specified)
+            } else {
+                result = "Error: send needs ?host=<absolute host file or folder path>."
+            }
+        case "get":
+            let guestFile = q("guest") ?? q("file") ?? pathAsFile ?? (url.path.isEmpty ? nil : url.path)
+            if let err = specifiedError(specified, machineQ: machineQ, pathQ: pathQ, payloadPath: pathAsFile) {
+                result = err
+            } else if let guestFile = guestFile, !guestFile.isEmpty {
+                result = coreGet(guestPath: guestFile,
+                                 hostDirectory: q("host") ?? q("destination") ?? q("hostDirectory"),
+                                 timeout: qInt("timeout", 60), specifiedFolder: specified)
+            } else {
+                result = "Error: get needs ?guest=<absolute guest file or folder path>."
+            }
+        case "clipboard":
+            if let err = specifiedError(specified, machineQ: machineQ, pathQ: pathQ) {
+                result = err
+            } else if let text = q("text") ?? q("data") {
+                result = coreClipboard(text, timeout: qInt("timeout", 10), specifiedFolder: specified)
+            } else {
+                result = "Error: clipboard needs a ?text= parameter."
+            }
+        case "machine":
+            result = specifiedError(specified, machineQ: machineQ, pathQ: pathQ)
+                ?? coreMachineInfo(specifiedFolder: specified)
+        case "eject-cd", "fullscreen-on", "fullscreen-off":
+            result = "Error: \(action) is an engine UI control and is not available from outside Ptolemy."
+        default:
+            result = "Error: Unknown ptolemy:// operator: \(action). Use open, pause, resume, shut-down, stop, restart, agent, send, get, clipboard or machine."
+        }
+        if result.hasPrefix("Error:") {
+            show(InstallError(String(result.dropFirst("Error: ".count)).trimmingCharacters(in: .whitespaces)))
+        } else {
+            message = result
+            updateCard()
+        }
+    }
+
+    /* A ?path= meant as the machine that does not resolve is an error, unless it was taken as a send/get payload. */
+    private func specifiedError(_ specified: URL?, machineQ: String?, pathQ: String?, payloadPath: String? = nil) -> String? {
+        if machineQ != nil { return specified == nil ? "Error: No such .ptolemy machine: \(machineQ!)" : nil }
+        if pathQ != nil, specified == nil, payloadPath == nil { return "Error: No such .ptolemy machine: \(pathQ!)" }
+        return nil
+    }
+
+    /* Shared operations behind both entry points. Each returns result text ("Error: …" on
+     * failure); the URL handler shows it, Apple-event handlers reply with it. One engine
+     * process exists at a time, so the agent socket is window.<enginePID> regardless of folder. */
+
+    private func coreOpen(_ folder: URL, reportErrors: Bool) -> String {
+        openMachine(folder, reportErrors: reportErrors) ? "Opened \(folder.lastPathComponent)" : "Error: could not open \(folder.lastPathComponent)"
+    }
+
+    /* Signal the engine. A specified machine must be the running one; unspecified means the running machine. */
+    private func coreSignal(_ sig: Int32, _ label: String, specifiedFolder: URL?) -> String {
+        if let folder = specifiedFolder {
+            guard running == folder else { return "Error: \(folder.lastPathComponent) is not running." }
+        } else if running == nil {
+            return "Error: No machine is running."
+        }
+        return signalEngine(sig) ? "\(label) sent" : "Error: Cannot signal the engine process."
+    }
+
+    private func coreRestart(_ folder: URL, specifiedFolder: URL?) -> String {
+        guard running == folder else { return "Error: \(folder.lastPathComponent) is not running; nothing to restart." }
+        return restartMachine(folder) ? "Restarting \(folder.lastPathComponent)" : "Error: Cannot signal the engine process."
+    }
+
+    /* The agent client for the running machine, or the reason there is none. A specified
+     * machine other than the running one is an error: its socket does not exist. */
+    private func agentClient(specifiedFolder: URL?) -> (AgentClient?, String?) {
+        if let folder = specifiedFolder, running != folder {
+            return (nil, "Error: \(folder.lastPathComponent) is not running; the agent socket belongs to the running machine.")
+        }
+        guard let socketPath = agentSocketPath() else {
+            return (nil, "Error: No machine running; agent socket not available (start a machine first).")
+        }
+        return (AgentClient(socketPath: socketPath), nil)
+    }
+
+    private func coreAgentStatus(specifiedFolder: URL?) -> String {
+        let (client, err) = agentClient(specifiedFolder: specifiedFolder)
+        if let err = err { return err }
+        if let text = client!.status() { return text.trimmingCharacters(in: .whitespacesAndNewlines) }
+        return "Error: The guest agent is not responding (is Ptolemy Agent enabled inside Mac OS X?)."
+    }
+
+    private func coreAgentCommand(_ argv: [String], timeout: Int, specifiedFolder: URL?) -> String {
+        let (client, err) = agentClient(specifiedFolder: specifiedFolder)
+        if let err = err { return err }
+        guard let result = client!.command(argv: argv, seconds: timeout) else {
+            return "Error: The guest agent did not answer (is it enabled inside Mac OS X?)."
+        }
+        var output = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        if result.exitStatus != 0 { output += "\n[exit \(result.exitStatus)]" }
+        return output.isEmpty ? "[exit \(result.exitStatus)]" : output
+    }
+
+    private func coreSend(hostPath: String, guestName: String?, timeout: Int, specifiedFolder: URL?) -> String {
+        let (client, err) = agentClient(specifiedFolder: specifiedFolder)
+        if let err = err { return err }
+        return client!.sendPath(hostPath: hostPath, guestName: guestName, seconds: timeout)
+            ? "Sent \(URL(fileURLWithPath: hostPath).lastPathComponent) to the guest"
+            : "Error: Could not send \(hostPath) (is the agent enabled inside Mac OS X?, name ≤255 bytes, file ≤4 GB; folders are tarred first)."
+    }
+
+    private func coreGet(guestPath: String, hostDirectory: String?, timeout: Int, specifiedFolder: URL?) -> String {
+        let (client, err) = agentClient(specifiedFolder: specifiedFolder)
+        if let err = err { return err }
+        /* The engine only publishes into a directory it owns and can realpath(); ~/Desktop is that
+         * directory. ~/Downloads is not used as a default for get: it is not owned by the engine. */
+        let dir = hostDirectory ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop").path
+        return client!.getPath(guestPath: guestPath, hostDirectory: dir, seconds: timeout)
+            ? "Received \(guestPath) into \(dir)"
+            : "Error: Could not receive \(guestPath) (is the agent enabled inside Mac OS X?, path ≤4 KB, file ≤4 GB; folders are tarred first)."
+    }
+
+    private func coreClipboard(_ text: String, timeout: Int, specifiedFolder: URL?) -> String {
+        let (client, err) = agentClient(specifiedFolder: specifiedFolder)
+        if let err = err { return err }
+        return client!.clipboard(text: text, seconds: timeout)
+            ? "Guest pasteboard set"
+            : "Error: Could not set the pasteboard (empty or >1 MiB text, or agent not enabled inside Mac OS X?)."
+    }
+
+    private func coreMachineInfo(specifiedFolder: URL?) -> String {
+        coreAgentCommand(["/Ptolemy/machine"], timeout: 10, specifiedFolder: specifiedFolder)
+    }
+
+    /* The engine's agent socket: ~/.ptolemy-agent/window.<enginePID>. Only valid while a machine runs. */
+    private func agentSocketPath() -> String? {
+        guard let pid = enginePID() else { return nil }
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return home + "/.ptolemy-agent/window.\(pid)"
+    }
+
+    /* Find a library machine folder for a path given in a ptolemy:// URL. */
+    private func machineFolder(for path: String) -> URL? {
+        /* Query values from ptolemy:// URLs may be percent-encoded (e.g. %2F for '/'), and
+         * application/x-www-form-urlencoded uses '+' for a space. Both must be decoded. */
+        var text = path
+        if text.contains("+") { text = text.replacingOccurrences(of: "+", with: " ") }
+        if text.contains("%") { text = text.removingPercentEncoding ?? text }
+        let candidate = URL(fileURLWithPath: text)
+        if let i = urls.firstIndex(of: candidate) { return urls[i] }
+        let resolved = candidate.resolvingSymlinksInPath().standardizedFileURL
+        if let i = urls.firstIndex(where: { $0.resolvingSymlinksInPath().standardizedFileURL == resolved }) {
+            return urls[i]
+        }
+        if candidate.pathExtension == "ptolemy", (try? Installation.load(candidate)) != nil {
+            return candidate
+        }
+        return nil
+    }
+
+    /* Resolve a machine by absolute path, library folder name ("Tiger.ptolemy"), or bare name ("Tiger").
+     * Form-encoded URLs carry '+' for a space, which URLComponents leaves literal; decode it first. */
+    private func machine(namedOrPath text: String) -> URL? {
+        let decoded = text.contains("+") ? text.replacingOccurrences(of: "+", with: " ") : text
+        if let folder = machineFolder(for: decoded) { return folder }
+        for u in urls where u.lastPathComponent == decoded { return u }
+        for u in urls where u.deletingPathExtension().lastPathComponent == decoded { return u }
+        if decoded.contains("%") {
+            if let percentDecoded = decoded.removingPercentEncoding, percentDecoded != decoded,
+               let folder = machine(namedOrPath: percentDecoded) { return folder }
+        }
+        return nil
+    }
+
+    /// The PID of the running engine process, or nil if no machine is running.
+    private func enginePID() -> pid_t? {
+        lock.lock()
+        defer { lock.unlock() }
+        return process?.processIdentifier
+    }
+
+    /// Send a signal to the running engine process. Silent: callers turn false into their own
+    /// message/alert (URL handler) or Apple-event reply. Returns false if no machine is running.
+    @discardableResult
+    private func signalEngine(_ sig: Int32) -> Bool {
+        guard let pid = enginePID() else { return false }
+        return kill(pid, sig) == 0
+    }
+
+    /* Stop the running engine (SIGTERM) and restart the same machine when it exits.
+     * The work() completion handler sees restartPending and re-runs run(folder). */
+    @discardableResult
+    private func restartMachine(_ folder: URL) -> Bool {
+        guard signalEngine(SIGTERM) else { return false }
+        lock.lock()
+        restartPending = folder
+        lock.unlock()
+        return true
+    }
+
+    private func openMachine(_ url: URL, reportErrors: Bool = true) -> Bool {
+        guard !busy else {
+            if reportErrors { show(InstallError("Another machine is running.")) }
+            return false
+        }
+        do { let _ = try Installation.load(url) } catch {
+            if reportErrors { show(error) }
+            return false
+        }
+        if let i = urls.firstIndex(of: url) { index = i }
+        message = ""
+        work {
+            try self.resources.validate()
+            try self.run(url)
+        }
+        return true
+    }
+
+    /* Apple events (AppleScript `tell application "Ptolemy" to …`).
+     *
+     * NSAppleEventDescriptor facts this code relies on:
+     * - An event has a class + ID, each a FourCharCode: exactly 4 bytes packed big-endian
+     *   ('PtOm'/'PtOp'…). NSAppleEventManager matches handlers by that pair, so registration
+     *   codes and the sdef codes must be the same 4 chars; longer strings here collapsed to 0.
+     * - The direct object is the parameter with keyword keyDirectObject ('----'): what
+     *   AppleScript passes after `to` (a file, text, a list…). Named sdef parameters arrive
+     *   under their own codes ('PtMc' = machine, 'PtGn' = guest name, 'PtHd' = host directory).
+     * - A `file` direct parameter does not arrive as a POSIX path string: modern AppleScript
+     *   sends a file URL ('furl', stringValue "file:///…"), older sends an alias whose
+     *   stringValue is an HFS colon path. decodeDescriptor() handles both shapes we can use.
+     * - The result goes back by setting keyDirectObject on the reply event passed to the
+     *   handler; nothing is sent after the handler returns, so replies are built synchronously. */
+
+    private func aeCode(_ s: String) -> UInt32 {
+        let bytes = [UInt8](s.utf8)
+        guard bytes.count == 4 else { return 0 }
+        return UInt32(bytes[0]) << 24 | UInt32(bytes[1]) << 16 | UInt32(bytes[2]) << 8 | UInt32(bytes[3])
+    }
+
+    private let aeClass: UInt32 = 0x50744f6d // 'PtOm'
+
+    private func registerAppleEventHandlers() {
+        let manager = NSAppleEventManager.shared()
+        let ec = aeClass
+        manager.setEventHandler(self, andSelector: #selector(handleOpen(_:_:)), forEventClass: ec, andEventID: aeCode("PtOp"))
+        manager.setEventHandler(self, andSelector: #selector(handlePause(_:_:)), forEventClass: ec, andEventID: aeCode("PtPa"))
+        manager.setEventHandler(self, andSelector: #selector(handleResume(_:_:)), forEventClass: ec, andEventID: aeCode("PtRe"))
+        manager.setEventHandler(self, andSelector: #selector(handleShutDown(_:_:)), forEventClass: ec, andEventID: aeCode("PtSh"))
+        manager.setEventHandler(self, andSelector: #selector(handleStop(_:_:)), forEventClass: ec, andEventID: aeCode("PtSt"))
+        manager.setEventHandler(self, andSelector: #selector(handleRestart(_:_:)), forEventClass: ec, andEventID: aeCode("PtRs"))
+        manager.setEventHandler(self, andSelector: #selector(handleAgentStatus(_:_:)), forEventClass: ec, andEventID: aeCode("PtAs"))
+        manager.setEventHandler(self, andSelector: #selector(handleAgentCommand(_:_:)), forEventClass: ec, andEventID: aeCode("PtAc"))
+        manager.setEventHandler(self, andSelector: #selector(handleSendFile(_:_:)), forEventClass: ec, andEventID: aeCode("PtSe"))
+        manager.setEventHandler(self, andSelector: #selector(handleGetFile(_:_:)), forEventClass: ec, andEventID: aeCode("PtGe"))
+        manager.setEventHandler(self, andSelector: #selector(handleClipboard(_:_:)), forEventClass: ec, andEventID: aeCode("PtCl"))
+        manager.setEventHandler(self, andSelector: #selector(handleMachineInfo(_:_:)), forEventClass: ec, andEventID: aeCode("PtMi"))
+        manager.setEventHandler(self, andSelector: #selector(handleGetToken(_:_:)), forEventClass: ec, andEventID: aeCode("PtTk"))
+        /* Standard events: 'aevt'/'odoc' (open documents; Finder/AppleScript `open`) and 'aevt'/'quit'. */
+        let aevt = aeCode("aevt")
+        manager.setEventHandler(self, andSelector: #selector(handleStdOpen(_:_:)), forEventClass: aevt, andEventID: aeCode("odoc"))
+        manager.setEventHandler(self, andSelector: #selector(handleStdQuit(_:_:)), forEventClass: aevt, andEventID: aeCode("quit"))
+    }
+
+    /* One descriptor as usable text: file URLs become POSIX paths; plain text passes through. */
+    private func decodeDescriptor(_ d: NSAppleEventDescriptor) -> String? {
+        func fourChar(_ v: UInt32) -> String {
+            String([v >> 24, v >> 16, v >> 8, v].map { UInt8($0 & 0xff) }.map { $0 >= 32 && $0 < 127 ? Character(UnicodeScalar($0)) : Character("?") })
+        }
+        if let s = d.stringValue {
+            if s.contains(":"), !s.hasPrefix("/") { NSLog("PtolemyAE type=%@ value=%@", fourChar(d.descriptorType), s) }
+            if s.hasPrefix("file://") { return URL(string: s)?.path }
+            /* File-ish descriptors ('alis' alias, 'fsrf' FSRef) carry an HFS colon path "Volume:dir:…:file"
+             * as stringValue; the volume name is not a path component. Coercing to a file URL ('furl')
+             * asks the AE manager to resolve it properly; fall back to manual colon conversion. */
+            let t = d.descriptorType
+            if t == aeCode("alis") || t == aeCode("fsrf") || t == aeCode("furl") {
+                if let coerced = d.coerce(toDescriptorType: aeCode("furl")), let cs = coerced.stringValue, cs.hasPrefix("file://") {
+                    return URL(string: cs)?.path
+                }
+                if s.contains(":"), !s.hasPrefix("/") {
+                    let parts = s.split(separator: ":", omittingEmptySubsequences: false)
+                    if parts.count > 1 { return "/" + parts.dropFirst().joined(separator: "/") }
+                }
+            }
+            return s
+        }
+        if let coerced = d.coerce(toDescriptorType: aeCode("furl")), let s = coerced.stringValue {
+            return URL(string: s)?.path ?? s
+        }
+        return nil
+    }
+
+    /* The direct object ('----') as text, or nil. A list direct object is not text; see directParamList. */
+    private func directParamString(_ coreEvent: NSAppleEventDescriptor) -> String? {
+        coreEvent.paramDescriptor(forKeyword: keyDirectObject).flatMap(decodeDescriptor)
+    }
+
+    /* The direct object as a list of strings (agent command argv, or an 'odoc' file list). */
+    private func directParamList(_ coreEvent: NSAppleEventDescriptor) -> [String]? {
+        guard let d = coreEvent.paramDescriptor(forKeyword: keyDirectObject),
+              d.descriptorType == aeCode("list"), d.numberOfItems > 0 else { return nil }
+        var out = [String]()
+        for i in 1...d.numberOfItems {
+            if let item = d.atIndex(i), let s = decodeDescriptor(item) { out.append(s) }
+        }
+        return out.isEmpty ? nil : out
+    }
+
+    /* A named sdef parameter (e.g. "PtMc") as text. */
+    private func paramString(_ coreEvent: NSAppleEventDescriptor, _ code: String) -> String? {
+        coreEvent.paramDescriptor(forKeyword: aeCode(code)).flatMap(decodeDescriptor)
+    }
+
+    /* The machine an event refers to: the named `machine` parameter when present, else (only
+     * where the direct object is not already the payload) the direct object, else nil = running/selected.
+     * Returns nil folder with specified=true when a named machine does not resolve. */
+    private func eventMachine(_ coreEvent: NSAppleEventDescriptor, directIsMachine: Bool) -> (folder: URL?, specified: Bool) {
+        let text = paramString(coreEvent, "PtMc") ?? (directIsMachine ? directParamString(coreEvent) : nil)
+        guard let text = text, !text.isEmpty else { return (nil, false) }
+        return (machine(namedOrPath: text), true)
+    }
+
+    private func noSuchMachine(_ coreEvent: NSAppleEventDescriptor, directIsMachine: Bool) -> String? {
+        let (folder, specified) = eventMachine(coreEvent, directIsMachine: directIsMachine)
+        if specified, folder == nil {
+            let text = paramString(coreEvent, "PtMc") ?? directParamString(coreEvent) ?? ""
+            return "Error: No such .ptolemy machine: \(text)"
+        }
+        return nil
+    }
+
+    /* The security token file: <library root>/security-token (0600). */
+    private var tokenURL: URL {
+        library.root.appendingPathComponent(tokenFileName)
+    }
+
+    /* 128-bit token as 32 hex chars (16 random bytes; SystemRandomNumberGenerator is arc4random-backed). */
+    private func randomToken() -> String {
+        (0..<16).map { _ in String(format: "%02x", UInt8.random(in: 0...255)) }.joined()
+    }
+
+    /* Load the stored security token, or generate and store a new one. Existing tokens keep working. */
+    private func loadSecurityToken() -> String {
+        if let existing = try? String(contentsOf: tokenURL, encoding: .utf8) {
+            let trimmed = existing.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        let newToken = randomToken()
+        try? newToken.write(to: tokenURL, atomically: true, encoding: .utf8)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tokenURL.path)
+        return newToken
+    }
+
+    /* Whether the user has chosen to expose the token via AppleScript. */
+    private func loadExposeTokenPref() -> Bool {
+        UserDefaults.standard.bool(forKey: "PtolemyExposeTokenViaAppleScript")
+    }
+
+    /* Save the expose-token preference. */
+    private func saveExposeTokenPref(_ value: Bool) {
+        UserDefaults.standard.set(value, forKey: "PtolemyExposeTokenViaAppleScript")
+    }
+
+    /* Generate a new random token, store it, and return it. */
+    private func generateNewToken() -> String {
+        let newToken = randomToken()
+        securityToken = newToken
+        try? newToken.write(to: tokenURL, atomically: true, encoding: .utf8)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tokenURL.path)
+        return newToken
+    }
+
+    /* Validate a ptolemy:// URL's ?token= against the stored token. Fail closed: no token, no access.
+     * (URLs are deferred until after launch, so the token is loaded by the time this runs.) */
+    private func validateToken(_ url: URL) -> Bool {
+        if securityToken == nil, library != nil { securityToken = loadSecurityToken() }
+        guard let token = securityToken,
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let provided = components.queryItems?.first(where: { $0.name == "token" })?.value else {
+            return false
+        }
+        return provided == token
+    }
+
+    /* Send a text reply back to the AppleScript caller: the result is the reply's direct object. */
+    private func sendReply(_ replyEvent: NSAppleEventDescriptor, _ text: String) {
+        replyEvent.setParam(NSAppleEventDescriptor(string: text), forKeyword: keyDirectObject)
+    }
+
+    /* Open a .ptolemy machine folder and run its VM. Direct object: folder (file or path text) or a machine name. */
+    @objc private func handleOpen(_ coreEvent: NSAppleEventDescriptor, _ replyEvent: NSAppleEventDescriptor) {
+        if let err = noSuchMachine(coreEvent, directIsMachine: true) { sendReply(replyEvent, err); return }
+        let (folder, specified) = eventMachine(coreEvent, directIsMachine: true)
+        let target = folder ?? (specified ? nil : selected)
+        guard let target = target else {
+            if let text = directParamString(coreEvent), !text.isEmpty {
+                sendReply(replyEvent, "Error: No such .ptolemy machine: \(text)")
+            } else {
+                sendReply(replyEvent, "Error: missing .ptolemy folder parameter")
+            }
+            return
+        }
+        sendReply(replyEvent, coreOpen(target, reportErrors: false))
+    }
+
+    @objc private func handlePause(_ coreEvent: NSAppleEventDescriptor, _ replyEvent: NSAppleEventDescriptor) {
+        if let err = noSuchMachine(coreEvent, directIsMachine: true) { sendReply(replyEvent, err); return }
+        sendReply(replyEvent, coreSignal(SIGUSR1, "Pause", specifiedFolder: eventMachine(coreEvent, directIsMachine: true).folder))
+    }
+
+    @objc private func handleResume(_ coreEvent: NSAppleEventDescriptor, _ replyEvent: NSAppleEventDescriptor) {
+        if let err = noSuchMachine(coreEvent, directIsMachine: true) { sendReply(replyEvent, err); return }
+        sendReply(replyEvent, coreSignal(SIGUSR2, "Resume", specifiedFolder: eventMachine(coreEvent, directIsMachine: true).folder))
+    }
+
+    @objc private func handleShutDown(_ coreEvent: NSAppleEventDescriptor, _ replyEvent: NSAppleEventDescriptor) {
+        if let err = noSuchMachine(coreEvent, directIsMachine: true) { sendReply(replyEvent, err); return }
+        sendReply(replyEvent, coreSignal(SIGHUP, "Shut down", specifiedFolder: eventMachine(coreEvent, directIsMachine: true).folder))
+    }
+
+    @objc private func handleStop(_ coreEvent: NSAppleEventDescriptor, _ replyEvent: NSAppleEventDescriptor) {
+        if let err = noSuchMachine(coreEvent, directIsMachine: true) { sendReply(replyEvent, err); return }
+        sendReply(replyEvent, coreSignal(SIGTERM, "Stop", specifiedFolder: eventMachine(coreEvent, directIsMachine: true).folder))
+    }
+
+    @objc private func handleRestart(_ coreEvent: NSAppleEventDescriptor, _ replyEvent: NSAppleEventDescriptor) {
+        if let err = noSuchMachine(coreEvent, directIsMachine: true) { sendReply(replyEvent, err); return }
+        let specified = eventMachine(coreEvent, directIsMachine: true).folder
+        let target = specified ?? running ?? selected
+        guard let folder = target else { sendReply(replyEvent, "Error: no machine specified"); return }
+        sendReply(replyEvent, coreRestart(folder, specifiedFolder: specified))
+    }
+
+    @objc private func handleAgentStatus(_ coreEvent: NSAppleEventDescriptor, _ replyEvent: NSAppleEventDescriptor) {
+        if let err = noSuchMachine(coreEvent, directIsMachine: true) { sendReply(replyEvent, err); return }
+        sendReply(replyEvent, coreAgentStatus(specifiedFolder: eventMachine(coreEvent, directIsMachine: true).folder))
+    }
+
+    /* Run a command in the guest. Direct object: command argv as a list, or space-split text. */
+    @objc private func handleAgentCommand(_ coreEvent: NSAppleEventDescriptor, _ replyEvent: NSAppleEventDescriptor) {
+        if let err = noSuchMachine(coreEvent, directIsMachine: false) { sendReply(replyEvent, err); return }
+        let argv = directParamList(coreEvent)
+            ?? directParamString(coreEvent)?.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
+        guard let argv = argv, !argv.isEmpty else { sendReply(replyEvent, "Error: missing command text"); return }
+        sendReply(replyEvent, coreAgentCommand(argv, timeout: 10,
+                                               specifiedFolder: eventMachine(coreEvent, directIsMachine: false).folder))
+    }
+
+    /* Send a host file or folder into the guest (folders tarred on the Mac, untarred on the guest Desktop).
+     * Direct object: host path (file URL from `POSIX file`, else path text). Named: guest name, machine. */
+    @objc private func handleSendFile(_ coreEvent: NSAppleEventDescriptor, _ replyEvent: NSAppleEventDescriptor) {
+        if let err = noSuchMachine(coreEvent, directIsMachine: false) { sendReply(replyEvent, err); return }
+        guard let hostPath = directParamString(coreEvent), !hostPath.isEmpty else {
+            sendReply(replyEvent, "Error: missing host file path"); return
+        }
+        sendReply(replyEvent, coreSend(hostPath: hostPath, guestName: paramString(coreEvent, "PtGn"),
+                                       timeout: 60,
+                                       specifiedFolder: eventMachine(coreEvent, directIsMachine: false).folder))
+    }
+
+    /* Get a guest file or folder to the host (folders tarred in the guest, untarred here).
+     * Direct object: absolute guest path. Named: host directory, machine. */
+    @objc private func handleGetFile(_ coreEvent: NSAppleEventDescriptor, _ replyEvent: NSAppleEventDescriptor) {
+        if let err = noSuchMachine(coreEvent, directIsMachine: false) { sendReply(replyEvent, err); return }
+        guard let guestPath = directParamString(coreEvent), !guestPath.isEmpty else {
+            sendReply(replyEvent, "Error: missing guest file path"); return
+        }
+        sendReply(replyEvent, coreGet(guestPath: guestPath, hostDirectory: paramString(coreEvent, "PtHd"),
+                                      timeout: 60,
+                                      specifiedFolder: eventMachine(coreEvent, directIsMachine: false).folder))
+    }
+
+    /* Set the guest pasteboard text. Direct object: the text. Named: machine. */
+    @objc private func handleClipboard(_ coreEvent: NSAppleEventDescriptor, _ replyEvent: NSAppleEventDescriptor) {
+        if let err = noSuchMachine(coreEvent, directIsMachine: false) { sendReply(replyEvent, err); return }
+        guard let text = directParamString(coreEvent) else { sendReply(replyEvent, "Error: missing text"); return }
+        sendReply(replyEvent, coreClipboard(text, timeout: 10,
+                                            specifiedFolder: eventMachine(coreEvent, directIsMachine: false).folder))
+    }
+
+    /* Get guest system info as JSON. */
+    @objc private func handleMachineInfo(_ coreEvent: NSAppleEventDescriptor, _ replyEvent: NSAppleEventDescriptor) {
+        if let err = noSuchMachine(coreEvent, directIsMachine: true) { sendReply(replyEvent, err); return }
+        sendReply(replyEvent, coreMachineInfo(specifiedFolder: eventMachine(coreEvent, directIsMachine: true).folder))
+    }
+
+    /* Get the security token for ptolemy:// URI access. Only when "Expose token via AppleScript" is on. */
+    @objc private func handleGetToken(_ coreEvent: NSAppleEventDescriptor, _ replyEvent: NSAppleEventDescriptor) {
+        guard exposeTokenViaAppleScript else {
+            sendReply(replyEvent, "Error: token exposure via AppleScript is disabled. Enable it in Settings…")
+            return
+        }
+        guard let token = securityToken else {
+            sendReply(replyEvent, "Error: no security token available.")
+            return
+        }
+        sendReply(replyEvent, token)
+    }
+
+    /* Standard 'aevt'/'odoc': open documents (Finder double-click goes through apply(_:openFile:) instead;
+     * AppleScript `open` arrives here, direct object a file URL or a list of them). */
+    @objc private func handleStdOpen(_ coreEvent: NSAppleEventDescriptor, _ replyEvent: NSAppleEventDescriptor) {
+        let texts = directParamList(coreEvent) ?? directParamString(coreEvent).map { [$0] } ?? []
+        guard let text = texts.first, let folder = machine(namedOrPath: text) ?? (text.hasPrefix("/") ? URL(fileURLWithPath: text) : nil),
+              folder.pathExtension == "ptolemy" else {
+            sendReply(replyEvent, "Error: missing .ptolemy folder parameter")
+            return
+        }
+        sendReply(replyEvent, coreOpen(folder, reportErrors: false))
+    }
+
+    /* Standard 'aevt'/'quit': AppleScript `quit` stops the engine. */
+    @objc private func handleStdQuit(_ coreEvent: NSAppleEventDescriptor, _ replyEvent: NSAppleEventDescriptor) {
+        sendReply(replyEvent, signalEngine(SIGTERM) ? "Quit sent" : "Error: No machine is running.")
+    }
+
     static func main() {
         let app = NSApplication.shared
         let delegate = PtolemyApp()

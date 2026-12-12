@@ -17,6 +17,7 @@
     NSButton *toggle;
     NSTextView *text;
     NSStatusItem *item;
+    NSImage *iconOn, *iconOff;
     NSTask *task;
     NSPipe *pipe;
     NSTimer *timer;
@@ -226,7 +227,9 @@ typedef char PtGameKindFlags[PT_LS_APPLICATION == kLSItemInfoIsApplication && PT
     [scroll setDocumentView:text];
     [[window contentView] addSubview:scroll];
     item = [[[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength] retain];
-    [item setTitle:@"Ptolemy: OFF"];
+    iconOn = [[NSImage alloc] initWithContentsOfFile:[[NSBundle mainBundle] pathForResource:@"PtolemyAgentOn" ofType:@"png"]];
+    iconOff = [[NSImage alloc] initWithContentsOfFile:[[NSBundle mainBundle] pathForResource:@"PtolemyAgentOff" ofType:@"png"]];
+    [item setImage:iconOff];
     NSMenu *menu = [[[NSMenu alloc] initWithTitle:@"Ptolemy"] autorelease];
     [[menu addItemWithTitle:@"About Ptolemy Tools" action:@selector(about:) keyEquivalent:@""] setTarget:self];
     [menu addItem:[NSMenuItem separatorItem]];
@@ -388,6 +391,7 @@ typedef char PtGameKindFlags[PT_LS_APPLICATION == kLSItemInfoIsApplication && PT
     NS_ENDHANDLER
     stopping = NO;
     [toggle setTitle:@"Stop development access"];
+    [item setImage:iconOn];
     [item setTitle:@"Ptolemy: ON"];
     [allowItem setState:NSOnState];
     [status setStringValue:
@@ -415,6 +419,7 @@ typedef char PtGameKindFlags[PT_LS_APPLICATION == kLSItemInfoIsApplication && PT
         [log closeFile];
         [log release];
         log = nil;
+        [item setImage:iconOff];
         [item setTitle:@"Ptolemy: OFF"];
         [allowItem setState:NSOffState];
         [toggle setTitle:@"Enable development access"];
@@ -444,6 +449,8 @@ typedef char PtGameKindFlags[PT_LS_APPLICATION == kLSItemInfoIsApplication && PT
     [timer release];
     [[NSStatusBar systemStatusBar] removeStatusItem:item];
     [item release];
+    [iconOn release];
+    [iconOff release];
     [window release];
     [text release];
     [status release];

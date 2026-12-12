@@ -10,11 +10,12 @@ mkdir -p build/product/modules build/Ptolemy.app/Contents/MacOS build/Ptolemy.ap
 # About Ptolemy and its puzzle: Objective-C shared with the engine and Ptolemy Tools (guest/agent/about.h).
 clang -x objective-c -fobjc-arc -O2 -Wall -Wextra -Werror -target arm64-apple-macos15 -c guest/agent/about.h -o build/product/about.o
 swiftc -swift-version 5 -target arm64-apple-macos15 -O -module-cache-path "$PWD/build/product/modules" \
-    product/InstallCore.swift product/Launcher.swift product/PtolemyApp.swift product/SelfTest.swift product/Snapshot.swift \
+    product/InstallCore.swift product/AgentClient.swift product/Launcher.swift product/PtolemyApp.swift product/SelfTest.swift product/Snapshot.swift \
     product/main.swift build/product/about.o \
     -framework AppKit -framework CryptoKit -framework IOKit -framework DiskArbitration \
     -o build/Ptolemy.app/Contents/MacOS/Ptolemy
 cp product/Info.plist build/Ptolemy.app/Contents/Info.plist
+cp product/Ptolemy.sdef build/Ptolemy.app/Contents/Resources/Ptolemy.sdef
 # The build's label in the launcher's title ("dev8", "rc1"), when given.
 if [ -n "${PT_PRODUCT_LABEL:-}" ]; then plutil -replace PtolemyBuildLabel -string "$PT_PRODUCT_LABEL" build/Ptolemy.app/Contents/Info.plist; fi
 icons=assets   # the icon and launcher art: assets/ in the repository
@@ -29,10 +30,26 @@ if test -f "$icons/app-icon-macos-1024.png"; then
     iconutil -c icns "$set" -o build/Ptolemy.app/Contents/Resources/Ptolemy.icns
     rm -rf "$tmp"
 fi
-# The pane's brushed metal (assets/launcher-art.py) and the systems' emblems (from the Ptolemy design kit).
-for f in launcher-metal.jpg guest-tiger.png guest-leopard.png guest-panther.png guest-jaguar.png guest-puma.png guest-cheetah.png guest-mac-os-9.png; do
+# Document icon for .ptolemy machine bundles: derived from the app icon.
+if test -f "$icons/app-icon-macos-1024.png"; then
+    tmp=$(mktemp -d)
+    set="$tmp/PtolemyDocument.iconset"
+    mkdir -p "$set"
+    for s in 16 32 128 256 512; do
+        sips -z $s $s "$icons/app-icon-macos-1024.png" --out "$set/icon_${s}x${s}.png" >/dev/null
+        sips -z $((s*2)) $((s*2)) "$icons/app-icon-macos-1024.png" --out "$set/icon_${s}x${s}@2x.png" >/dev/null
+    done
+    iconutil -c icns "$set" -o build/Ptolemy.app/Contents/Resources/PtolemyDocument.icns
+    rm -rf "$tmp"
+fi
+# The pane's brushed metal (assets/launcher-art.py).
+for f in launcher-metal.jpg mark-glass.png tile-tiger.png tile-leopard.png; do
     if test -f "$icons/$f"; then cp -X "$icons/$f" build/Ptolemy.app/Contents/Resources/; fi
 done
+# The systems' emblems (from the Ptolemy design kit): the launcher's sidebar/stage art and, next to
+# ptolemy-engine, its Dock icon (pt_set_dock_icon derives guest-<slug>.png from PT_GUEST_SYSTEM).
+# Globbed, so a new system needs only its guest-<slug>.png asset.
+for f in "$icons"/guest-*.png; do cp -X "$f" build/Ptolemy.app/Contents/Resources/; done
 # Private build inputs only; release packets contain no firmware, guest binary or image.
 if [ -n "${PT_PRODUCT_ENGINE:-}" ]; then cp -X "$PT_PRODUCT_ENGINE" build/Ptolemy.app/Contents/Resources/ptolemy-engine; fi
 if [ -n "${PT_PRODUCT_ROM:-}" ]; then cp -X "$PT_PRODUCT_ROM" build/Ptolemy.app/Contents/Resources/openbios-ppc; fi

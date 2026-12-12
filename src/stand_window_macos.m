@@ -12,6 +12,8 @@
 #include <pthread.h>
 #include <signal.h>
 #include <math.h>
+#include <limits.h>
+#include <mach-o/dyld.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <errno.h>
@@ -1611,6 +1613,33 @@ static void *machine_thread(void *arg) {
     return NULL;
 }
 
+/* The engine is its own Dock item, separate from the launcher. Its icon follows the system the launcher boots:
+ * PT_GUEST_SYSTEM names it ("Tiger", "Mac OS 9", ...); the emblem is guest-<slug>.png next to this executable
+ * (Contents/Resources in the product bundle), the same file the launcher shows in its sidebar. The slug is the
+ * system name lowercased with spaces turned to hyphens, so a new system needs only its guest-<slug>.png asset -
+ * no engine or build change. An absent file (e.g. running the build tree directly) leaves the default icon alone. */
+static void pt_set_dock_icon(NSApplication *app) {
+    const char *system = getenv("PT_GUEST_SYSTEM");
+    if (!system)
+        return;
+    char path[PATH_MAX];
+    uint32_t size = sizeof path;
+    if (_NSGetExecutablePath(path, &size) != 0)
+        return;
+    char *slash = strrchr(path, '/');
+    if (!slash)
+        return;
+    slash[1] = '\0';
+    NSString *slug = [[NSString stringWithUTF8String:system] lowercaseString];
+    slug = [slug stringByReplacingOccurrencesOfString:@" " withString:@"-"];
+    NSString *file = [NSString stringWithFormat:@"%sguest-%@.png", path, slug];
+    NSImage *icon = [[NSImage alloc] initWithContentsOfFile:file];
+    if (!icon)
+        return;
+    [app setApplicationIconImage:icon];
+    NSLog(@"Dock icon: %@", file);
+}
+
 /* The Dock icon: assets/engine.icns, linked into __DATA,__engine_icns when present. With its Info.plist (b6-c306) the
  * engine has a Dock tile from AppKit's start - the generic "exec" one until this is set - so it is set at once, again
  * when the window comes and once the application has finished launching. */
@@ -1707,8 +1736,10 @@ int pt_stand_window_main(PtStandWindow *w) {
         NSApplication *app = [NSApplication sharedApplication];
         [app setActivationPolicy:NSApplicationActivationPolicyRegular];
         pt_engine_icon();
+        pt_set_dock_icon(app); /* the booted system's icon wins over the generic engine icon */
         dispatch_async(dispatch_get_main_queue(), ^{ /* after finishLaunching, which takes the Info.plist's (none) */
             pt_engine_icon();
+            pt_set_dock_icon(app);
         });
         NSWindow.allowsAutomaticWindowTabbing =
                 NO; /* no Show Tab Bar / Show All Tabs in the View menu: one guest window */

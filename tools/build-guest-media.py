@@ -194,6 +194,7 @@ def main():
                 if path.is_file():
                     without_libmx(path)
         # Antiochus's icon (supplied by the owner, unedited) for the agent and the medium.
+        # App icon (from tools-icon.icns) for the agent bundle.
         icon = root / 'assets/tools-icon.icns'
         agent = payload / 'Ptolemy Agent.app/Contents'
         if agent.is_dir():
