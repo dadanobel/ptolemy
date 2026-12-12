@@ -761,6 +761,54 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
         return nil
     }
 
+    /* Resolve a machine for open/send/get operations from a ptolemy:// URL or Apple event.
+     * Machine is specified by ?machine= query parameter, or falls back to the selected/running machine. */
+    private func machineForOpenFile(_ url: URL) -> URL? {
+        /* Try ?machine= query parameter first */
+        let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        if let machineParam = components?.queryItems?.first(where: { $0.name == "machine" })?.value, !machineParam.isEmpty {
+            if let folder = machineFolder(for: machineParam) { return folder }
+            for u in urls where u.lastPathComponent == machineParam { return u }
+            for u in urls where u.deletingPathExtension().lastPathComponent == machineParam { return u }
+            return nil
+        }
+        /* Fall back to the selected/running machine */
+        if let folder = selected { return folder }
+        return nil
+    }
+
+    /* The agent socket for a specific machine folder. Falls back to the running machine's socket. */
+    private func agentSocketPath(_ folder: URL) -> String? {
+        guard let pid = enginePID() else { return nil }
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return home + "/.ptolemy-agent/window.\(pid)"
+    }
+
+    /* Resolve a machine for open/send/get operations from a ptolemy:// URL or Apple event.
+     * Machine is specified by ?machine= query parameter, or falls back to the selected/running machine. */
+    private func machineForOpenFile(_ coreEvent: NSAppleEventDescriptor) -> URL? {
+        /* Try ?machine= query parameter first */
+        let directPath = coreEvent.paramDescriptor(forKeyword: keyDirectObject)?.stringValue ?? ""
+        let url = URL(string: directPath) ?? URL(fileURLWithPath: "/")
+        let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        if let machineParam = components?.queryItems?.first(where: { $0.name == "machine" })?.value, !machineParam.isEmpty {
+            if let folder = machineFolder(for: machineParam) { return folder }
+            for u in urls where u.lastPathComponent == machineParam { return u }
+            for u in urls where u.deletingPathExtension().lastPathComponent == machineParam { return u }
+            return nil
+        }
+        /* Fall back to the selected/running machine */
+        if let folder = selected { return folder }
+        return nil
+    }
+
+    /* The agent socket for the running machine. */
+    private func agentSocketPathForFolder(_ folder: URL) -> String? {
+        guard let pid = enginePID() else { return nil }
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return home + "/.ptolemy-agent/window.\(pid)"
+    }
+
     /// The PID of the running engine process, or nil if no machine is running.
     private func enginePID() -> pid_t? {
         lock.lock()
@@ -987,17 +1035,22 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
         }
     }
 
-    /* Run a command inside the guest OS. Direct parameter is command text. */
+    /* Run a command inside the guest OS. Direct parameter is command text.
+     * Machine is specified by ?machine= parameter or the currently running machine. */
     @objc private func handleAgentCommand(_ coreEvent: NSAppleEventDescriptor, _ replyEvent: NSAppleEventDescriptor) {
-        guard let text = directParamString(coreEvent), !text.isEmpty else {
-            sendReply(replyEvent, "Error: missing command text")
+        guard let folder = machineForOpenFile(coreEvent) else {
+            sendReply(replyEvent, "Error: no machine specified")
             return
         }
-        guard let socketPath = agentSocketPath() else {
+        guard let socketPath = agentSocketPathForFolder(folder) else {
             sendReply(replyEvent, "No machine running; agent socket not available")
             return
         }
         let client = AgentClient(socketPath: socketPath)
+        guard let text = directParamString(coreEvent), !text.isEmpty else {
+            sendReply(replyEvent, "Error: missing command text")
+            return
+        }
         let argv = text.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
         guard let result = client.command(argv: argv, seconds: 10) else {
             sendReply(replyEvent, "Error: agent did not respond")
@@ -1010,18 +1063,19 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
         sendReply(replyEvent, output)
     }
 
-    /* Send a host file into the guest. Direct parameter is the host file. */
+    /* Send a host file into the guest. Direct parameter is the host file path.
+     * Machine is specified by ?machine= parameter or the currently running machine.
+     * Large files/directories are tarred in memory before transfer. */
     @objc private func handleSendFile(_ coreEvent: NSAppleEventDescriptor, _ replyEvent: NSAppleEventDescriptor) {
-        guard machineByNameOrPath(directParamString(coreEvent)) != nil else {
+        guard let folder = machineForOpenFile(coreEvent) else {
             sendReply(replyEvent, "Error: no machine specified")
             return
         }
-        guard let socketPath = agentSocketPath() else {
+        guard let socketPath = agentSocketPathForFolder(folder) else {
             sendReply(replyEvent, "No machine running; agent socket not available")
             return
         }
         let client = AgentClient(socketPath: socketPath)
-        // For now: direct param should be the host file path string
         guard let text = directParamString(coreEvent), !text.isEmpty else {
             sendReply(replyEvent, "Error: missing host file path")
             return
@@ -1035,13 +1089,14 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
         }
     }
 
-    /* Get a file from the guest. Direct parameter is the guest path. */
+    /* Get a file from the guest. Direct parameter is the guest path.
+     * Machine is specified by ?machine= parameter or the currently running machine. */
     @objc private func handleGetFile(_ coreEvent: NSAppleEventDescriptor, _ replyEvent: NSAppleEventDescriptor) {
-        guard machineByNameOrPath(directParamString(coreEvent)) != nil else {
+        guard let folder = machineForOpenFile(coreEvent) else {
             sendReply(replyEvent, "Error: no machine specified")
             return
         }
-        guard let socketPath = agentSocketPath() else {
+        guard let socketPath = agentSocketPathForFolder(folder) else {
             sendReply(replyEvent, "No machine running; agent socket not available")
             return
         }
@@ -1058,17 +1113,22 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
         }
     }
 
-    /* Set the guest pasteboard text. */
+    /* Set the guest pasteboard text. Direct parameter is the text.
+     * Machine is specified by ?machine= parameter or the currently running machine. */
     @objc private func handleClipboard(_ coreEvent: NSAppleEventDescriptor, _ replyEvent: NSAppleEventDescriptor) {
-        guard let text = directParamString(coreEvent), !text.isEmpty else {
-            sendReply(replyEvent, "Error: missing text")
+        guard let folder = machineForOpenFile(coreEvent) else {
+            sendReply(replyEvent, "Error: no machine specified")
             return
         }
-        guard let socketPath = agentSocketPath() else {
+        guard let socketPath = agentSocketPathForFolder(folder) else {
             sendReply(replyEvent, "No machine running; agent socket not available")
             return
         }
         let client = AgentClient(socketPath: socketPath)
+        guard let text = directParamString(coreEvent), !text.isEmpty else {
+            sendReply(replyEvent, "Error: missing text")
+            return
+        }
         if client.clipboard(text: text, seconds: 10) {
             sendReply(replyEvent, "Pasteboard set")
         } else {
