@@ -170,7 +170,7 @@ def main():
             shutil.copytree(video, payload / 'Ptolemy Video.component', symlinks=True)
         if a.antiochus:
             antiochus(payload, a.antiochus, a.rosettast, a.antiochus_sums)
-        # Antiochus's icon (supplied by the owner, unedited) for the agent and the medium.
+        # App icon (from tools-icon.icns) for the agent bundle.
         icon = root / 'assets/tools-icon.icns'
         agent = payload / 'Ptolemy Agent.app/Contents'
         if agent.is_dir():
