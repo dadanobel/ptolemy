@@ -158,7 +158,7 @@ starts Jaguar as well and runs on Linux and Intel computers; it is worth a look 
 
 ### The machines
 
-For Mac OS X, Ptolemy emulates the 2005 15-inch PowerBook G4 (PowerBook5,8) with a 1.67 GHz G4 7447A,
+For Mac OS X, Ptolemy emulates a 2005 15-inch PowerBook G4 (PowerBook5,8) with a 1.67 GHz G4 7447A,
 a 167 MHz bus and up to 2 GB of memory.
 
 The `Mac OS ROM` file that Mac OS 9 loads at startup doesn't recognize this PowerBook model.
