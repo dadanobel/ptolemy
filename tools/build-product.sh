@@ -44,6 +44,10 @@ fi
 for f in launcher-metal.jpg mark-glass.png tile-tiger.png tile-leopard.png; do
     if test -f "$icons/$f"; then cp -X "$icons/$f" build/Ptolemy.app/Contents/Resources/; fi
 done
+# OS icons for the dock: set dynamically based on which machine is running.
+for f in Tiger.icns Leopard.icns; do
+    if test -f "$icons/$f"; then cp -X "$icons/$f" build/Ptolemy.app/Contents/Resources/; fi
+done
 # Private build inputs only; release packets contain no firmware, guest binary or image.
 if [ -n "${PT_PRODUCT_ENGINE:-}" ]; then cp -X "$PT_PRODUCT_ENGINE" build/Ptolemy.app/Contents/Resources/ptolemy-engine; fi
 if [ -n "${PT_PRODUCT_ROM:-}" ]; then cp -X "$PT_PRODUCT_ROM" build/Ptolemy.app/Contents/Resources/openbios-ppc; fi
