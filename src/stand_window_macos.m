@@ -11,6 +11,8 @@
 #include <pthread.h>
 #include <signal.h>
 #include <math.h>
+#include <limits.h>
+#include <mach-o/dyld.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <errno.h>
@@ -1188,6 +1190,34 @@ static void *machine_thread(void *arg) {
     return NULL;
 }
 
+/* The engine is its own Dock item, separate from the launcher. Its icon follows the system the launcher boots:
+ * PT_GUEST_SYSTEM is "Tiger" or "Leopard", and build-product.sh copies Tiger.icns/Leopard.icns next to this
+ * executable. An absent file (e.g. running the build tree directly) leaves the default icon alone. */
+static void pt_set_dock_icon(NSApplication *app) {
+    const char *system = getenv("PT_GUEST_SYSTEM");
+    NSString *name = nil;
+    if (system && !strcmp(system, "Tiger"))
+        name = @"Tiger";
+    else if (system && !strcmp(system, "Leopard"))
+        name = @"Leopard";
+    if (!name)
+        return;
+    char path[PATH_MAX];
+    uint32_t size = sizeof path;
+    if (_NSGetExecutablePath(path, &size) != 0)
+        return;
+    char *slash = strrchr(path, '/');
+    if (!slash)
+        return;
+    slash[1] = '\0';
+    NSString *file = [NSString stringWithFormat:@"%s%@.icns", path, name];
+    NSImage *icon = [[NSImage alloc] initWithContentsOfFile:file];
+    if (!icon)
+        return;
+    [app setApplicationIconImage:icon];
+    NSLog(@"Dock icon: %@", file);
+}
+
 /* Main thread with --window: picks the guest screen mode (PT_EDID_MODE), builds the window and its menus, starts
  * the CPU thread and runs the Cocoa event loop until the guest stops. */
 int pt_stand_window_main(PtStandWindow *w) {
@@ -1251,6 +1281,7 @@ int pt_stand_window_main(PtStandWindow *w) {
     @autoreleasepool {
         NSApplication *app = [NSApplication sharedApplication];
         [app setActivationPolicy:NSApplicationActivationPolicyRegular];
+        pt_set_dock_icon(app);
         NSWindow.allowsAutomaticWindowTabbing =
                 NO; /* no Show Tab Bar / Show All Tabs in the View menu: one guest window */
         PTStandActions *actions = [PTStandActions new];
