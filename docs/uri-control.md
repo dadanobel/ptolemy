@@ -32,7 +32,25 @@ open location "ptolemy://pause?path=/Users/ludgates/Library/Application Support/
 open location "ptolemy://shut-down?path=/Users/ludgates/Library/Application Support/Ptolemy/Installations/Tiger.ptolemy"
 ```
 
-Note: AppleScript's `tell application "Ptolemy" to open POSIX file "..."` does not work due to HFS/POSIX path conversion limitations. Use `open location` with a `ptolemy://` URL instead.
+With the sdef installed, named commands work too:
+
+```applescript
+tell application "Ptolemy"
+    pause
+    resume
+    shut down
+    stop
+    restart
+    set info to machine info
+    set state to agent status
+    set out to agent command {"/bin/hostname"}
+    send file (POSIX file "/tmp/foo.txt") given guest name:"foo.txt"
+    get file "/Users/guest/Desktop/foo.txt" given host directory:(POSIX file "/Users/me/Desktop")
+    set clipboard text to "hello"  -- or: set clipboard to "hello", depending on terminology cache
+end tell
+```
+
+Named parameters use `given name:value` (AppleScript's labelled-parameter form). The `host directory` for `get file` must be an owned directory (`~/Desktop`); `~/Downloads` is rejected by the engine. If terminology is stale, quit and relaunch Ptolemy or use `open location` with `ptolemy://` URLs instead.
 
 ## Agent control (Ptolemy Agent must be enabled inside the guest)
 
@@ -45,13 +63,13 @@ The agent socket path is derived from the running engine process ID, so an actio
 | `ptolemy://agent?path=...&op=status` | Report whether the guest agent is registered and responding |
 | `ptolemy://agent?path=...&op=command&argv=/bin/ls&argv=/` | Run a command in the guest (each `argv=` is one argument) |
 | `ptolemy://send?path=...&host=/host/file&guest=name` | Copy a host file into the guest (published on its Desktop) |
-| `ptolemy://get?path=...&guest=/guest/file&host=/dir` | Copy a guest file to the host (default: `~/Downloads`) |
+| `ptolemy://get?path=...&guest=/guest/file&host=/dir` | Copy a guest file or folder to the host (default: `~/Desktop`) |
 | `ptolemy://clipboard?path=...&text=hello` | Set the guest pasteboard text |
 | `ptolemy://machine?path=...` | Guest system information as JSON (sysctl: hw.model, hw.ncpu, etc.) |
 
 The `op` may be given either as the URL host (`ptolemy://pause?path=...`) or as a query item (`ptolemy://?action=pause&path=...`).
 
-File transfers use SHA-256 verification: the file is only published in the guest when both sides agree on the hash. Transfers are limited to 4 GB.
+File transfers use SHA-256 verification: the file is only published when both sides agree on the hash. Transfers are limited to 4 GB. Folders travel as a tar created on the sending side (ustar, so Tiger's `tar` can read it) and are untarred on the receiving Desktop; the temporary tar is removed on both sides. The host destination for `get` must be a directory the engine owns — `~/Desktop` is the default, while `~/Downloads` is rejected.
 
 Examples:
 
@@ -65,8 +83,8 @@ open "ptolemy://agent?path=...&op=command&argv=/usr/bin/sysctl&argv=hw.ncpu"
 # Send a file from the host into the guest
 open "ptolemy://send?path=...&host=/tmp/foo.txt&guest=foo.txt"
 
-# Get a file out of the guest
-open "ptolemy://get?path=...&guest=/Users/guest/Desktop/foo.txt&host=/tmp"
+# Get a file out of the guest (host directory must be owned, e.g. ~/Desktop)
+open "ptolemy://get?path=...&guest=/Users/guest/Desktop/foo.txt&host=$HOME/Desktop"
 
 # Set the guest pasteboard
 open "ptolemy://clipboard?path=...&text=hello%20world"

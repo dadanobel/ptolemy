@@ -66,5 +66,7 @@
     </array>
     <key>OSAScriptingDefinition</key>
     <string>Ptolemy.sdef</string>
+    <key>NSAppleScriptEnabled</key>
+    <true/>
 </dict>
 </plist>

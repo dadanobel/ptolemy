@@ -1,68 +1,61 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE dictionary SYSTEM "file://localhost/System/Library/DTDs/sdef.dtd">
 <dictionary title="Ptolemy Terminology">
-    <suite name="Ptolemy" code="PTOMSUIT" description="Control Ptolemy virtual machines and their guests">
-        <command name="open" code="PTOPOPEN" description="Open a Ptolemy machine folder and run its VM">
-            <parameter name="direct parameter" type="file" description="The .ptolemy machine folder"/>
-            <result type="text" description="Status message"/>
-        </command>
-        <command name="pause" code="PTOPAUSE" description="Pause the running machine (SIGUSR1)">
-            <parameter name="direct parameter" type="text" optional="yes" description="Machine name or path"/>
+    <!-- Suite and command/parameter codes are FourCharCodes: exactly 4 characters.
+         They must match registerAppleEventHandlers() in product/PtolemyApp.swift. -->
+    <suite name="Ptolemy" code="PtOm" description="Control Ptolemy virtual machines and their guests">
+        <command name="pause" code="PtOmPtPa" description="Pause the running machine (SIGUSR1)">
+            <direct-parameter type="text" optional="yes" description="Machine name or path"/>
             <result type="text"/>
         </command>
-        <command name="resume" code="PTORESUM" description="Resume a paused machine (SIGUSR2)">
-            <parameter name="direct parameter" type="text" optional="yes"/>
+        <command name="resume" code="PtOmPtRe" description="Resume a paused machine (SIGUSR2)">
+            <direct-parameter type="text" optional="yes"/>
             <result type="text"/>
         </command>
-        <command name="shut down" code="PTOSHDWN" description="Gracefully shut down the guest system (SIGHUP)">
-            <parameter name="direct parameter" type="text" optional="yes"/>
+        <command name="shut down" code="PtOmPtSh" description="Gracefully shut down the guest system (SIGHUP)">
+            <direct-parameter type="text" optional="yes"/>
             <result type="text"/>
         </command>
-        <command name="stop" code="PTOSTOPP" description="Stop the emulator engine (SIGTERM)">
-            <parameter name="direct parameter" type="text" optional="yes"/>
+        <command name="stop" code="PtOmPtSt" description="Stop the emulator engine (SIGTERM)">
+            <direct-parameter type="text" optional="yes"/>
             <result type="text"/>
         </command>
-        <command name="restart" code="PTORESTR" description="Stop and restart the machine">
-            <parameter name="direct parameter" type="text" optional="yes"/>
+        <command name="restart" code="PtOmPtRs" description="Stop and restart the machine">
+            <direct-parameter type="text" optional="yes"/>
             <result type="text"/>
         </command>
-        <command name="agent status" code="PTOAGTST" description="Check if the guest agent is registered">
-            <parameter name="direct parameter" type="text" optional="yes"/>
+        <command name="agent status" code="PtOmPtAs" description="Check if the guest agent is registered">
+            <direct-parameter type="text" optional="yes"/>
             <result type="text"/>
         </command>
-        <command name="agent command" code="PTOAGTCM" description="Run a command inside the guest OS">
-            <parameter name="direct parameter" type="text" description="Command text (argv split on spaces)"/>
+        <command name="agent command" code="PtOmPtAc" description="Run a command inside the guest OS">
+            <direct-parameter type="text" description="Command text (argv split on spaces), or a list of arguments"/>
+            <parameter name="machine" code="PtMc" type="text" optional="yes" description="Machine name or path (default: the running machine)"/>
             <result type="text"/>
         </command>
-        <command name="send file" code="PTOSENDF" description="Send a host file into the guest (published on its Desktop)">
-            <parameter name="direct parameter" type="file" description="Host file to send"/>
-            <parameter name="guest name" type="text" optional="yes" description="File name on the guest Desktop"/>
+        <command name="send file" code="PtOmPtSe" description="Send a host file or folder into the guest (folders are tarred on the Mac and untarred on the guest Desktop)">
+            <direct-parameter type="alias" description="Host file or folder to send"/>
+            <parameter name="guest name" code="PtGn" type="text" optional="yes" description="File name on the guest Desktop"/>
+            <parameter name="machine" code="PtMc" type="text" optional="yes" description="Machine name or path (default: the running machine)"/>
             <result type="text"/>
         </command>
-        <command name="get file" code="PTOGETFF" description="Get a file from the guest to the host">
-            <parameter name="direct parameter" type="text" description="Guest file path (absolute)"/>
-            <parameter name="host directory" type="file" optional="yes" description="Host destination folder"/>
+        <command name="get file" code="PtOmPtGe" description="Get a file or folder from the guest to the host (folders are tarred in the guest)">
+            <direct-parameter type="text" description="Guest file or folder path (absolute)"/>
+            <parameter name="host directory" code="PtHd" type="alias" optional="yes" description="Host destination folder (default: Downloads)"/>
+            <parameter name="machine" code="PtMc" type="text" optional="yes" description="Machine name or path (default: the running machine)"/>
             <result type="text"/>
         </command>
-        <command name="set clipboard" code="PTOCLIPB" description="Set the guest pasteboard text">
-            <parameter name="direct parameter" type="text" description="Text to set on the pasteboard"/>
+        <command name="set clipboard" code="PtOmPtCl" description="Set the guest pasteboard text">
+            <direct-parameter type="text" description="Text to set on the pasteboard"/>
+            <parameter name="machine" code="PtMc" type="text" optional="yes" description="Machine name or path (default: the running machine)"/>
             <result type="text"/>
         </command>
-        <command name="machine info" code="PTOMACHN" description="Get guest system information as JSON (sysctl)">
-            <parameter name="direct parameter" type="text" optional="yes"/>
+        <command name="machine info" code="PtOmPtMi" description="Get guest system information as JSON (sysctl)">
+            <direct-parameter type="text" optional="yes"/>
             <result type="text"/>
         </command>
-        <command name="get token" code="PTOKENTK" description="Get the security token for ptolemy:// URI access.">
+        <command name="get token" code="PtOmPtTk" description="Get the security token for ptolemy:// URI access. Only works when 'Expose token via AppleScript' is on in Settings.">
             <result type="text" description="The security token."/>
         </command>
-        <class name="machine" code="PMAC" description="A Ptolemy machine">
-            <property name="name" code="pNam" type="text" description="Machine name"/>
-            <property name="state" code="pSta" type="text" description="Running, Stopped, etc."/>
-            <property name="system" code="pSys" type="text" description="Tiger or Leopard"/>
-            <property name="cpu" code="pCpu" type="text" description="CPU model"/>
-            <property name="ram" code="pRam" type="integer" description="RAM in MB"/>
-            <property name="diskGiB" code="pDsk" type="integer" description="Disk size in GiB"/>
-            <property name="phase" code="pPha" type="text" description="Install phase"/>
-        </class>
     </suite>
 </dictionary>

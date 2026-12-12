@@ -247,6 +247,27 @@ func productSelfTest() throws {
         Set(try fm.contentsOfDirectory(atPath: logs.path)) == [
             "session.log", "session-previous.log", "installation.json",
         ], "Session logs: this run's and the previous one")
+    /* Folder transfer tar round-trip (host side of send/get): contents and mode survive. */
+    let tarSource = root.appendingPathComponent("sendme")
+    try fm.createDirectory(at: tarSource.appendingPathComponent("sub"), withIntermediateDirectories: true)
+    try Data("payload".utf8).write(to: tarSource.appendingPathComponent("sub/file.txt"))
+    try fm.setAttributes([.posixPermissions: 0o640], ofItemAtPath: tarSource.appendingPathComponent("sub/file.txt").path)
+    let tarFile = root.appendingPathComponent("sendme.tar")
+    try check(AgentClient.createTar(ofPath: tarSource.path, to: tarFile), "tar a folder for guest transfer")
+    let tarDest = root.appendingPathComponent("received")
+    try fm.createDirectory(at: tarDest, withIntermediateDirectories: false)
+    try check(AgentClient.extractTar(tarFile, toDirectory: tarDest.path), "untar a transferred folder on the host")
+    let extracted = tarDest.appendingPathComponent("sendme/sub/file.txt")
+    try check((try Data(contentsOf: extracted)) == Data("payload".utf8), "tar round-trip contents")
+    let extractedMode = try fm.attributesOfItem(atPath: extracted.path)[.posixPermissions] as? Int
+    try check(extractedMode == 0o640, "tar round-trip preserves file mode (got \(String(describing: extractedMode)))")
+    try check(AgentClient.shellQuote("a'b") == "'a'\\''b'", "shell quoting for guest-side tar commands")
+    /* The PTA1 transfer reply for an accepted/sent file is kind=0/status=0 (engine src/agent.c);
+     * kind=2/status=1 is only the malformed-request reply. Keep the Swift client in step. */
+    try check(
+        (try? String(contentsOf: URL(fileURLWithPath: "product/AgentClient.swift")))?.contains("return r.kind == 0 && r.status == 0\n    }") == true,
+        "transfer success reply matches the engine protocol"
+    )
     print(
         "PASS: PPC/Intel image controls, sparse disk recipe, locks, atomic create/resize rollback, one resize backup, session logs, native Tools checksums/idempotence and launch policy"
     )
