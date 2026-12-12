@@ -158,9 +158,12 @@ starts Jaguar as well and runs on Linux and Intel computers; it is worth a look 
 
 ### The machines
 
-Mac OS X runs on a model of the PowerBook5,8, the 2005 15-inch PowerBook G4: a G4 7447A at 1.67 GHz on a 167 MHz bus,
-up to 2 GB of memory. Mac OS 9 runs on a Power Mac G4 (PowerMac3,1, Sawtooth) with a G4 7455 processor card - the
-Mac OS ROM file knows no PowerBook5,8 - and a Radeon 9000 Mac Edition, the cards people put in such Macs.
+For Mac OS X, Ptolemy emulates a 2005 15-inch PowerBook G4 (PowerBook5,8) with a 1.67 GHz G4 7447A,
+a 167 MHz bus and up to 2 GB of memory.
+
+The `Mac OS ROM` file that Mac OS 9 loads at startup doesn't recognize this PowerBook model.
+To boot Mac OS 9, Ptolemy emulates an older Power Mac G4 (PowerMac3,1, Sawtooth) upgraded with
+a G4 7455 processor card and a Radeon 9000 Mac Edition.
 
 | Part | Model | Source |
 |---|---|--- |
