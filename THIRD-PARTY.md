@@ -35,6 +35,11 @@ They are proprietary 3dfx software, included by the maintainer's decision: no ot
 instructions of the OpenGL renderer are changed so that it works with the OpenGL of Mac OS 9.2.2
 (`tools/extract-3dfx-driver.py`).
 
+3dfx's license on the CD lets you install this software on one computer for personal use with 3dfx products. It does
+not allow passing copies on or changing them, so shipping them here goes beyond that license. 3dfx Interactive no
+longer exists; if whoever now holds the rights asks us to, we will take the files out of the application. Rest in
+peace, 3dfx: you are in our hearts.
+
 ## Not included
 
 Ptolemy contains no Apple software: no Mac OS, ROMs, kernel extensions, drivers, OpenGL or SDKs. Mac OS X and
