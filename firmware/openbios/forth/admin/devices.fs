@@ -13,6 +13,12 @@
 \ 7.4.11.1 Device alias
 
 : devalias    ( "{alias-name}< >{device-specifier}<cr>" -- )
+  \ Ptolemy: defines the alias in /aliases (Apple's Field Diagnostics interprets "devalias diags /diagnostics");
+  \ without arguments it lists nothing
+  parse-word parse-word dup 0= if 2drop 2drop exit then
+  active-package >r " /aliases" find-device
+  encode-string 2swap property
+  r> active-package!
   ;
   
 : nvalias    ( "alias-name< >device-specifier<cr>" -- )

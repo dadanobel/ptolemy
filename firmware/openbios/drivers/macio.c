@@ -22,6 +22,8 @@
 #include "escc.h"
 #include "drivers/pci.h"
 #include "arch/common/fw_cfg.h"
+#include "timer.h"
+#include "ptolemy-spd.h"
 
 #define OW_IO_NVRAM_SIZE   0x00020000
 #define OW_IO_NVRAM_OFFSET 0x00060000
@@ -261,6 +263,30 @@ NODE_METHODS(ob_macio) = {
         { "dma-sync",		ob_macio_dma_sync		},
 };
 
+/* Ptolemy fork: /memory's "slot-names" and "dimm-info" as Apple's firmware has them on a Power Mac G4 - four DIMM
+ * slots, and for each the first 128 bytes of its module's SPD EEPROM (zeros: empty), read through UniNorth's I2C
+ * cell. Apple Hardware Test lists the modules from them (maker, part number). The slots' names are this machine's
+ * own. Without a cell at f8001000 (an engine before it) there is no "dimm-info". */
+static void
+unin_memory_slots(void)
+{
+        static const char names[] = "\0\0\0\017DIMM0\0DIMM1\0DIMM2\0DIMM3";
+        static unsigned char info[PTOLEMY_SPD_SLOTS * PTOLEMY_SPD_BYTES];
+        phandle_t memory = find_dev("/memory");
+        int slot, found = 0;
+
+        for (slot = 0; slot < PTOLEMY_SPD_SLOTS; slot++) {
+                if (ptolemy_spd_read(slot, info + slot * PTOLEMY_SPD_BYTES, PTOLEMY_SPD_BYTES))
+                        found++;
+                else
+                        memset(info + slot * PTOLEMY_SPD_BYTES, 0, PTOLEMY_SPD_BYTES);
+        }
+        if (!memory || !found)
+                return;
+        set_property(memory, "slot-names", names, sizeof(names));
+        set_property(memory, "dimm-info", (char *)info, sizeof(info));
+}
+
 void
 ob_unin_init(void)
 {
@@ -281,6 +307,9 @@ ob_unin_init(void)
         set_property(dnode, "reg", (char *)&props, sizeof(props));
 
         fword("finish-device");
+
+        if (!g5)
+                unin_memory_slots();
 }
 
 static void macio_gpio_init(const char *path)
@@ -367,7 +396,7 @@ static void macio_ptolemy_sound_init(void)
     phandle_t controller, sound;
     uint32_t regs[6], interrupts[6], rate;
     char signature[4];
-    const char objects[] = "output device-mask 0 device-match 0 icon-id 0 port-connection 2 port-type 0x6973706b name-id 0 param 0 model OutputPort";
+    const char objects[] = "output device-mask 0 device-match 0 icon-id 0 index 0 port-connection 2 port-type 0x6973706b name-id 0 param 0 model OutputPort\0";
     fw_cfg_read(FW_CFG_SIGNATURE, signature, sizeof(signature));
     if (memcmp(signature, "PTOL", 4) || !(fw_cfg_read_i32(0x001f) & 1))
         return;
@@ -390,9 +419,16 @@ static void macio_ptolemy_sound_init(void)
     sound = get_cur_dev();
     set_property(sound, "device_type", "soundchip", 10);
     set_property(sound, "compatible", "screamer", 9);
-    /* AppleScreamerAudio::probe compares exactly eight bytes, without NUL. */
-    set_property(sound, "model", "343S0184", 8);
+    /* A string with its terminator, as Open Firmware encodes one: Mac OS 9's SndHWPluginMgrLib reads the property
+     * into a buffer it has not cleared and compares it as a C string to choose GCAwacsPlugin. Mac OS X's
+     * AppleScreamerAudio::probe compares the first eight bytes (OSData::isEqualTo takes a longer property). */
+    set_property(sound, "model", "343S0184", 9);
     set_int_property(sound, "device-id", 5);
+    /* Mac OS 9's port handler (Apple Audio Extension, the 'soph' component) hard-codes the object model of
+     * device-id 1..4 and reads every later one from this node: it wants object-model-version 1, puts an object in
+     * the slot its "index" names and stops at an empty string, so "sound-objects" ends in one. Without an output
+     * port nothing sets the volume and the output stays silent. Mac OS X's parser skips the words it does not know. */
+    set_int_property(sound, "object-model-version", 1);
     set_int_property(sound, "#-outputs", 1);
     set_int_property(sound, "#-inputs", 0);
     set_int_property(sound, "#-detects", 0);

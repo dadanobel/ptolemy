@@ -151,6 +151,22 @@ static void hid(void) {
             assert(pt_hid_packet(&h, 1, PT_USB_IN, data, 8, 1) == 6 && pt_read_le(data + 1, 2) == 1234 &&
                    pt_read_le(data + 3, 2) == 23456 && (int8_t)data[5] == -3);
         }
+        if (kind == PT_HID_TABLET) { /* for Mac OS X 10.2: the same reports on a boot-mouse interface */
+            uint8_t report[8] = {0x21, 11, 1, 0, 0, 0, 0, 0}, boot[8] = {0x21, 11, 0, 0, 0, 0, 0, 0};
+            assert(cfg[14] == 3 && cfg[15] == 0 && cfg[16] == 0);
+            assert(pt_hid_packet(&h, 0, PT_USB_SETUP, report, 8, 0) == PT_USB_STALL);
+            h.as_mouse = 1;
+            assert(descriptor(&h, 0x80, 0x0200, cfg) == 34 && cfg[14] == 3 && cfg[15] == 1 && cfg[16] == 2);
+            assert(pt_read_le(cfg + 25, 2) == n + 6 && descriptor(&h, 0x81, 0x2200, data) == n + 6 &&
+                   report_bytes(data, n + 6) == 6 && data[26] == 0x05 && data[27] == 0x0d && data[29] == 0x32);
+            assert(pt_hid_packet(&h, 0, PT_USB_SETUP, boot, 8, 0) == PT_USB_STALL);
+            assert(pt_hid_packet(&h, 0, PT_USB_SETUP, report, 8, 0) != PT_USB_STALL);
+            pt_hid_reset(&h);
+            assert(h.as_mouse);
+            h.configuration = 1;
+            pt_hid_pointer(&h, 1, 100, 200, 0); /* the left button, In Range always set */
+            assert(pt_hid_packet(&h, 1, PT_USB_IN, data, 8, 1) == 6 && data[0] == 9 && pt_read_le(data + 1, 2) == 100);
+        }
         uint8_t invalid[8] = {0x80, 6, 1, 1, 0, 0, 18, 0};
         assert(pt_hid_packet(&h, 0, PT_USB_SETUP, invalid, 8, 0) == PT_USB_STALL);
         pt_hid_reset(&h);

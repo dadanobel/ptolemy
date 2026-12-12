@@ -1,7 +1,38 @@
 #!/usr/bin/python
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Python 2.3 (Tiger). User-only, versioned install; never edits /System or ISO.
-import os, sys, sha, stat, shutil, tempfile, time, fcntl
+import os, sys, sha, stat, shutil, tempfile, time, fcntl, re
+
+try:  # Python 2.2.0 (Mac OS X 10.2) has no True and False yet
+    True
+except NameError:
+    True, False = 1, 0
+if not hasattr(tempfile, 'mkdtemp'):  # nor tempfile.mkdtemp (Python 2.3)
+    def _mkdtemp(prefix='tmp', dir=None):
+        for n in range(1000):
+            path = os.path.join(dir or '/tmp', '%s%d.%d' % (prefix, os.getpid(), n))
+            try:
+                os.mkdir(path, 0700)
+                return path
+            except OSError:
+                pass
+        raise OSError('no temporary folder')
+    tempfile.mkdtemp = _mkdtemp
+if not hasattr(tempfile, 'mkstemp'):  # and no tempfile.mkstemp (Python 2.3)
+    def _mkstemp(prefix='tmp', dir=None):
+        for n in range(1000):
+            path = os.path.join(dir or '/tmp', '%s%d.%d' % (prefix, os.getpid(), n))
+            try:
+                return os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0600), path
+            except OSError:
+                pass
+        raise OSError('no temporary file')
+    tempfile.mkstemp = _mkstemp
+
+
+# Only lowercase hexadecimal digits (str.strip takes no characters before Python 2.2.2).
+def hexadecimal(s):
+    return not [c for c in s if c not in '0123456789abcdef']
 
 
 def fail(message):
@@ -14,6 +45,18 @@ def lexists(path):
 
 def spawn(args):
     return os.spawnv(os.P_WAIT, args[0], args)
+
+
+# Mac OS X 10.2 and 10.3 have no launchd: there the agent is a login item of the user (loginwindow's list) and is
+# started once now. No Hide: defaults would write it as the string "0", and 10.2's loginwindow then raises
+# -[NSCFString boolValue] and starts no login item at all (u758zzpf); without the key it is not hidden.
+# ponytail: uninstalling leaves the entry behind (its file is gone by then); rewrite the array if that ever shows.
+def login_item(link):
+    listed = os.popen('/usr/bin/defaults read loginwindow AutoLaunchedApplicationDictionary 2>/dev/null').read()
+    if listed.find(link) < 0:
+        spawn(['/usr/bin/defaults', 'write', 'loginwindow', 'AutoLaunchedApplicationDictionary', '-array-add',
+               '{Path = "%s";}' % link.replace('\\', '\\\\').replace('"', '\\"')])
+    spawn(['/usr/bin/open', link])
 
 
 def xml(s):
@@ -66,7 +109,7 @@ def records(root):
             fail('Invalid manifest')
         checksum, mode, name = fields
         safe(name)
-        if (len(checksum) != 40 or checksum.strip('0123456789abcdef') or mode not in ('0644', '0755')
+        if (len(checksum) != 40 or not hexadecimal(checksum) or mode not in ('0644', '0755')
                 or name in seen):
             fail('Invalid manifest entry')
         seen[name] = 1
@@ -112,6 +155,22 @@ OLD = (('Antiochus.app', 'Antiochus.app'), ('Rosetta Stone.app', 'rosettast.app'
 # Ptolemy Video (guest/video, bbbunny): QuickTime finds the component through a link in ~/Library/QuickTime to the
 # current version's copy, so a new version replaces it and removal takes it away.
 VIDEO = 'Ptolemy Video.component'
+# It needs QuickTime 7: QuickTime 6 of Mac OS X 10.2 and 10.3 has no GetImageDescriptionExtension (and no H.264), so
+# there the Tools are installed without it. Mac OS X 10.3.9 can have QuickTime 7.
+QUICKTIME = '/System/Library/Frameworks/QuickTime.framework/Versions/A/Resources'
+
+
+# QuickTime's major version, from the framework's CFBundleShortVersionString; 0 when it cannot be read.
+def quicktime():
+    for name in ('version.plist', 'Info.plist'):
+        try:
+            data = open(os.path.join(QUICKTIME, name), 'rb').read()
+        except (IOError, OSError, ValueError):
+            continue
+        found = re.search(r'<key>CFBundleShortVersionString</key>\s*<string>(\d+)', data)
+        if found:
+            return int(found.group(1))
+    return 0
 
 
 # A link of ours: a symlink to versions/<20 hex digits>/tail in the Tools folder. Anything else is someone's own.
@@ -121,7 +180,7 @@ def ours(root, link, tail):
     prefix = os.path.join(root, 'versions') + '/'
     target = os.readlink(link)
     rest = target[len(prefix):]
-    return (target.startswith(prefix) and rest[20:21] == '/' and not rest[:20].strip('0123456789abcdef')
+    return (target.startswith(prefix) and rest[20:21] == '/' and hexadecimal(rest[:20])
             and rest[21:] == tail)
 
 
@@ -252,7 +311,8 @@ def remove():
         if os.path.islink(plist) or open(plist, 'rb').read() != config:
             print 'A different LaunchAgent is preserved: ' + plist
         else:
-            spawn(['/bin/launchctl', 'unload', plist])
+            if os.path.exists('/bin/launchctl'):
+                spawn(['/bin/launchctl', 'unload', plist])
             os.unlink(plist)
     if os.path.islink(link) and os.readlink(link) == os.path.join(root, 'current', 'Ptolemy Agent.app'):
         os.unlink(link)
@@ -269,7 +329,7 @@ def remove():
     if os.path.isdir(versions) and not os.path.islink(versions):
         for name in os.listdir(versions):
             path = os.path.join(versions, name)
-            if len(name) == 20 and not name.strip('0123456789abcdef') and os.path.isdir(path) and not os.path.islink(path):
+            if len(name) == 20 and hexadecimal(name) and os.path.isdir(path) and not os.path.islink(path):
                 shutil.rmtree(path)
     lock = os.path.join(root, 'agent.lock')
     if os.path.isfile(lock) and not os.path.islink(lock):
@@ -292,7 +352,7 @@ def main():
         fail('This installer runs inside Tiger')
     if sys.argv[1:] == ['remove']:
         return remove()
-    media = os.path.dirname(os.path.abspath(__file__))
+    media = os.path.dirname(os.path.abspath(sys.argv[0]))  # Python 2.2 has no __file__ here
     payload = os.path.join(media, 'payload')
     version, entries = records(media)
     verify(payload, entries)
@@ -313,6 +373,9 @@ def main():
     video = os.path.join(library, 'QuickTime', VIDEO)
     video_target = os.path.join(root, 'current', VIDEO)
     with_video = os.path.isdir(os.path.join(payload, VIDEO))
+    if with_video and quicktime() < 7:
+        print 'Ptolemy Video needs QuickTime 7 (this is QuickTime %d): installing without it.' % quicktime()
+        with_video = False
     if with_video and lexists(video) and not (os.path.islink(video) and os.readlink(video) == video_target):
         fail('Existing QuickTime component will be preserved: ' + video)
     if tools:
@@ -375,7 +438,10 @@ def main():
         finally:
             if os.path.exists(tmp):
                 os.unlink(tmp)
-        spawn(['/bin/launchctl', 'load', plist])
+        if os.path.exists('/bin/launchctl'):
+            spawn(['/bin/launchctl', 'load', plist])
+        else:
+            login_item(link)
     print 'Installed Ptolemy Guest Tools ' + version
     print 'Current: ' + os.path.join(root, 'current')
     print 'Tools start ON; Stop and the command log remain visible in the window and menu bar.'

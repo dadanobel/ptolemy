@@ -83,7 +83,7 @@ static BOOL UnpackClassic(NSString *binary, NSString *path) {
     NSMenu *menu = [[[NSMenu alloc] initWithTitle:@""] autorelease]; NSMenuItem *appItem = [[[NSMenuItem alloc] initWithTitle:@"Antiochus" action:NULL keyEquivalent:@""] autorelease];
     NSMenu *appMenu = [[[NSMenu alloc] initWithTitle:@"Antiochus"] autorelease];
     [appMenu setAutoenablesItems:NO];
-    graphicsMenu=[appMenu addItemWithTitle:@"Run on-screen OpenGL checks (Piglit fork)" action:@selector(graphics:) keyEquivalent:@"g"];
+    graphicsMenu=[appMenu addItemWithTitle:@"Run on-screen OpenGL checks" action:@selector(graphics:) keyEquivalent:@"g"];
     [graphicsMenu setTarget:self];
     [appMenu addItemWithTitle:@"Quit Antiochus" action:@selector(terminate:) keyEquivalent:@"q"];
     [appItem setSubmenu:appMenu]; [menu addItem:appItem]; [NSApp setMainMenu:menu];

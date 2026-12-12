@@ -291,6 +291,9 @@ static NSCursor *blank_cursor(void) {
         }
         return YES;
     }
+    /* View > Voodoo5 Screen (Ctrl+Command+5) is the menu's; the mouse buttons stay held, so a dragged window goes along */
+    if (e.keyCode == 23 && command && control && !option && !shift)
+        return NO;
     BOOL fullscreen = e.keyCode == 3 && command && control && !option && !shift;
     BOOL screenshot = command && shift && !control && (e.keyCode == 20 || e.keyCode == 21 || e.keyCode == 23);
     if (fullscreen) {
@@ -421,7 +424,15 @@ static NSCursor *blank_cursor(void) {
     if (NSEqualRects(r, _guestRect))
         return;
     _guestRect = r;
+    _lastAbsolute = NSMakePoint(INFINITY, INFINITY);
     [self.window invalidateCursorRectsForView:self];
+}
+/* A new guest raster: the next absolute position goes out even if it has not changed. */
+- (void)setGuestRasterSize:(NSSize)size {
+    if (!NSEqualSizes(size, _guestRasterSize)) {
+        _guestRasterSize = size;
+        _lastAbsolute = NSMakePoint(INFINITY, INFINITY);
+    }
 }
 - (void)setPointerSuspended:(BOOL)suspended {
     if (_pointerSuspended == suspended)
@@ -507,14 +518,18 @@ static NSCursor *blank_cursor(void) {
     _guestCursorHidden = hidden;
     [self applyCursorPolicy];
 }
-/* Over the image the host cursor is blank: the absolute tablet puts Tiger's cursor under it. */
+/* Over the image the host cursor is blank: the absolute tablet puts Tiger's cursor under it. After a capture release the
+ * host arrow shows only while the guest hides its cursor (a game the user left with Ctrl+Option): the release when the
+ * guest shows its cursor again (a game quit, the login screen, typing) blocks automatic capture until a click too, and
+ * left the arrow over the guest's cursor until that click - two pointers (backlog 2.1, 2.2, 2.7). */
 - (BOOL)hostCursorBlank {
     static int old = -1;
     if (old < 0) {
         const char *v = getenv("PT_HOST_CURSOR");
         old = v && atoi(v) != 0;
     }
-    return _sink.send && !_pointerSuspended && !(old && [self cursorHidden]) && !(_inputPolicyEnabled && _autoBlocked);
+    return _sink.send && !_pointerSuspended && !(old && [self cursorHidden]) &&
+           !(_inputPolicyEnabled && _autoBlocked && [self cursorHidden]);
 }
 /* One cursor, never stuck at an edge, also after the pointer visited the Mac menu bar or Dock. Cursor rects are
  * re-applied only when the pointer crosses their edge, and a Dock or menu bar shown over
@@ -649,6 +664,10 @@ static NSCursor *blank_cursor(void) {
     if (_sink.send) {
         PtInputEvent event = {
                 .type = PT_INPUT_ABSOLUTE, .buttons = _buttons, .x = ax, .y = ay, .wheel = wheel, .pan = _panOut};
+        if (_guestRasterSize.width > 0 && _guestRasterSize.height > 0) {
+            event.classic_axis_x = 1 + pt_pointer_axis(x, (unsigned)_guestRasterSize.width);
+            event.classic_axis_y = 1 + pt_pointer_axis(y, (unsigned)_guestRasterSize.height);
+        }
         _panOut = 0;
         _sink.send(_sink.opaque, &event);
     }

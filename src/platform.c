@@ -219,6 +219,7 @@ uint32_t pt_pic_read(PtPic *p, uint32_t address) {
         } else if (i >= 0) {
             uint64_t bit = UINT64_C(1) << i;
             result = p->vp[i] & 255;
+            p->taken[i]++;
             p->servicing[cpu] |= bit;
             if (!(p->level_mask & bit))
                 p->pending &= ~bit;

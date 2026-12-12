@@ -17,7 +17,8 @@
 #include <math.h>
 
 enum { W=32, H=32, BYTES=W*H*4 };
-enum Kind { SAMPLE, COPY, READ, DOWNLOAD, LOGIC, BLEND, SUB, ELEMENTS, S3TC, CULL, FLAT, CI, SHADER, DEPTH, STENCIL, FOG, WRAP, COMBINE, OFFSET, CLIP };
+enum Kind { SAMPLE, COPY, READ, DOWNLOAD, LOGIC, BLEND, SUB, ELEMENTS, S3TC, CULL, FLAT, CI, SHADER, DEPTH, STENCIL, FOG, WRAP, COMBINE, OFFSET, CLIP,
+            RAD_PN, RAD_DOT3, RAD_CUBE, RAD_VOLUME, RAD_MIP, RAD_ANISO, RAD_EDGE, RAD_FBO_MIP, RAD_DOT3_SINGLE };
 typedef struct {
     const char *id;
     enum Kind kind;
@@ -28,8 +29,22 @@ typedef struct {
 static const Case cases[]={
 #include "conformance-cases.inc"
 };
+static const Case radeon_cases[]={
+    {"cf-radeon-pn",RAD_PN,0,0,"PN triangle silhouette","Antiochus", 1},
+    {"cf-radeon-dot3",RAD_DOT3,0,0,"Two-stage DOT3","Antiochus", 2},
+    {"cf-radeon-cube-toon",RAD_CUBE,0,0,"Directional toon cube","Antiochus", 1},
+    {"cf-radeon-volume",RAD_VOLUME,0,0,"Volume slices","Antiochus", 1},
+    {"cf-radeon-volume-mip",RAD_MIP,0,0,"Volume levels and slices","Antiochus", 1},
+    {"cf-radeon-aniso",RAD_ANISO,0,0,"Directional minification","Antiochus", 2},
+    {"cf-radeon-edge-linear",RAD_EDGE,0,0,"Bilinear edge clamp","Antiochus", 2},
+    {"cf-radeon-fbo-mip",RAD_FBO_MIP,0,0,"Sample a rendered mip chain","Antiochus", 0},
+    {"cf-radeon-dot3-rgb", RAD_DOT3_SINGLE,GL_DOT3_RGB, 0,"Single-stage DOT3 RGB","Antiochus", 2},
+    {"cf-radeon-dot3-rgba",RAD_DOT3_SINGLE,GL_DOT3_RGBA,0,"Single-stage DOT3 RGBA","Antiochus", 2},
+};
+static unsigned radeon_first(void);
 static const size_t count=sizeof cases/sizeof *cases;
 static const char *version(const Case *c) {
+    if(c->kind>=RAD_PN) return "radeon-1";
     if(!strcmp(c->suite,"Antiochus")) return "cf-1";
     return !strcmp(c->suite,"mesa-demos") ? "8.4.0" : "62ef6b0db";
 }
@@ -44,6 +59,7 @@ typedef struct {
     CGLPixelFormatObj pf;
     CGLPBufferObj pb;
     GLuint fb, target, copy;
+    int window_owned;
     GLint read_x, read_y;
     void (*bind_fb)(GLenum,GLuint);
     unsigned char surface[BYTES];
@@ -93,20 +109,28 @@ static int drawable(Drawable *d,int software,enum Kind kind) {
         pf[end+1]=kind==STENCIL?8:24;
     }
     CGLError err;
-    ant_text("step","CGLChoosePixelFormat");
-    err=CGLChoosePixelFormat(pf,&d->pf,&n);
-    ant_number("cgl_error",err);
-    if(err==kCGLBadPixelFormat) return reason("Requested CGL pixel format unavailable",UNSUPPORTED);
-    if(err) return reason("CGLChoosePixelFormat failed",FAIL);
-    if(!d->pf || !n) return reason("Requested CGL pixel format unavailable",UNSUPPORTED);
-    CGL(CGLCreateContext(d->pf,NULL,&d->ctx));
+    if(kind>=RAD_PN && !software) {
+        int rc=ant_view_gl(0,&d->ctx,&d->pf);
+        d->window_owned=1;
+        if(rc<0) return reason("Accelerated window format unavailable",UNSUPPORTED);
+        if(!rc) return reason("Window context creation failed",FAIL);
+        ant_text("drawable","accelerated guest window");
+    } else {
+        ant_text("step","CGLChoosePixelFormat");
+        err=CGLChoosePixelFormat(pf,&d->pf,&n);
+        ant_number("cgl_error",err);
+        if(err==kCGLBadPixelFormat) return reason("Requested CGL pixel format unavailable",UNSUPPORTED);
+        if(err) return reason("CGLChoosePixelFormat failed",FAIL);
+        if(!d->pf || !n) return reason("Requested CGL pixel format unavailable",UNSUPPORTED);
+        CGL(CGLCreateContext(d->pf,NULL,&d->ctx));
+    }
     CGL(CGLGetVirtualScreen(d->ctx,&screen));
     for(i=0;i<sizeof attrs/sizeof *attrs;++i) {
         CGL(CGLDescribePixelFormat(d->pf,screen,attrs[i],&value));
         ant_number(keys[i],value);
     }
     if(software) { CGL(CGLSetOffScreen(d->ctx,W,H,4*W,d->surface)); }
-    else {
+    else if(!d->window_owned) {
         CGL(CGLCreatePBuffer(W,H,GL_TEXTURE_2D,GL_RGBA,0,&d->pb));
         CGL(CGLSetPBuffer(d->ctx,d->pb,0,0,screen));
     }
@@ -116,6 +140,7 @@ static int drawable(Drawable *d,int software,enum Kind kind) {
 static int release_drawable(Drawable *d) {
     int ok=1;
 #define RELEASE(call) do { CGLError err; ant_text("step",#call); err=(call); ant_number("cgl_error",err); if(err) ok=0; } while(0)
+    if(d->window_owned) return 1; /* fork-view releases its own context and format. */
     if(d->ctx) { RELEASE(CGLSetCurrentContext(NULL)); RELEASE(CGLDestroyContext(d->ctx)); }
     if(d->pb) RELEASE(CGLDestroyPBuffer(d->pb));
     if(d->pf) RELEASE(CGLDestroyPixelFormat(d->pf));
@@ -158,7 +183,7 @@ static void pattern(int clears,GLenum format) {
     }
     if(clears) STEP(glDisable(GL_SCISSOR_TEST));
 }
-enum { FB=0x8D40, COLOR0=0x8CE0, COMPLETE=0x8CD5, FORMAT_UNSUPPORTED=0x8CDD };
+enum { FB=0x8D40, FB_BINDING=0x8CA6, COLOR0=0x8CE0, COMPLETE=0x8CD5, FORMAT_UNSUPPORTED=0x8CDD };
 /* The source FBO is current on entry. Always leave the original drawable current. */
 static void consume_fbo(Drawable *d,const Case *c,GLubyte *out) {
     if(c->kind==COPY) {
@@ -451,6 +476,8 @@ static void clip_case(void) {
     for(i=0;i<4;++i) { STEP(glClipPlane(GL_CLIP_PLANE0+i,plane[i])); STEP(glEnable(GL_CLIP_PLANE0+i)); }
     rect(0,0,W,H);
 }
+#include "radeon-cases.inc"
+
 static int render(Drawable *d,const Case *c,int sw,GLubyte *out) {
     const GLubyte *renderer=NULL,*v=NULL,*extensions=NULL;
     int captured=0,rc=OK;
@@ -474,6 +501,7 @@ static int render(Drawable *d,const Case *c,int sw,GLubyte *out) {
                 return reason("Required drawable channel precision unavailable",UNSUPPORTED);
         }
     }
+    if(d->window_owned) { STEP(glDrawBuffer(GL_BACK)); STEP(glReadBuffer(GL_BACK)); }
     STEP(glViewport(0,0,W,H)); STEP(glDisable(GL_DITHER));
     STEP(glMatrixMode(GL_PROJECTION)); STEP(glLoadIdentity()); STEP(glOrtho(0,W,0,H,-1,1));
     STEP(glMatrixMode(GL_MODELVIEW)); STEP(glLoadIdentity());
@@ -484,6 +512,19 @@ static int render(Drawable *d,const Case *c,int sw,GLubyte *out) {
         if(sw) pattern(0,c->a);
         else { rc=framebuffer(d,c,(const char *)extensions,out); captured=1; }
         break;
+    case RAD_PN: rc=radeon_pn((const char *)extensions,sw); break;
+    case RAD_DOT3: case RAD_CUBE: case RAD_DOT3_SINGLE: {
+        int major=0,minor=0;
+        int core13=v && sscanf((const char *)v,"%d.%d",&major,&minor)==2 && (major>1 || (major==1 && minor>=3));
+        if(c->kind==RAD_DOT3_SINGLE) rc=radeon_dot3_single((const char *)extensions,sw,core13,c->a);
+        else if(c->kind==RAD_DOT3) rc=radeon_dot3((const char *)extensions,sw,core13);
+        else rc=radeon_cube((const char *)extensions,sw,core13);
+        break;
+    }
+    case RAD_VOLUME: case RAD_MIP: radeon_volume(c->kind==RAD_MIP); break;
+    case RAD_FBO_MIP: rc=radeon_fbo_mip((const char *)extensions,sw); break;
+    case RAD_EDGE: wrap_case(GL_CLAMP_TO_EDGE,1); break;
+    case RAD_ANISO: rc=radeon_aniso((const char *)extensions,sw); break;
     case LOGIC:
         STEP(glColor4ub(0x53,0x96,0xe1,0x35)); rect(0,0,W,H);
         STEP(glEnable(GL_COLOR_LOGIC_OP)); STEP(glLogicOp(c->a));
@@ -522,6 +563,13 @@ static int render(Drawable *d,const Case *c,int sw,GLubyte *out) {
         break;
     }
     if(rc==OK && !captured) STEP(glReadPixels(0,0,W,H,GL_RGBA,GL_UNSIGNED_BYTE,out));
+    if(rc==OK && !broken && d->window_owned) ant_view_present();
+    if(rc==OK && !broken && c->kind==RAD_ANISO) {
+        unsigned x,y,changed=0;
+        for(y=0;y<H;++y) for(x=0;x<W/2;++x)
+            if(out[4*(y*W+x)+1]!=out[4*(y*W+x+W/2)+1]) ++changed;
+        ant_number("anisotropy_green_changed_pairs",changed);
+    }
     return broken?reason("OpenGL step failed; see gl_error",FAIL):rc;
 }
 static int save(const char *dir,const char *name,const GLubyte *buf) {
@@ -537,10 +585,12 @@ static void report_pixel(const char *key,const GLubyte *p) {
 }
 static int compare(const Case *c,const char *dir,const GLubyte *a,const GLubyte *b,const char *difference) {
     unsigned p,k,bad=0,maximum=0; GLubyte diff[BYTES];
+    unsigned quality_max=0;
     for(p=0;p<W*H;++p) {
         unsigned largest=0;
         for(k=0;k<4;++k) {
             unsigned v=abs((int)a[4*p+k]-b[4*p+k]);
+            if(c->kind==RAD_ANISO && k==1 && p>=W*H/2) { if(v>quality_max) quality_max=v; continue; }
             if(v>largest) largest=v;
         }
         memset(diff+4*p,largest,3); diff[4*p+3]=255;
@@ -553,6 +603,7 @@ static int compare(const Case *c,const char *dir,const GLubyte *a,const GLubyte 
             ++bad;
         }
     }
+    if(c->kind==RAD_ANISO) ant_number("quality_green_max_delta",quality_max);
     ant_number("bad_pixels",bad); ant_number("max_channel_error",maximum);
     if(!ant_image(dir,difference,diff,W,H)) return reason("Difference write failed",FAIL);
     return bad?reason("Pixel mismatch",FAIL):OK;
@@ -620,6 +671,28 @@ static int execute(const Case *c,const char *dir) {
                     return reason("Software RGBW oracle failed its control",FAIL);
             }
         }
+        if(!side && c->kind==RAD_DOT3_SINGLE) {
+            int p,k;
+            for(p=0;p<W*H;++p) {
+                int value=p%W<10?129:p%W<22?0:255;
+                for(k=0;k<4;++k) {
+                    int expected=k==3 && c->a==GL_DOT3_RGB?64:value;
+                    if(abs((int)ref[p*4+k]-expected)>(int)c->tolerance)
+                        return reason("Software DOT3 disagrees with the analytic RGBA bands",FAIL);
+                }
+            }
+        }
+        if(!side && c->kind==RAD_FBO_MIP) {
+            const GLubyte expected[2][4]={{0,255,0,255},{255,0,255,255}};
+            int p;
+            for(p=0;p<W*H;++p) if(memcmp(ref+4*p,expected[p%W>=W/2],4))
+                return reason("Software rendered mip chain disagrees with the analytic colours",FAIL);
+        }
+        if(!side && c->kind>=RAD_PN) {
+            size_t p;
+            for(p=1;p<W*H && !memcmp(ref,ref+4*p,4);++p) {}
+            if(p==W*H) return reason("Radeon software control produced a uniform image",FAIL);
+        }
         if(!side && c->kind==FOG) {
             int first=ref[4*(16*W+4)],last=ref[4*(16*W+28)];
             ant_number("fog_red_span",first-last);
@@ -637,10 +710,13 @@ int ant_cf_run(const char *id,const char *dir) {
     size_t i; int rc;
     uint64_t start,end;
     mach_timebase_info_data_t tb;
-    for(i=0;i<count;++i) if(!strcmp(id,cases[i].id)) break;
-    if(i==count) { reason("Unknown conformance id",FAIL); ant_text("status","fail"); return 64; }
-    const Case *c=cases+i;
-    start=mach_absolute_time(); marker("begin",(unsigned)i+1,id,start);
+    const Case *c=NULL;
+    unsigned ordinal=0;
+    for(i=0;i<count;++i) if(!strcmp(id,cases[i].id)) { c=cases+i; ordinal=(unsigned)i+1; break; }
+    if(!c) for(i=0;i<sizeof radeon_cases/sizeof *radeon_cases;++i)
+        if(!strcmp(id,radeon_cases[i].id)) { c=radeon_cases+i; ordinal=radeon_first()+(unsigned)i; break; }
+    if(!c) { reason("Unknown conformance id",FAIL); ant_text("status","fail"); return 64; }
+    start=mach_absolute_time(); marker("begin",ordinal,id,start);
     ant_text("cf_protocol","2"); ant_text("suite",c->suite); ant_text("source_test",c->source);
     ant_text("source_version",version(c)); ant_number("tolerance_rgba8",c->tolerance);
     ant_number("width",W); ant_number("height",H);
@@ -652,8 +728,19 @@ int ant_cf_run(const char *id,const char *dir) {
     end=mach_absolute_time(); mach_timebase_info(&tb);
     ant_number("seconds",(end-start)*(double)tb.numer/tb.denom*1e-9);
     ant_text("status",rc==OK?"pass":rc==UNSUPPORTED?"unsupported":"fail");
-    marker("end",(unsigned)i+1,id,end);
+    marker("end",ordinal,id,end);
     return ferror(stdout)?2:rc==FAIL?1:0;
 }
 
 #include "shader-fork.inc"
+
+/* Keep published conformance and shader case numbers stable. */
+static unsigned radeon_first(void) { return (unsigned)(count+sizeof sr_cases/sizeof *sr_cases+1); }
+int ant_radeon_list(void) {
+    unsigned i;
+    for(i=0;i<sizeof radeon_cases/sizeof *radeon_cases;++i) {
+        const Case *c=radeon_cases+i;
+        printf("%u\t%s\t%s\t%s\t%s\n",radeon_first()+i,c->id,c->suite,version(c),c->source);
+    }
+    return ferror(stdout)?2:0;
+}

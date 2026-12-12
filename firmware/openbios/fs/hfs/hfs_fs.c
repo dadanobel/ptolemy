@@ -220,6 +220,20 @@ dir_fs( file_desc_t *fd )
 /*	Standard package methods						*/
 /************************************************************************/
 
+/* Ptolemy (b6-c265): the volume and the descriptor open made go away with the file, or with a failed open, as in the
+ * HFS+ package (fs/hfsplus). Left mounted, every file opened from a CD cost a volume and its caches: Apple Hardware Test
+ * ran out of malloc memory at its 21st TCM, and "Somebody wrote into location ZERO!!" followed. */
+static void
+hfs_files_unmount( hfs_info_t *mi )
+{
+	int fd = mi->vol->os_fd;
+
+	hfs_umount(mi->vol);
+	close_io(fd);
+	mi->vol = NULL;
+}
+#define HFS_OPEN_FAIL() do { hfs_files_unmount(mi); RET( 0 ); } while (0)
+
 /* ( -- success? ) */
 static void
 hfs_files_open( hfs_info_t *mi )
@@ -238,6 +252,7 @@ hfs_files_open( hfs_info_t *mi )
 
 	mi->vol = hfs_mount(fd, 0);
 	if (!mi->vol) {
+		close_io(fd);
 		RET( 0 );
 	}
 
@@ -257,7 +272,7 @@ hfs_files_open( hfs_info_t *mi )
 	mi->common = malloc(sizeof(hfscommon));
 	if (!mi->common) {
 		free(path);
-		RET( 0 );
+		HFS_OPEN_FAIL();
 	}
 
 	if (strcmp(path, "\\") == 0) {
@@ -288,7 +303,7 @@ hfs_files_open( hfs_info_t *mi )
 		if( hfs_chdir(mi->vol, buf) ) {
 			free(mi->common);
 			free(path);
-			RET( 0 );
+			HFS_OPEN_FAIL();
 		}
 	}
 
@@ -306,7 +321,7 @@ hfs_files_open( hfs_info_t *mi )
 		if( !(dir=hfs_opendir(mi->vol, buf)) ) {
 			free(mi->common);
 			free(path);
-			RET( 0 );
+			HFS_OPEN_FAIL();
 		}
 		hfs_setcwd( mi->vol, oldid );
 
@@ -330,7 +345,7 @@ hfs_files_open( hfs_info_t *mi )
 		if (mi->common->file == NULL) {
 			free(mi->common);
 			free(path);
-			RET( 0 );
+			HFS_OPEN_FAIL();
 		}
 		mi->common->type = FILE;
 		free(path);
@@ -352,6 +367,7 @@ hfs_files_close( hfs_info_t *mi )
 	else if (common->type == DIR)
 		hfs_closedir( common->dir );
 	free(common);
+	hfs_files_unmount(mi);
 }
 
 /* ( buf len -- actlen ) */

@@ -3,6 +3,7 @@
  * devices) runs on its own thread. The frame is drawn by Metal straight from VRAM (no CPU copy): a fragment
  * shader decodes the VBE mode (8 bpp via DAC palette, 15/16/24/32 bpp, either byte order). */
 #import "guest_window_macos.h"
+#import "../guest/agent/about.h" /* About Ptolemy, with its puzzle; shared with the launcher and Ptolemy Tools */
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
 #include "stand_window.h"
@@ -17,7 +18,10 @@
 #include <sys/un.h>
 #include <errno.h>
 #include <arpa/inet.h>
+#include <mach-o/getsect.h>
+#include <mach-o/ldsyms.h>
 #import <Carbon/Carbon.h>
+#include <CommonCrypto/CommonDigest.h>
 
 static NSString *const shader =
         @"#include <metal_stdlib>\n"
@@ -52,12 +56,17 @@ static NSString *const shader =
          "    }\n"
          "    return float4(c / 255.0, 1);\n"
          "}\n"
-         "fragment float4 fs(V in [[stage_in]], constant P &p [[buffer(0)]], device const uchar *m [[buffer(1)]],\n"
-         "        constant uchar4 *pal [[buffer(2)]], device const uint *cur [[buffer(3)]],\n"
-         "        constant uint *gam [[buffer(4)]]) {\n"
-         "    float2 g = (in.pos.xy - p.offset) / p.scale;\n"
-         "    if (g.x < 0 || g.y < 0 || g.x >= float(p.w) || g.y >= float(p.h)) return float4(0, 0, 0, 1);\n"
-         "    uint x = uint(g.x), a = p.start + uint(g.y) * p.line;\n"
+         /* Shown at a scale that is not a whole number, a frame taken pixel by pixel draws some guest columns and rows
+ * one output pixel wider than the rest (text and line art look combed, the owner's Terminus screenshot, 5.12). Each
+ * output pixel takes the texels under its footprint by area: at whole scales exactly the pixel as before, otherwise a
+ * mix only at the pixel that straddles a texel edge. k: the texel under the footprint's far edge; w: its share. */
+         "float2 share(float2 g, float2 scale, thread float2 &k) {\n"
+         "    float2 r = 0.5 / scale, b = g + r;\n"
+         "    k = floor(b);\n"
+         "    return clamp((b - k) / (2.0 * r), 0.0, 1.0);\n"
+         "}\n"
+         "float3 texel(constant P &p, device const uchar *m, constant uchar4 *pal, uint x, uint y) {\n"
+         "    uint a = p.start + y * p.line;\n"
          "    float3 c;\n"
          "    if (p.bpp == 32) {\n"
          "        a += x * 4;\n"
@@ -74,6 +83,17 @@ static NSString *const shader =
          "        uchar4 q = pal[m[a + x]];\n"
          "        c = float3(q.x, q.y, q.z);\n"
          "    }\n"
+         "    return c;\n"
+         "}\n"
+         "fragment float4 fs(V in [[stage_in]], constant P &p [[buffer(0)]], device const uchar *m [[buffer(1)]],\n"
+         "        constant uchar4 *pal [[buffer(2)]], device const uint *cur [[buffer(3)]],\n"
+         "        constant uint *gam [[buffer(4)]]) {\n"
+         "    float2 g = (in.pos.xy - p.offset) / p.scale, k;\n"
+         "    if (g.x < 0 || g.y < 0 || g.x >= float(p.w) || g.y >= float(p.h)) return float4(0, 0, 0, 1);\n"
+         "    float2 w = share(g, p.scale, k);\n"
+         "    uint2 hi = uint2(min(k, float2(p.w - 1, p.h - 1))), lo = uint2(max(k - 1.0, 0.0));\n"
+         "    float3 c = mix(mix(texel(p, m, pal, lo.x, lo.y), texel(p, m, pal, hi.x, lo.y), w.x),\n"
+         "            mix(texel(p, m, pal, lo.x, hi.y), texel(p, m, pal, hi.x, hi.y), w.x), w.y);\n"
          "    return finish(hwcursor(c, g, p, cur), p, gam);\n"
          "}\n"
          /* A native GPU frame of Ptolemy's own Radeon frontend (PtRadeonFrame.metal_texture). Its RGBA8 channels hold the
@@ -81,9 +101,11 @@ static NSString *const shader =
          "fragment float4 fst(V in [[stage_in]], constant P &p [[buffer(0)]],\n"
          "        texture2d<float, access::read> t [[texture(0)]], device const uint *cur [[buffer(3)]],\n"
          "        constant uint *gam [[buffer(4)]]) {\n"
-         "    float2 g = (in.pos.xy - p.offset) / p.scale;\n"
+         "    float2 g = (in.pos.xy - p.offset) / p.scale, k;\n"
          "    if (g.x < 0 || g.y < 0 || g.x >= float(p.w) || g.y >= float(p.h)) return float4(0, 0, 0, 1);\n"
-         "    float4 q = t.read(uint2(g));\n"
+         "    float2 w = share(g, p.scale, k);\n"
+         "    uint2 hi = uint2(min(k, float2(p.w - 1, p.h - 1))), lo = uint2(max(k - 1.0, 0.0));\n"
+         "    float4 q = mix(mix(t.read(lo), t.read(uint2(hi.x, lo.y)), w.x), mix(t.read(uint2(lo.x, hi.y)), t.read(hi), w.x), w.y);\n"
          "    return finish(hwcursor((p.be ? float3(q.g, q.r, q.a) : float3(q.r, q.g, q.b)) * 255.0, g, p,\n"
          "            cur), p, gam);\n"
          "}\n"
@@ -203,7 +225,8 @@ static int agent_request_cancel(NSString *sock, uint32_t op, NSData *body, unsig
         close(s);
         return -1;
     }
-    /* A file transfer (op 2) runs as long as Tiger keeps taking chunks: the agent ends it otherwise, so no reply deadline here. */
+    /* A file transfer (op 2) runs as long as the guest keeps taking chunks: the agent ends it otherwise, so no reply
+     * deadline here. */
     struct timeval tv = {.tv_sec = op == 2 ? 0 : seconds + 15};
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
@@ -226,8 +249,8 @@ static int agent_request_cancel(NSString *sock, uint32_t op, NSData *body, unsig
 static int agent_request(NSString *sock, uint32_t op, NSData *body, unsigned seconds, NSString **output) {
     return agent_request_cancel(sock, op, body, seconds, output, nil);
 }
-/* Right after the window comes back the agent may not have polled yet ("Tiger agent is off or not polling"), or another
- * short command holds it; try again for 3 s. */
+/* Right after the window comes back the agent may not have polled yet ("Ptolemy Tools in the guest are off or not
+ * polling"), or another short command holds it; try again for 3 s. */
 static int agent_request_soon(NSString *sock, uint32_t op, NSData *body, unsigned seconds, NSString **output) {
     int rc = -1;
     for (int k = 0; k < 12; k++) {
@@ -253,7 +276,7 @@ static NSData *argv_body(NSArray<NSString *> *argv) {
     }
     return body;
 }
-/* A dropped file goes to ~/Desktop in Tiger as it is, a folder as one NAME.tar file that is not unpacked.
+/* A dropped file goes to the guest's desktop as it is, a folder as one NAME.tar file that is not unpacked.
  * Protocol-2 transfer: checked 64 KiB chunks, SHA-256 on both sides, published only when complete
  * and never over an existing file ("name 2.ext"). The folder's tar is a host temp file, not memory.
  * Returns 0 once Tiger published the file; *out holds the agent's answer. */
@@ -316,9 +339,13 @@ static int drop_to_guest(NSString *sock, NSURL *url, PTAgentCancellation *operat
 @property(atomic) unsigned scaling; /* 0 fit, 1 integer, 2 stretch */
 @property(atomic) BOOL upscale; /* View > MetalFX Upscaling (PT_UPSCALE=1 at the start) */
 @property(nonatomic) BOOL stopped;
-@property(nonatomic) BOOL asked; /* Tiger accepted Restart/Shut Down and has not stopped yet */
-@property(nonatomic) NSMutableArray<NSURL *> *sendQueue; /* files still to copy into Tiger while the copy sheet is up */
+@property(nonatomic) BOOL asked; /* the guest accepted Restart/Shut Down and has not stopped yet */
+@property(nonatomic) NSMutableArray<NSURL *> *sendQueue; /* files still to send while the copy sheet is up */
 - (void)syncInputSource;
+/* Once a start, when the agent is up: a guest older than the last update of its version (combos above) is offered it in
+ * a Finder dialog - Download, Later, or Do Not Ask Again (PT_UPDATE_OFFER=0: never). */
+- (void)offerSystemUpdate;
+- (void)useSRGBProfile;
 @property(nonatomic, weak) PTGuestWindow *window;
 @end
 @implementation PTStandActions
@@ -330,10 +357,10 @@ static int drop_to_guest(NSString *sock, NSURL *url, PTAgentCancellation *operat
     pt_input_send(config->input, &release); /* no held keys across; wakes the CPU */
     [self.window setGuestPaused:pause];
 }
-/* Restart, Shut Down, closing the window and Quit ask Tiger through Ptolemy Tools, as its Apple menu does
- * (applications may ask to save or cancel), and the machine stops when Tiger turns it off or resets it. An immediate
- * stop is a pulled plug (Halo lost a 4 KiB block it had just written). Force Restart and Force Shut Down (Option in
- * the Machine menu) stop at once; they are offered when Tiger cannot be asked. */
+/* Restart, Shut Down, closing the window and Quit ask the guest through Ptolemy Tools, as its own menu does
+ * (applications may ask to save or cancel), and the machine stops when the guest turns it off or resets it. An
+ * immediate stop is a pulled plug (Halo lost a 4 KiB block it had just written). Force Restart and Force Shut Down
+ * (Option in the Machine menu) stop at once; they are offered when the guest cannot be asked. */
 - (void)forceStopGuest:(BOOL)restart {
     if (self.stopped)
         return;
@@ -360,14 +387,19 @@ static int drop_to_guest(NSString *sock, NSURL *url, PTAgentCancellation *operat
         return;
     }
     if (atomic_load(config->pause))
-        [self pauseGuest:NO]; /* a paused Tiger cannot answer */
+        [self pauseGuest:NO]; /* a paused guest cannot answer */
     self.asked = YES;
     [self.window setGuestActivity:restart ? @"Restarting…" : @"Shutting Down…"];
     NSString *path = @(config->agent_socket), *verb = restart ? @"restart" : @"shut down";
     /* Measured: Tiger restarted in 4 s and shut down in 5 s this way, with the Ptolemy Agent running; files written just
      * before were intact after both, while an immediate stop lost 2 of 73. */
+    /* Mac OS X 10.2's System Events has no shut down or restart (NSReceiversCantHandleCommandScriptError, u540) and, once
+     * started, does not quit for the log out (u542): before 10.3 (sysv 0x1030) the Finder is asked, and System Events is
+     * named only in a script compiled when it runs (compiling a "tell" may start the application). */
     NSData *body = argv_body(@[
-        @"/usr/bin/osascript", @"-e", [@"tell application \"System Events\" to " stringByAppendingString:verb]
+        @"/usr/bin/osascript", @"-e", @"if (system attribute \"sysv\") < 4144 then", @"-e",
+        [@"tell application \"Finder\" to " stringByAppendingString:verb], @"-e", @"else", @"-e",
+        [NSString stringWithFormat:@"run script \"tell application \\\"System Events\\\" to %@\"", verb], @"-e", @"end if"
     ]);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSString *out = nil;
@@ -378,7 +410,8 @@ static int drop_to_guest(NSString *sock, NSURL *url, PTAgentCancellation *operat
             NSLog(@"Asked Tiger to %@: rc=%d %@", verb, rc, text);
             if (self.stopped)
                 return;
-            /* A refusal by the host end means nothing reached Tiger; a timeout or a lost reply may mean it is on its way down. */
+            /* A refusal by the host end means nothing reached the guest; a timeout or a lost reply may mean it is on
+             * its way down. */
             BOOL refused = rc < 0 && (!out || [out containsString:@"not polling"] ||
                                       [out containsString:@"another command"] || [out containsString:@"invalid"]);
             if (rc > 0 || refused) {
@@ -413,8 +446,80 @@ static int drop_to_guest(NSString *sock, NSURL *url, PTAgentCancellation *operat
                   else if (self.asked) {
                       self.asked = NO;
                       [self.window setGuestActivity:nil];
-                  } /* the next request asks Tiger again */
+                  } /* the next request asks the guest again */
               }];
+}
+- (NSMenu *)applicationDockMenu:(NSApplication *)sender {
+    (void)sender;
+    return self.stopped ? nil : [self.window dockMenu];
+}
+/* View > Take Screenshot: the frame as the guest draws it - its own size, with the cursor and gamma as shown - as a PNG
+ * on the Desktop. The CPU thread writes it (shot() in firmware.c) at its next service: not while paused. */
+static NSString *PTSaveScreenshot(NSString *ppm) {
+    NSData *data = [NSData dataWithContentsOfFile:ppm];
+    char head[64] = {0};
+    unsigned w = 0, h = 0, max = 0;
+    int at = 0;
+    if (data)
+        memcpy(head, data.bytes, MIN(data.length, sizeof head - 1));
+    if (sscanf(head, "P6 %u %u %u%n", &w, &h, &max, &at) != 3 || max != 255 || !w || !h || w > 8192 || h > 8192 ||
+        data.length < (NSUInteger)at + 1 + (NSUInteger)w * h * 3)
+        return nil;
+    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
+                                                                    pixelsWide:w
+                                                                    pixelsHigh:h
+                                                                 bitsPerSample:8
+                                                               samplesPerPixel:3
+                                                                      hasAlpha:NO
+                                                                      isPlanar:NO
+                                                                colorSpaceName:NSDeviceRGBColorSpace
+                                                                   bytesPerRow:w * 3
+                                                                  bitsPerPixel:24];
+    memcpy(rep.bitmapData, (const uint8_t *)data.bytes + at + 1, (size_t)w * h * 3);
+    rep = [rep bitmapImageRepByRetaggingWithColorSpace:NSColorSpace.sRGBColorSpace];
+    NSDateFormatter *f = [NSDateFormatter new];
+    f.dateFormat = @"yyyy-MM-dd 'at' HH.mm.ss";
+    NSURL *desk = [NSFileManager.defaultManager URLsForDirectory:NSDesktopDirectory inDomains:NSUserDomainMask].firstObject;
+    NSURL *to = [desk URLByAppendingPathComponent:[NSString stringWithFormat:@"Ptolemy %@ %@.png", PTGuestName(),
+                                                                         [f stringFromDate:NSDate.date]]];
+    return [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToURL:to atomically:YES]
+                   ? to.lastPathComponent
+                   : nil;
+}
+/* View > Take Screenshot: asks the CPU thread for the frame (written at its next service, into a private folder), then
+ * saves it as a PNG on the Desktop (PTSaveScreenshot). One at a time; gives up after 3 s. */
+- (void)takeScreenshot {
+    PtShotRequest *rq = config && !self.stopped ? config->shot : NULL;
+    if (!rq)
+        return;
+    NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"ptolemy-shot-%d", getpid()]];
+    [NSFileManager.defaultManager removeItemAtPath:dir error:nil];
+    [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    char *d = strdup(dir.fileSystemRepresentation), *none = NULL;
+    if (!d || !atomic_compare_exchange_strong(&rq->want, &none, d)) { /* one at a time */
+        free(d);
+        return;
+    }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        BOOL done = NO;
+        for (int i = 0; i < 150 && !(done = atomic_load(&rq->done) == d); i++)
+            usleep(20000);
+        char *mine = d;
+        if (!done && !atomic_compare_exchange_strong(&rq->want, &mine, NULL)) /* taken meanwhile: it finishes */
+            while (!(done = atomic_load(&rq->done) == d))
+                usleep(20000);
+        if (done)
+            atomic_store(&rq->done, NULL);
+        free(d);
+        NSString *saved = done ? PTSaveScreenshot([dir stringByAppendingPathComponent:@"shot-0000.ppm"]) : nil;
+        [NSFileManager.defaultManager removeItemAtPath:dir error:nil];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!self.stopped)
+                [self.window showHint:saved ? [@"Screenshot on the Desktop: " stringByAppendingString:saved]
+                                      : done ? @"No picture to save yet"
+                                             : @"Paused: resume the machine to take a screenshot"];
+        });
+    });
 }
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)app {
     (void)app;
@@ -536,37 +641,141 @@ static uint64_t clip_gen;
     });
 }
 /* An .iso/.cdr/.toast becomes the CD/DVD, any other disk image or a .zip a read-only USB disk (media_change in
- * firmware.c, which runs hdiutil): off the main thread, and a refusal is shown in the window. */
+ * firmware.c, which runs hdiutil where the image needs it): off the main thread, and a refusal is shown in the
+ * window. The image is never written. */
+- (void)insertMediaImage:(NSString *)path {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        int e = config->media(path.fileSystemRepresentation, 0);
+        if (!e) /* Media > Recent Disk Images: newest first, eight */
+            dispatch_async(dispatch_get_main_queue(), ^{
+                NSMutableArray<NSString *> *recent = [PTRecentImages() mutableCopy];
+                [recent removeObject:path];
+                [recent insertObject:path atIndex:0];
+                PTSetRecentImages([recent subarrayWithRange:NSMakeRange(0, MIN(recent.count, 8u))]);
+            });
+        if (e == EPERM)
+            [self tellDiscInUse];
+        else if (e)
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (self.stopped)
+                    return;
+                NSAlert *a = [NSAlert new];
+                a.messageText = [NSString stringWithFormat:@"%@ could not use this image", PTGuestName()];
+                a.informativeText = [NSString stringWithFormat:@"%@: %s.", path.lastPathComponent, strerror(e)];
+                [a beginSheetModalForWindow:self.window.window completionHandler:nil];
+            });
+    });
+}
+/* Media > Insert Disk Image: the open panel; the image chosen goes to insertMediaImage. */
 - (void)chooseMediaImage {
     if (!config->media || self.stopped)
         return;
     NSOpenPanel *panel = [NSOpenPanel openPanel];
     panel.prompt = @"Insert";
     panel.message = [NSString
-            stringWithFormat:@"Choose a disk image (.dmg, .iso, .cdr, .img, .sparseimage) or a .zip archive to give to %@.", PTGuestName()];
+            stringWithFormat:@"Choose a disk image (.dmg, .img, .iso, .toast, .cdr, .sparseimage) or a .zip archive to give to %@.", PTGuestName()];
     [panel beginSheetModalForWindow:self.window.window
                   completionHandler:^(NSModalResponse response) {
-                      if (response != NSModalResponseOK || !panel.URL)
-                          return;
-                      NSString *path = panel.URL.path;
-                      dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                          int e = config->media(path.fileSystemRepresentation, 0);
-                          if (e == EPERM)
-                              [self tellDiscInUse];
-                          else if (e)
-                              dispatch_async(dispatch_get_main_queue(), ^{
-                                  if (self.stopped)
-                                      return;
-                                  NSAlert *a = [NSAlert new];
-                                  a.messageText = [NSString stringWithFormat:@"%@ could not use this image", PTGuestName()];
-                                  a.informativeText =
-                                          [NSString stringWithFormat:@"%@: %s.", path.lastPathComponent, strerror(e)];
-                                  [a beginSheetModalForWindow:self.window.window completionHandler:nil];
-                              });
-                      });
+                      if (response == NSModalResponseOK && panel.URL)
+                          [self insertMediaImage:panel.URL.path];
                   }];
 }
-- (void)tellDiscInUse { /* EPERM from media_change: Tiger has the disc in the CD/DVD drive mounted */
+/* Experimental: a whole external disk of the Mac as the guest's read-only disk (media_change in firmware.c unmounts
+ * it here and has it opened for reading; macOS asks for an administrator's password). The list is diskutil's. */
+- (void)chooseExternalDisk {
+    if (!config->media || self.stopped)
+        return;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSTask *list = [NSTask new];
+        NSPipe *out = [NSPipe pipe];
+        list.executableURL = [NSURL fileURLWithPath:@"/usr/sbin/diskutil"];
+        list.arguments = @[ @"list", @"-plist", @"external", @"physical" ];
+        list.standardOutput = out;
+        NSData *data = [list launchAndReturnError:nil] ? [out.fileHandleForReading readDataToEndOfFile] : nil;
+        NSDictionary *plist = data.length ? [NSPropertyListSerialization propertyListWithData:data
+                                                                                      options:0
+                                                                                       format:nil
+                                                                                        error:nil]
+                                          : nil;
+        NSArray *disks = [plist isKindOfClass:NSDictionary.class] ? plist[@"AllDisksAndPartitions"] : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.stopped)
+                return;
+            NSAlert *a = [NSAlert new];
+            NSPopUpButton *choice = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 420, 26) pullsDown:NO];
+            NSMutableArray<NSString *> *devices = [NSMutableArray array];
+            for (NSDictionary *disk in [disks isKindOfClass:NSArray.class] ? disks : @[]) {
+                NSString *device = [disk isKindOfClass:NSDictionary.class] ? disk[@"DeviceIdentifier"] : nil;
+                if (![device isKindOfClass:NSString.class])
+                    continue;
+                NSMutableArray<NSString *> *volumes = [NSMutableArray array];
+                for (NSDictionary *part in [disk[@"Partitions"] isKindOfClass:NSArray.class] ? disk[@"Partitions"] : @[])
+                    if ([part isKindOfClass:NSDictionary.class] && [part[@"VolumeName"] isKindOfClass:NSString.class])
+                        [volumes addObject:part[@"VolumeName"]];
+                if ([disk[@"VolumeName"] isKindOfClass:NSString.class])
+                    [volumes addObject:disk[@"VolumeName"]];
+                [devices addObject:[@"/dev/" stringByAppendingString:device]];
+                [choice addItemWithTitle:[NSString
+                                                 stringWithFormat:@"%@ — %@ — %@", device,
+                                                                  [NSByteCountFormatter
+                                                                          stringFromByteCount:[disk[@"Size"] longLongValue]
+                                                                                   countStyle:NSByteCountFormatterCountStyleFile],
+                                                                  volumes.count ? [volumes componentsJoinedByString:@", "]
+                                                                                : @"no volumes this Mac can name"]];
+            }
+            a.messageText = devices.count ? @"Insert an External Disk (Experimental)" : @"No External Disk Found";
+            a.informativeText =
+                    devices.count
+                            ? [NSString stringWithFormat:@"The disk is unmounted from this Mac and given to %@ as a read-only "
+                                                          "disk: nothing is written to it. macOS asks for an administrator’s "
+                                                          "password to read the disk. Eject it with Media > Eject Disk Image; "
+                                                          "this Mac then mounts it again.",
+                                                         PTGuestName()]
+                            : @"Connect a USB or FireWire disk to this Mac and choose this command again.";
+            if (devices.count) {
+                a.accessoryView = choice;
+                [a addButtonWithTitle:@"Insert"];
+            }
+            [a addButtonWithTitle:@"Cancel"];
+            [a beginSheetModalForWindow:self.window.window
+                      completionHandler:^(NSModalResponse response) {
+                          if (devices.count && response == NSAlertFirstButtonReturn)
+                              [self insertMediaImage:devices[(NSUInteger)choice.indexOfSelectedItem]];
+                      }];
+        });
+    });
+}
+/* Files dropped on the window go to the guest's desktop (exchangeFiles). A lone disk image may be meant either way,
+ * so the window asks; without Ptolemy Tools in the guest there is nowhere to copy to, and it is inserted. */
+- (void)dropFiles:(NSArray<NSURL *> *)files {
+    NSArray<NSString *> *images = @[ @"dmg", @"img", @"iso", @"toast", @"cdr", @"sparseimage", @"sparsebundle" ];
+    if (files.count != 1 || !config->media || self.stopped || self.sendQueue ||
+        ![images containsObject:files[0].pathExtension.lowercaseString]) {
+        [self exchangeFiles:files];
+        return;
+    }
+    NSString *path = files[0].path;
+    if (!config->agent_socket) {
+        [self insertMediaImage:path];
+        return;
+    }
+    NSAlert *a = [NSAlert new];
+    a.messageText = [NSString stringWithFormat:@"Insert “%@” as a disk?", path.lastPathComponent];
+    a.informativeText = [NSString stringWithFormat:@"%@ gets it as a read-only disk, and the image is not changed. Or "
+                                                    "copy the file itself to %@’s desktop.",
+                                                   PTGuestName(), PTGuestName()];
+    [a addButtonWithTitle:@"Insert"];
+    [a addButtonWithTitle:@"Copy File"];
+    [a addButtonWithTitle:@"Cancel"];
+    [a beginSheetModalForWindow:self.window.window
+              completionHandler:^(NSModalResponse response) {
+                  if (response == NSAlertFirstButtonReturn)
+                      [self insertMediaImage:path];
+                  else if (response == NSAlertSecondButtonReturn)
+                      [self exchangeFiles:files];
+              }];
+}
+- (void)tellDiscInUse { /* EPERM from media_change: the guest has the disc in the CD/DVD drive mounted */
     dispatch_async(dispatch_get_main_queue(), ^{
         if (self.stopped)
             return;
@@ -576,7 +785,12 @@ static uint64_t clip_gen;
         [a beginSheetModalForWindow:self.window.window completionHandler:nil];
     });
 }
-/* Explains to the user what the web gateway (web_macos.m) does for Tiger's browsers. */
+- (void)about:(id)sender {
+    (void)sender;
+    const char *v = getenv("PT_PRODUCT_VERSION"); /* the launcher's version and build label */
+    [PTAboutView showPtolemy:v ? @(v) : @"(development build)"];
+}
+/* Explains to the user what the web gateway (web_macos.m) does for the guest's browsers. */
 - (void)aboutWeb:(id)sender {
     (void)sender;
     NSAlert *a = [NSAlert new];
@@ -604,8 +818,201 @@ static uint64_t clip_gen;
             NSLog(@"Eject: %s", strerror(e));
     });
 }
-/* Files go to Tiger one at a time behind a sheet: the current file, its progress and Stop. Files that fail are listed at
- * the end; a drop while the sheet is up joins the queue. */
+/* Owner 7.12: a Mac OS X behind its last update is offered Apple's combo update once a start. The guest asks (its Tools
+ * agent runs the dialog); on Download the image comes from Apple to this Mac (~/Library/Caches/Ptolemy/Updates, SHA-1 as
+ * Apple published it) and goes to the guest's desktop as Send Files does. "Do Not Ask Again" is kept per update. The
+ * download addresses: Apple's support pages DL645, HT2464, DL170, 106460. PT_UPDATE_OFFER=0: never. */
+typedef struct {
+    const char *major, *last, *url, *sha1;
+    int mb;
+} PtCombo;
+static const PtCombo combos[] = {
+        {"10.2", "10.2.8", "https://download.info.apple.com/Mac_OS_X/061-0807.20031003.AbT8b/2Z/MacOSXUpdateCombo10.2.8.dmg",
+         "f823736e3ab87f8152826491f4ac0126d7aacc82", 97},
+        {"10.3", "10.3.9", "https://download.info.apple.com/Mac_OS_X/061-1570.20050415.39CbC/MacOSXUpdateCombo10.3.9.dmg",
+         "f74f7e76e7a04ec623046934980edbba8c4798c4", 113},
+        {"10.4", "10.4.11", "https://download.info.apple.com/Mac_OS_X/061-3461.20071114.8Uy45/MacOSXUpdCombo10.4.11PPC.dmg",
+         "3d403bfa769424c61a3cfac173f8527658f9d4af", 181},
+        /* ponytail: Apple published no SHA-1 for this one (its package is signed); HTTPS from Apple's CDN only */
+        {"10.5", "10.5.8",
+         "https://updates.cdn-apple.com/2019/cert/041-85213-20191017-1c7ca848-489c-4562-9a6a-2cfe4e04ccb0/MacOSXUpdCombo10.5.8.dmg",
+         NULL, 759},
+};
+/* Whether a downloaded update is the one Apple published: its SHA-1, or just there when Apple gave none. */
+static BOOL update_file_ok(NSURL *file, const char *sha1) {
+    NSFileHandle *h = [NSFileHandle fileHandleForReadingFromURL:file error:NULL];
+    if (!h || !sha1)
+        return h != nil;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations" /* the digest Apple published is a SHA-1 */
+    CC_SHA1_CTX ctx;
+    CC_SHA1_Init(&ctx);
+    for (NSData *d; (d = [h readDataUpToLength:1 << 20 error:NULL]).length;)
+        CC_SHA1_Update(&ctx, d.bytes, (CC_LONG)d.length);
+    uint8_t md[CC_SHA1_DIGEST_LENGTH];
+    CC_SHA1_Final(md, &ctx);
+#pragma clang diagnostic pop
+    [h closeAndReturnError:NULL];
+    char hex[2 * CC_SHA1_DIGEST_LENGTH + 1];
+    for (int i = 0; i < CC_SHA1_DIGEST_LENGTH; i++)
+        snprintf(hex + 2 * i, 3, "%02x", md[i]);
+    return !strcmp(hex, sha1);
+}
+- (void)offerSystemUpdate {
+    static int state; /* 0 ask the guest's version (again in 15 s), 1 asking, 2 done for this start */
+    static CFAbsoluteTime next;
+    const char *system = getenv("PT_GUEST_SYSTEM"), *off = getenv("PT_UPDATE_OFFER");
+    if (state || self.stopped || !config->agent_socket || CFAbsoluteTimeGetCurrent() < next)
+        return;
+    next = CFAbsoluteTimeGetCurrent() + 15;
+    if ((off && !strcmp(off, "0")) || (system && !strcmp(system, "Mac OS 9"))) {
+        state = 2;
+        return;
+    }
+    state = 1;
+    NSString *sock = @(config->agent_socket);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSString *out = nil;
+        int rc = agent_request_soon(sock, 1, argv_body(@[ @"/usr/bin/sw_vers", @"-productVersion" ]), 10, &out);
+        NSString *version = [out stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (getenv("PT_UPDATE_TEST_VERSION")) /* tests: the version the guest is taken to have */
+            version = @(getenv("PT_UPDATE_TEST_VERSION"));
+        const PtCombo *c = NULL;
+        for (size_t i = 0; !rc && i < sizeof combos / sizeof *combos; i++)
+            if (([version isEqual:@(combos[i].major)] || [version hasPrefix:[@(combos[i].major) stringByAppendingString:@"."]]) &&
+                [version compare:@(combos[i].last) options:NSNumericSearch] == NSOrderedAscending)
+                c = &combos[i];
+        NSString *key = c ? [NSString stringWithFormat:@"PTDeclinedUpdate %s", c->last] : nil;
+        if (rc || !c || [NSUserDefaults.standardUserDefaults boolForKey:key]) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                state = rc || ![version hasPrefix:@"10."] ? 0 : 2; /* no answer yet: the agent is not up */
+            });
+            return;
+        }
+        NSString *text = [NSString stringWithFormat:@"Mac OS X %s Update (Combo) is not installed on this Mac (it has %@). Ptolemy can "
+                                                    "download it from Apple (%d MB) and put it on the desktop.",
+                                                    c->last, version, c->mb];
+        out = nil;
+        agent_request(sock, 1,
+                      argv_body(@[
+                          @"/usr/bin/osascript", @"-e", @"with timeout of 600 seconds", @"-e", @"tell application \"Finder\"",
+                          @"-e", @"activate", @"-e",
+                          [NSString stringWithFormat:@"set r to button returned of (display dialog \"%@\" buttons {\"Do Not Ask Again\", "
+                                                     @"\"Later\", \"Download\"} default button \"Download\" with icon note)",
+                                                     text],
+                          @"-e", @"end tell", @"-e", @"end timeout", @"-e", @"r"
+                      ]),
+                      600, &out);
+        NSString *answer = [out stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        fprintf(stderr, "update offer: Mac OS X %s for %s: %s\n", c->last, version.UTF8String, answer.UTF8String ?: "");
+        dispatch_async(dispatch_get_main_queue(), ^{
+            state = 2;
+            if ([answer isEqual:@"Do Not Ask Again"])
+                [NSUserDefaults.standardUserDefaults setBool:YES forKey:key];
+            else if ([answer isEqual:@"Download"])
+                [self downloadUpdate:c];
+        });
+    });
+}
+/* Owner 7.12: the guest's display gets Apple's sRGB profile in place of the one ColorSync makes for a display it does
+ * not know (Library/ColorSync/Profiles/Displays: "Display", "VGA Display"); a profile the user chose is kept. Once a
+ * start, through the agent's osascript (Mac OS X 10.2 and later: Tiger, Leopard, Jaguar - u758zzsg/si). PT_SRGB=0: never. */
+- (void)useSRGBProfile {
+    static int state; /* 0 not yet (again in 15 s), 1 asking, 2 done for this start */
+    static CFAbsoluteTime next;
+    const char *system = getenv("PT_GUEST_SYSTEM"), *off = getenv("PT_SRGB");
+    if (state || self.stopped || !config->agent_socket || CFAbsoluteTimeGetCurrent() < next)
+        return;
+    next = CFAbsoluteTimeGetCurrent() + 15;
+    if ((off && !strcmp(off, "0")) || (system && !strcmp(system, "Mac OS 9"))) {
+        state = 2;
+        return;
+    }
+    state = 1;
+    NSString *sock = @(config->agent_socket);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSString *out = nil;
+        int rc = agent_request_soon(sock, 1,
+                                    argv_body(@[
+                                        @"/usr/bin/osascript", @"-e", @"tell application \"ColorSyncScripting\"", @"-e",
+                                        @"if (location of display profile of display 1 as string) contains \":ColorSync:Profiles:Displays:\" then set display profile of display 1 to (first profile whose name contains \"sRGB\")",
+                                        @"-e", @"get name of display profile of display 1", @"-e", @"end tell"
+                                    ]),
+                                    60, &out);
+        if (!rc) /* else the agent is not up yet: again in 15 s */
+            fprintf(stderr, "display profile: %s\n", out.UTF8String ?: "");
+        dispatch_async(dispatch_get_main_queue(), ^{
+            state = rc ? 0 : 2;
+        });
+    });
+}
+/* Downloads the combo update from Apple into the user's Caches (Ptolemy/Updates), checks it, and puts it on the guest's
+ * desktop. */
+- (void)downloadUpdate:(const PtCombo *)c {
+    NSURL *url = [NSURL URLWithString:@(c->url)];
+    NSURL *dir = [[NSFileManager.defaultManager URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject
+            URLByAppendingPathComponent:@"Ptolemy/Updates"
+                            isDirectory:YES];
+    [NSFileManager.defaultManager createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:NULL];
+    NSURL *file = [dir URLByAppendingPathComponent:url.lastPathComponent];
+    const char *sha1 = c->sha1;
+    if (update_file_ok(file, sha1)) { /* downloaded before */
+        [self exchangeFiles:@[ file ]];
+        return;
+    }
+    NSAlert *sheet = [NSAlert new];
+    sheet.messageText = [NSString stringWithFormat:@"Downloading the Mac OS X %s Update from Apple…", c->last];
+    sheet.informativeText = [NSString stringWithFormat:@"%d MB. It goes to %@’s desktop when it is here.", c->mb, PTGuestName()];
+    [sheet addButtonWithTitle:@"Cancel"];
+    NSProgressIndicator *bar = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(0, 0, 320, 20)];
+    bar.indeterminate = NO;
+    bar.maxValue = 1;
+    sheet.accessoryView = bar;
+    NSURLSessionDownloadTask *task = [NSURLSession.sharedSession
+            downloadTaskWithURL:url
+              completionHandler:^(NSURL *location, NSURLResponse *response, NSError *error) {
+                  NSError *e = error;
+                  BOOL ok = NO;
+                  if (location && !e && [(NSHTTPURLResponse *)response statusCode] == 200) {
+                      [NSFileManager.defaultManager removeItemAtURL:file error:NULL];
+                      ok = [NSFileManager.defaultManager moveItemAtURL:location toURL:file error:&e] && update_file_ok(file, sha1);
+                      if (!ok)
+                          [NSFileManager.defaultManager removeItemAtURL:file error:NULL];
+                  }
+                  fprintf(stderr, "update download: %s %s\n", url.absoluteString.UTF8String,
+                          ok ? "ok" : e ? e.localizedDescription.UTF8String : "failed (HTTP status or SHA-1)");
+                  dispatch_async(dispatch_get_main_queue(), ^{
+                      if (self.stopped)
+                          return;
+                      [self.window.window endSheet:sheet.window];
+                      if (ok)
+                          [self exchangeFiles:@[ file ]];
+                      else if (error.code != NSURLErrorCancelled) {
+                          NSAlert *a = [NSAlert new];
+                          a.messageText = @"The update could not be downloaded";
+                          a.informativeText = e ? e.localizedDescription
+                                                : @"Apple's server answered with an error, or the file differs from the one Apple published.";
+                          [a beginSheetModalForWindow:self.window.window completionHandler:nil];
+                      }
+                  });
+              }];
+    NSTimer *timer = [NSTimer scheduledTimerWithTimeInterval:0.25
+                                                     repeats:YES
+                                                       block:^(NSTimer *t) {
+                                                           if (task.state != NSURLSessionTaskStateRunning)
+                                                               [t invalidate];
+                                                           bar.doubleValue = task.progress.fractionCompleted;
+                                                       }];
+    [sheet beginSheetModalForWindow:self.window.window
+                  completionHandler:^(NSModalResponse r) {
+                      [timer invalidate];
+                      if (r == NSAlertFirstButtonReturn)
+                          [task cancel];
+                  }];
+    [task resume];
+}
+/* Files go to the guest one at a time behind a sheet: the current file, its progress and Stop. Files that fail are
+ * listed at the end; a drop while the sheet is up joins the queue. */
 - (void)exchangeFiles:(NSArray<NSURL *> *)files {
     const char *sock = config->agent_socket;
     if (!sock || self.stopped) {
@@ -729,10 +1136,10 @@ static uint64_t clip_gen;
     if (!sock || self.stopped)
         return;
     NSAlert *a = [NSAlert new];
-    a.messageText = @"Get Files from Ptolemy";
+    a.messageText = [NSString stringWithFormat:@"Get Files from %@", PTGuestName()];
     a.informativeText = [NSString
             stringWithFormat:@"Enter the path of a file or folder in %@ (~ is your home folder there). A folder arrives as a "
-                              "ZIP archive. Nothing on the Mac is replaced.",
+                              "ZIP archive (from Mac OS X 10.2, a .tar.gz). Nothing on the Mac is replaced.",
                              PTGuestName()];
     NSTextField *path = [NSTextField textFieldWithString:@"~/Desktop/"];
     path.frame = NSMakeRect(0, 0, 420, 24);
@@ -774,8 +1181,11 @@ static uint64_t clip_gen;
                                                 "p=$1; case $p in '~') p=$HOME;; '~/'*) p=$HOME/${p#??};; esac\n"
                                                 "while [ \"$p\" != / ] && [ \"${p%/}\" != \"$p\" ]; do p=${p%/}; done\n"
                                                 "if [ -d \"$p\" ]; then t=`/usr/bin/mktemp -d /tmp/ptolemy-export.XXXXXX` || exit 3\n"
-                                                "/usr/bin/ditto -c -k --sequesterRsrc --keepParent \"$p\" \"$t/${p##*/}.zip\" "
-                                                "|| { /bin/rm -rf \"$t\"; exit 4; }; p=$t/${p##*/}.zip; fi\n"
+                                                "if /usr/bin/ditto -c -k --sequesterRsrc --keepParent \"$p\" \"$t/${p##*/}.zip\" 2>/dev/null; "
+                                                "then p=$t/${p##*/}.zip\n"
+                                                /* Mac OS X 10.2's ditto has no -c -k (u758zzph): a .tar.gz there */
+                                                "else (cd \"$p/..\" && /usr/bin/tar -czf \"$t/${p##*/}.tar.gz\" \"${p##*/}\") "
+                                                "|| { /bin/rm -rf \"$t\"; exit 4; }; p=$t/${p##*/}.tar.gz; fi; fi\n"
                                                 "[ -f \"$p\" ] || exit 2\necho \"$p\"\n";
                                         NSString *output = nil, *file = nil;
                                         int status = agent_request(socket, 1, argv_body(@[ @"/bin/sh", @"-c", @(prepare), @"sh", guest ]),
@@ -842,6 +1252,9 @@ static uint64_t clip_gen;
     if (toggle)
         self.upscale = !self.upscale;
     return self.upscale;
+}
+- (NSInteger)guestVoodoo5Screen:(BOOL)toggle {
+    return pt_voodoo5_screen(toggle);
 }
 - (void)resizeGuestLayer:(CAMetalLayer *)layer points:(CGSize)points scale:(CGFloat)scale fullscreen:(BOOL)fs {
     (void)layer;
@@ -985,6 +1398,8 @@ static uint64_t clip_gen;
     }
     [_actions.window updateCaptureSuggestion];
     [_actions syncInputSource];
+    [_actions offerSystemUpdate];
+    [_actions useSRGBProfile];
     [_view pollPointer];
     PtRadeonFrame rf = {0};
     PtRadeon *card = *config->radeon;
@@ -1017,9 +1432,13 @@ static uint64_t clip_gen;
         unsigned mode = _actions.scaling;
         if (mode == 1 && s >= 1)
             s = floor(s);
-        /* Full screen with a near-native guest mode (PT_EDID_MODE=screen): fill, no bars for the <2.5% aspect
-         * rest of the 64-pixel width rounding. */
-        BOOL fill = !_gameModes && (_view.window.styleMask & NSWindowStyleMaskFullScreen) && fabs(sx / sy - 1) < 0.025;
+        else if (mode == 0 && s > 1 && s - floor(s) < 0.02 * s) /* just above a whole scale: the whole one, thin bars */
+            s = floor(s);
+        /* Full screen with a near-native guest mode (PT_EDID_MODE=screen) whose width was rounded up to 64 pixels:
+         * fill, no bars for the <2.5% aspect rest. A width rounded down keeps the height's scale (whole for a mode of
+         * the screen's height: the display profiles) and thin bars at the sides. */
+        BOOL fill = !_gameModes && (_view.window.styleMask & NSWindowStyleMaskFullScreen) && sx < sy &&
+                    fabs(sx / sy - 1) < 0.025;
         if (mode == 2 || fill) {
             p.sx = sx;
             p.sy = sy;
@@ -1068,7 +1487,10 @@ static uint64_t clip_gen;
                   m.width, m.height, internal * 0.5);
     }
     NSUInteger ow = (NSUInteger)lround((double)m.width * p.sx), oh = (NSUInteger)lround((double)m.height * p.sy);
-    BOOL fx = _actions.upscale && !_view.inLiveResize && p.sx >= 1 && p.sy >= 1 && (ow > iw || oh > ih) &&
+    /* No MetalFX at a whole scale of a frame of the guest's size either: fs/fst draw each guest pixel as a whole block
+     * there, the picture exactly (a desktop at x2 or x3); MetalFX would only soften its text. */
+    BOOL whole = internal == 2 && iw && ih && ow % iw == 0 && oh % ih == 0;
+    BOOL fx = _actions.upscale && !_view.inLiveResize && p.sx >= 1 && p.sy >= 1 && (ow > iw || oh > ih) && !whole &&
               [self scalerWidth:iw height:ih outputWidth:ow outputHeight:oh];
     PtHwCursor *hc = config->hw_cursor;
     uint64_t pos = atomic_load(&hc->pos); /* read at every presentation, not per frame */
@@ -1089,15 +1511,16 @@ static uint64_t clip_gen;
     p.cy = (int16_t)(pos >> 16);
     p.cw = _cursorW;
     p.ch = _cursorH;
-    /* Tiger's cursor is the pointer only while this window takes the Mac's input. Over an inactive window the Mac shows
-     * its own pointer (an app cannot blank it while another app is frontmost), and Tiger's, left where it was, made a
-     * second one until a click (GitHub report, 1.0b4). */
+    /* The guest's cursor is the pointer only while this window takes the Mac's input. Over an inactive window the Mac
+     * shows its own pointer (an app cannot blank it while another app is frontmost), and the guest's, left where it
+     * was, made a second one until a click (GitHub report, 1.0b4). */
     p.visible = (pos >> 32 & 1) && _cursorW && ((NSApp.isActive && _view.window.isKeyWindow) || _view.isRelativeCaptured);
     p.gamma = _gammaOn;
     /* Automatic capture follows the agent's CGCursorIsVisible only: the hardware cursor is also hidden while typing. */
     _view.guestCursorHidden = YES;
     CGFloat k = _view.metalLayer.contentsScale > 0 ? _view.metalLayer.contentsScale
                                                    : 1; /* pointer maps through the drawn image */
+    _view.guestRasterSize = NSMakeSize(m.width, m.height);
     _view.guestRect = m.enabled ? NSMakeRect(p.ox / k, p.oy / k, m.width * p.sx / k, m.height * p.sy / k) : NSZeroRect;
     _view.pointerSuspended = NO;
     /* Nothing new since the last presentation: the layer keeps showing it (no redraw and composite at 60 Hz). */
@@ -1202,6 +1625,7 @@ static void pt_set_dock_icon(NSApplication *app) {
         name = @"Leopard";
     if (!name)
         return;
+    /* Tiger.icns / Leopard.icns sit next to this executable (Contents/Resources in the product bundle). */
     char path[PATH_MAX];
     uint32_t size = sizeof path;
     if (_NSGetExecutablePath(path, &size) != 0)
@@ -1218,6 +1642,17 @@ static void pt_set_dock_icon(NSApplication *app) {
     NSLog(@"Dock icon: %@", file);
 }
 
+/* The Dock icon: assets/engine.icns, linked into __DATA,__engine_icns when present. With its Info.plist (b6-c306) the
+ * engine has a Dock tile from AppKit's start - the generic "exec" one until this is set - so it is set at once, again
+ * when the window comes and once the application has finished launching. */
+static void pt_engine_icon(void) {
+    unsigned long n = 0;
+    const uint8_t *icns = getsectiondata(&_mh_execute_header, "__DATA", "__engine_icns", &n);
+    NSImage *icon = icns && n ? [[NSImage alloc] initWithData:[NSData dataWithBytesNoCopy:(void *)icns length:n freeWhenDone:NO]]
+                              : nil;
+    if (icon)
+        NSApp.applicationIconImage = icon;
+}
 /* Main thread with --window: picks the guest screen mode (PT_EDID_MODE), builds the window and its menus, starts
  * the CPU thread and runs the Cocoa event loop until the guest stops. */
 int pt_stand_window_main(PtStandWindow *w) {
@@ -1227,7 +1662,15 @@ int pt_stand_window_main(PtStandWindow *w) {
          * PT_EDID_MODE=1024x768 keeps the classic EDID (scripted sessions click at fixed guest coordinates); any
          * other explicit mode wins. No mode switch when a running window changes monitor. */
         [NSApplication sharedApplication];
+        pt_engine_icon();
         NSScreen *screen = [NSScreen mainScreen];
+        const char *wf = getenv("PT_WINDOW_FRAME"); /* the product's choice of display: the one the window opens on */
+        if (wf) {
+            NSRect r = NSRectFromString(@(wf));
+            for (NSScreen *s in NSScreen.screens)
+                if (NSPointInRect(NSMakePoint(NSMidX(r), NSMidY(r)), s.frame))
+                    screen = s;
+        }
         /* PT_EDID_MODE=screen: the guest mode is this screen's full-screen content size in points (below the
          * camera housing), width rounded to the nearest 64 pixels: Tiger's compositor blits with rows of whole
          * 256 bytes (64 pixels at 32 bits), and a CRTC pitch that differs (e.g. 1464) leaves small sheared sprites.
@@ -1236,12 +1679,25 @@ int pt_stand_window_main(PtStandWindow *w) {
         BOOL classic = wanted && !strcmp(wanted, "1024x768");
         if (classic)
             unsetenv("PT_EDID_MODE");
-        if (!classic && (!wanted || !strcmp(wanted, "screen")) && screen) {
+        /* screen/K: the screen's size over K (Mac OS 9, drawn for 72 dpi: screen/1.5); the presenter (MetalFX) enlarges
+         * it to the screen. Width to the nearest 64 pixels as above: Mac OS 9's ATI graphics accelerator programs its
+         * 2D pitch from the boot mode's rows in 64-byte units, and 984 pixels (3936 bytes) drew the menu bar and the
+         * Control Strip sheared across the desktop (u758zzn9, Air 13": 980 -> 960). */
+        double k = wanted && !strncmp(wanted, "screen/", 7) ? atof(wanted + 7) : 1;
+        if (!classic && (!wanted || !strcmp(wanted, "screen") || k > 1) && screen) {
             NSRect f = screen.frame;
             NSEdgeInsets in = screen.safeAreaInsets;
             char m[32];
-            snprintf(m, sizeof m, "%ux%u", ((unsigned)(f.size.width - in.left - in.right) + 32) / 64 * 64,
-                     (unsigned)(f.size.height - in.top - in.bottom));
+            double sw = f.size.width - in.left - in.right, sh = f.size.height - in.top - in.bottom;
+            if (k > 1 && (((unsigned)(sw / k) + 32) / 64 * 64 < 1216 || sh / k < 608))
+                k = 1; /* Mac OS 9: at least 1216 x 608 (owner 8.12, "at least HD") - the screen itself on a 13" Air */
+            if (k > 1) {
+                snprintf(m, sizeof m, "%ux%u", ((unsigned)(sw / k) + 32) / 64 * 64, (unsigned)(sh / k));
+                char whole[32]; /* the screen itself: Mac OS 9's display driver offers it as one more mode */
+                snprintf(whole, sizeof whole, "%ux%u", ((unsigned)sw + 4) / 8 * 8, (unsigned)sh);
+                setenv("PT_HOST_SCREEN", whole, 1);
+            } else
+                snprintf(m, sizeof m, "%ux%u", ((unsigned)sw + 32) / 64 * 64, (unsigned)sh);
             screenMode = pt_boot_mode(m) != NULL;
             if (screenMode)
                 setenv("PT_EDID_MODE", m, 1);
@@ -1281,11 +1737,16 @@ int pt_stand_window_main(PtStandWindow *w) {
     @autoreleasepool {
         NSApplication *app = [NSApplication sharedApplication];
         [app setActivationPolicy:NSApplicationActivationPolicyRegular];
-        pt_set_dock_icon(app);
+        pt_engine_icon();
+        pt_set_dock_icon(app); /* the booted system's icon wins over the generic engine icon */
+        dispatch_async(dispatch_get_main_queue(), ^{ /* after finishLaunching, which takes the Info.plist's (none) */
+            pt_engine_icon();
+            pt_set_dock_icon(app);
+        });
         NSWindow.allowsAutomaticWindowTabbing =
                 NO; /* no Show Tab Bar / Show All Tabs in the View menu: one guest window */
         PTStandActions *actions = [PTStandActions new];
-        actions.scaling = screenMode ? 0 : 1;
+        actions.scaling = screenMode || pt_env_flag("PT_FIT") ? 0 : 1; /* PT_FIT=1: the product's display profiles */
         actions.upscale = pt_env_flag("PT_UPSCALE");
         app.delegate = actions;
         PtInputSink sink = {w->input, pt_input_send};
@@ -1295,6 +1756,8 @@ int pt_stand_window_main(PtStandWindow *w) {
         NSMenuItem *appItem = [NSMenuItem new];
         [bar addItem:appItem];
         NSMenu *appMenu = [NSMenu new];
+        [appMenu addItemWithTitle:@"About Ptolemy" action:@selector(about:) keyEquivalent:@""].target = actions;
+        [appMenu addItem:[NSMenuItem separatorItem]];
         [appMenu addItemWithTitle:@"Quit Ptolemy"
                            action:@selector(terminate:)
                     keyEquivalent:win.displayView.inputPolicyEnabled ? @"" : @"q"];
@@ -1316,8 +1779,12 @@ int pt_stand_window_main(PtStandWindow *w) {
         app.helpMenu = help;
         app.mainMenu = bar;
         PTStandPresenter *presenter = [[PTStandPresenter alloc] initWithView:win.displayView actions:actions];
-        [win showWindow:nil];
-        [app activateIgnoringOtherApps:YES];
+        if (getenv("PT_HIDE")) /* tests while the Mac is in use: not activated, behind the other windows (hidden below) */
+            [win.window orderBack:nil];
+        else {
+            [win showWindow:nil];
+            [app activateIgnoringOtherApps:YES];
+        }
         NSTimer *t = nil;
         if (presenter) {
             t = [NSTimer timerWithTimeInterval:1.0 / 60

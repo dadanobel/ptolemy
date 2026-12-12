@@ -24,6 +24,7 @@ int trace_unimpl = 1;
     } while (0)
 #define R(n) c->gpr[n]
 #define RA0(n) ((n) ? c->gpr[n] : 0)
+void (*ppc_icbi_map)(CPU *, uint32_t ea);
 
 static uint32_t rotl(uint32_t x, int n) {
     n &= 31;
@@ -492,8 +493,13 @@ static int unimpl(CPU *c, uint32_t in) {
         static int shown; // an engine gap shows at once (first 20)
         if (trace_unimpl && shown < 20) {
             shown++;
-            fprintf(stderr, "ptolemy: invalid instruction %08x (op %u/%u) @%08x -> exception 0x700\n", in, in >> 26,
-                    in >> 1 & 0x3ff, c->pc);
+            /* lr, ctr and the GPRs name the caller when code jumped to data (a call through a null pointer: pc near 0;
+             * in Mac OS 9's 68k emulator r24 is the 68k pc and r23 the 68k stack) */
+            fprintf(stderr, "ptolemy: invalid instruction %08x (op %u/%u) @%08x -> exception 0x700; lr %08x ctr %08x msr %08x\n",
+                    in, in >> 26, in >> 1 & 0x3ff, c->pc, c->lr, c->ctr, c->msr);
+            for (unsigned i = 0; i < 32; i += 8)
+                fprintf(stderr, "ptolemy:   r%-2u %08x %08x %08x %08x %08x %08x %08x %08x\n", i, c->gpr[i], c->gpr[i + 1],
+                        c->gpr[i + 2], c->gpr[i + 3], c->gpr[i + 4], c->gpr[i + 5], c->gpr[i + 6], c->gpr[i + 7]);
         }
         ppc_exception(c, 0x700, c->pc, 0x80000);
         return 0;
@@ -528,6 +534,11 @@ static int program(CPU *c, uint32_t in, uint32_t why) { // why (SRR1): 0x80000 i
         return unimpl(c, in); // unimpl delivers the exception itself when sys
     if (c->sys) {
         ppc_exception(c, 0x700, c->pc, why);
+        return 0;
+    }
+    if (why == 0x40000 && (in & 0xfc1ffffe) == 0x7c1f42a6) { /* mfspr rD,PVR: Linux emulates it for user mode (glibc */
+        c->gpr[in >> 21 & 31] = c->spr[287];                  /* reads it at start), so the user-mode stands do too */
+        c->pc += 4;
         return 0;
     }
     fprintf(stderr, "ptolemy: %s @%08x\n", why == 0x20000 ? "trap" : "privileged instruction", c->pc);
@@ -582,6 +593,19 @@ static int spr_ok(CPU *c, int n) { // SPRs the CPU has (750, plus the G4/7447A o
             return 1;
     return 0;
 }
+/* Thermal assist unit: THRM1 and THRM2 (SPR 1020, 1021) compare the junction temperature with a threshold while their V
+ * bit and THRM3[E] are set; a read then carries TIV (the comparison is valid) and TIN (the temperature is over the
+ * threshold; under it with TID). Mac OS 9's CPU plug-in measures the temperature at start-up, for the G4s as for the
+ * G3: it steps the threshold down from 127 and spins on TIV with interrupts off (disassembly of the plug-in in
+ * "Mac OS ROM" 10.1.1, selector 7), so a register that only stores its value never lets the system go.
+ * ponytail: the junction stays at 40 degrees, a comparison is valid at once and TIE raises nothing; a host
+ * temperature and the thermal interrupt (0x1700) when a guest is found to wait for one. */
+static uint32_t thrm_read(CPU *c, int spr) {
+    uint32_t v = c->spr[spr] & 0x3FFFFFFFu, threshold = v >> 23 & 127;
+    if (!(v & 1) || !(c->spr[1022] & 1))
+        return v;
+    return v | 0x40000000u | ((v & 4 ? 40 < threshold : 40 > threshold) ? 0x80000000u : 0);
+}
 // Default clock (the environment may supply its own through env_spr/env_irq): TB at 25 MHz from the host monotonic clock; DEC from TB.
 static uint64_t tbnow(CPU *c) {
     struct timespec t;
@@ -622,8 +646,16 @@ static uint32_t std_irq(CPU *c, uint32_t ack) {
         c->dec_pend = 0;
     return c->dec_pend ? PEND_DEC : 0;
 }
+/* An IBAT, or a DBAT block too large to list by page, changes. Not a flush by itself: Mac OS 9's nanokernel keeps its
+ * idle task in an address space of its own (other SRs, no BATs) and loads SRs and BATs on every move there and back,
+ * thousands of times a second. srgen moves too, so that JIT code does not enter translated code by itself before the
+ * JIT has compared the SR values in use with these BATs (jit.c, bat_meet). */
+static void bat_changed(CPU *c) {
+    c->bgen++;
+    c->srgen++;
+}
 // A DBAT changes (XNU sets DBAT0/1 while it copies physical pages): the pages of the old and the new block go to the
-// tlbie list with bit 0 = "data only" (their code is not dropped); a block larger than 512 KB flushes everything.
+// tlbie list with bit 0 = "data only" (their code is not dropped); a block larger than 512 KB is a change of BATs.
 static void dbat_inv(CPU *c, int spr, uint32_t s) {
     int u = spr & ~1;
     uint32_t v[2] = {c->spr[u], spr == u ? s : c->spr[u]};
@@ -632,7 +664,7 @@ static void dbat_inv(CPU *c, int spr, uint32_t s) {
             continue;
         uint32_t base = v[k] & 0xFFFE0000u, n = ((v[k] >> 2 & 0x7FF) + 1) << 5;
         if (n > 128) {
-            c->xgen++;
+            bat_changed(c);
             return;
         }
         for (uint32_t i = 0; i < n; i++) {
@@ -642,11 +674,28 @@ static void dbat_inv(CPU *c, int spr, uint32_t s) {
         }
     }
 }
-static uint32_t tspr(CPU *c, int spr, int write, uint32_t v) {
+uint32_t ppc_timer_spr(CPU *c, int spr, int write, uint32_t v) {
     return c->env_spr ? c->env_spr(c, spr, write, v) : std_spr(c, spr, write, v);
 }
 static uint32_t pending(CPU *c, uint32_t ack) {
     return c->env_irq ? c->env_irq(c, ack) : std_irq(c, ack);
+}
+/* Mac OS 9's nanokernel idle task (b6-c365): with no task to run it calls the CPU plug-in in a loop - li r3,12; li
+ * r4,1; li r0,0x2e; sc, after the loop's 'idle' 'task' register names (lis r20,0x6964; ori r20,r20,0x6c65) - and naps
+ * by MSR.POW only when Energy Saver allows it. Without it an idle Mac OS 9 kept a host core busy (b6-033a: 100 %, the
+ * plug-in called ~160 000 times a second). At every 128th such sc, with interrupts on, the CPU waits for one as MSR.POW
+ * would (PT_IDLE_CALLS, case 17 below): in a single-processor system nothing but an interrupt gives the idle task's CPU
+ * other work. */
+int ppc_idle_task_sc(CPU *c, uint32_t pc) {
+    static const uint32_t loop[] = {0x3e806964, 0x62946c65}, call[] = {0x3860000c, 0x38800001, 0x3800002e};
+    uint32_t w;
+    for (unsigned i = 0; i < 2; i++)
+        if (ppc_peek_insn32(c, pc - 0xd0 + 4 * i, &w) || w != loop[i])
+            return 0;
+    for (unsigned i = 0; i < 3; i++)
+        if (ppc_peek_insn32(c, pc - 12 + 4 * i, &w) || w != call[i])
+            return 0;
+    return 1;
 }
 // Interrupts are checked between instructions once the environment has raised c->irq (the JIT polls it on block entry).
 // External beats DEC; with EE=0 they stay pending. MSR.POW sleeps until an interrupt.
@@ -1215,10 +1264,37 @@ int interp_step(CPU *c) {
             c->halted = 1;
             return 1;
         } // stand: `b .` ends the test
+        if (op == 18 && tgt == pc && !lk && c->msr & MSR_EE && c->env_idle)
+            /* `b .` with interrupts on waits for one: Mac OS 9's nanokernel idles so when it does not nap (0x319df8 in
+             * the Mac OS ROM image: mtmsr, isync, b .). Sleep until one is pending, as MSR.POW does; each turn was an
+             * exit to the interpreter (b6-112a, Apple Software Restore: 3.4 million in 10 s, 54 % of the time). */
+            for (uint32_t p = pending(c, 0); !(p && c->msr & MSR_EE) && !c->halted; p = pending(c, 0))
+                c->env_idle(c);
         npc = tgt;
         break;
     }
     case 17:
+        if (c->msr & MSR_EE && c->env_idle && c->gpr[0] == 0x2e && c->gpr[3] == 12 && ppc_idle_task_sc(c, pc)) {
+            /* The plug-in call is kSIGPGetTemp (12), which here never gives a temperature: on a real G4 the idle task
+             * then spins 10 million turns, here it calls again at once, and each call is a point where the nanokernel
+             * schedules. PT_IDLE_CALLS=N: every Nth waits for the next interrupt. b6-034a (every call): the agent after
+             * 48-63 s instead of 18, Unreal stuck loading; b6-035a: every 16th - Unreal -12 %, the agent after 24 s;
+             * every 128th (c365r3) - Unreal -1 %, the agent after 18 s, idle host CPU 100 % -> ~38 %. The default;
+             * PT_IDLE_CALLS=0 turns the waits off. b6-122a, a Mac OS 9 machine at its desktop with Tools Classic: 24 s of
+             * engine CPU a minute with them, 62 without (b6-c396 had them off and is undone; the MacOS9Lives CD desktop
+             * of b6-121t showed no difference). Their cost: a program that draws from its event loop waits for
+             * interrupts too (Cinebench 2000's renderer runs faster while the mouse moves). */
+            static unsigned calls, every = ~0u;
+            if (every == ~0u) {
+                const char *e = getenv("PT_IDLE_CALLS");
+                every = e ? (unsigned)atoi(e) : 128;
+            }
+            if (every && ++calls >= every) {
+                calls = 0;
+                for (uint32_t p = pending(c, 0); !(p && c->msr & MSR_EE) && !c->halted; p = pending(c, 0))
+                    c->env_idle(c);
+            }
+        }
         c->pc = npc;
         return sys_call(c); // sc
     case 20: {
@@ -1642,10 +1718,16 @@ int interp_step(CPU *c) {
             uint32_t ra = ea;
             int wr; // icbi: the physical page goes to the list,
             c->icbi_lea = (ea & ~0xFFFu) | (c->msr & MSR_DR) >> 3 | 1; // the same EA page again: the JIT skips it;
-            if (c->msr & MSR_DR && pt_xlate(c, ea, 0, !!(c->msr & MSR_PR), &ra, &wr)) {
-                c->icbi_n = 65;
-                break;
+            uint32_t why = c->msr & MSR_DR ? pt_xlate(c, ea, 0, !!(c->msr & MSR_PR), &ra, &wr) : 0;
+            if (why) { /* icbi is a load for translation and protection: a DSI (the 7447A's TLB miss with HID0[STEN]), as on
+                        * the chip. It was "drop all code at the next isync": Apple Service Diagnostic's memory test runs icbi
+                        * over unmapped memory line by line (Open Firmware maps a page on its DSI), and every line cost a full
+                        * code flush - 880031 in 5 s (b6-c264, u758zzh9c). */
+                ppc_mmu_fault(c, ea, 0, why);
+                return 0;
             } // isync drops the listed pages' code
+            if (c->msr & MSR_DR && ppc_icbi_map)
+                ppc_icbi_map(c, ea); // the VM's tables, as for a load: the JIT's icbi finds the page's next lines (b6-c266)
             if (c->icbi_n && c->icbi_n <= 64 && !((c->icbi_ea[c->icbi_n - 1] ^ ra) >> 12))
                 break; // (no translation: all code)
             if (c->icbi_n < 64)
@@ -1692,7 +1774,11 @@ int interp_step(CPU *c) {
             case 268:
             case 269:
             case SPR_DEC:
-                R(d) = tspr(c, spr, 0, 0);
+                R(d) = ppc_timer_spr(c, spr, 0, 0);
+                break;
+            case 1020:
+            case 1021:
+                R(d) = thrm_read(c, spr);
                 break;
             default:
                 R(d) = c->spr[ppc_has_vec(c) && (spr == 935 || (spr >= 928 && spr <= 930) || (spr >= 936 && spr <= 942))
@@ -1726,7 +1812,7 @@ int interp_step(CPU *c) {
             case SPR_DEC:
             case 284:
             case 285:
-                tspr(c, spr, 1, s);
+                ppc_timer_spr(c, spr, 1, s);
                 break;
             default:
                 if (ppc_7447a(c) && spr == 1008) {
@@ -1746,8 +1832,10 @@ int interp_step(CPU *c) {
                     break;
                 if (ppc_7447a(c) && spr == 1017)
                     s &= ~0x00200801u;
-                if ((spr == SPR_SDR1 || (spr >= 528 && spr <= 535)) && c->spr[spr] != s)
-                    c->xgen++; // SDR1, IBAT: flush everything
+                if (spr == SPR_SDR1 && c->spr[spr] != s)
+                    c->xgen++; // SDR1: flush everything
+                else if (spr >= 528 && spr <= 535 && c->spr[spr] != s)
+                    bat_changed(c);
                 else if (spr >= 536 && spr <= 543 && c->spr[spr] != s)
                     dbat_inv(c, spr, s);
                 if (spr == 1008 && (s & 0x00200000u))

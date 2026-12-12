@@ -54,8 +54,9 @@ uint64_t pt_net_rtl_deadline(const PtNetRtl *n) {
     return n->timer_wait ? UINT64_MAX : n->timer_due;
 }
 static void nr_reset(PtNetRtl *n) {
-    memset(n->reg, 0, 256);
-    memcpy(n->reg, n->mac, 6);
+    /* RTL8139C 6.4: ChipCmd.RST preserves IDR0-5 and MAR0-7. */
+    memset(n->reg + 6, 0, 2);
+    memset(n->reg + 0x10, 0, sizeof n->reg - 0x10);
     memset(n->pending, 0, 4);
     n->producer = 0;
     n->link_up = -1;
@@ -86,6 +87,7 @@ void pt_net_rtl_init(PtNetRtl *n, PtRam ram, const uint8_t mac[6], PtNetIo io, v
     n->irq = irq;
     n->opaque = opaque;
     memcpy(n->mac, mac, 6);
+    memcpy(n->reg, mac, 6);
     nr_reset(n);
 }
 static uint32_t nr_crc(const uint8_t *p, unsigned size) {

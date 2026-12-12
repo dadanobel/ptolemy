@@ -244,6 +244,7 @@ static NSString *fixedSource() {
             "    float lod[16];\n"
             "    uint mode[16];\n"
             "    float4 key[16];\n"
+            "    uint stipple[32];\n"
             "};\n";
 }
 /* Emit the existing VAP integer contract as native vertex arithmetic. All
@@ -382,7 +383,8 @@ static NSString *vertexSource(NSString *source, const PtR2ShaderInterface *vi, P
                          "if (pt_fmt & 8u) pt_win.y += optics_vte[0].w;\n"
                          "if (pt_fmt & 16u) pt_win.z *= optics_vte[1].x;\n"
                          "if (pt_fmt & 32u) pt_win.z += optics_vte[1].y;\n"];
-        [s appendString:@"float pt_cw = (pt_fmt & 256u) ? 1.0f : pt_pos.w;\n"
+        [s appendString:@"float pt_cw = (pt_fmt & 256u) == 0u || (pt_fmt & 2048u) ? pt_pos.w\n"
+                         "        : pt_pos.w > 0.0f ? 1.0f / pt_pos.w : 1.0f; /* as optics_draw_vertices */\n"
                          "float pt_z = (pt_fmt & 1024u) ? pt_win.z : 0.5f;\n"
                          "o.position = float4((pt_div(2.0f * pt_win.x, optics_vte[1].z) - 1.0f) * pt_cw,\n"
                          "        (1.0f - pt_div(2.0f * pt_win.y, optics_vte[1].w)) * pt_cw, pt_z * pt_cw, pt_cw);\n"];
@@ -436,7 +438,7 @@ static NSString *vertexSource(NSString *source, const PtR2ShaderInterface *vi, P
 /* Metal source of a fragment function: textures and samplers, the translated pixel program, alpha test, fog, depth
  * output and the R300 raster operation. */
 static NSString *fragmentSource(NSString *source, const PtR2ShaderIR *us, const PtR2ShaderInterface *fi, PtR2Route r) {
-    bool fixed = r.fog || r.textureFixed;
+    bool fixed = r.fog || r.textureFixed || r.stipple;
     NSMutableString *s = [NSMutableString
             stringWithString:fixed ? @"#define PT_BODY_ARGS constant PtFixed &pt_fx\n"
                                       "#define PT_TEX(unit,tx,sp,c,op) pt_sample(tx,sp,c,op,unit,pt_fx,io.killed)\n"
@@ -547,10 +549,19 @@ static NSString *fragmentSource(NSString *source, const PtR2ShaderIR *us, const 
                             j, j, j, j];
     [s appendString:@") {\n"
                      "    PtIO io;\n"];
+    if (r.stipple == 1) /* the target pixel in guest pixels, as for generated */
+        [s appendFormat:@"{\n"
+                         "    uint2 p = uint2(v.position.xy * float(%.9g));\n"
+                         "    if (((pt_fx.stipple[31u - (p.y & 31u)] >> (31u - (p.x & 31u))) & 1u) == 0u) discard_fragment();\n"
+                         "}\n",
+                        r.generatedScale ? 2.0 / r.generatedScale : 1.0];
     for (unsigned j = 0; j < 32; j++)
         [s appendFormat:@"io.input[%u] = float4(0.0f);\n", j];
-    for (unsigned j = 0; j < r.varyingCount; j++)
+    for (unsigned j = 0; j < r.varyingCount - (r.stipple == 2); j++)
         [s appendFormat:@"io.input[%u] = v.v%u;\n", r.usInput[j], j];
+    if (r.stipple == 2)
+        [s appendFormat:@"if (((pt_fx.stipple[0] >> (uint(floor(v.v%u.y)) & 15u)) & 1u) == 0u) discard_fragment();\n",
+                        r.varyingCount - 1];
     for (unsigned j = 0; j < r.varyingCount; j++)
         if (r.generated >> j & 1) { /* the negated window position (pixel centre) >> shift, in guest pixels */
             NSString *c[4];
@@ -1071,6 +1082,8 @@ static NSString *routeError(id<MTLDevice> device, const PtR2ShaderIR *pvs, const
         return @"Unsupported normalized stage, route, blend or sample count";
     uint32_t seen = 0;
     for (unsigned j = 0; j < r.varyingCount; j++) {
+        if (r.stipple == 2 && j + 1 == r.varyingCount)
+            continue; /* the line pattern position */
         if (r.pvsOutput[j] >= vi->output_count || r.usInput[j] >= fi->input_count || (seen & (1u << r.usInput[j])))
             return @"Invalid or duplicate varying route";
         seen |= 1u << r.usInput[j];
@@ -1084,7 +1097,7 @@ static NSString *routeError(id<MTLDevice> device, const PtR2ShaderIR *pvs, const
             return @"Unsupported or out-of-stride vertex attribute";
     }
     if (r.fogSelect > 5 || (r.fog && r.fogSelect < 4 && r.fogOutput >= vi->output_count) || r.fog > 1 ||
-        r.clipPlanes > 63 || r.rop > 16 || r.textureFixed > 1 || r.pad2 || r.discard > 6 ||
+        r.clipPlanes > 63 || r.rop > 16 || r.textureFixed > 1 || r.stipple > 2 || (r.stipple == 2 && !r.varyingCount) || r.discard > 6 ||
         (r.generatedScale && (r.generatedScale <= PT_R2_SCALE_ONE || r.generatedScale > PT_R2_SCALE_MAX)) ||
         (r.generated >> r.varyingCount))
         return @"Unsupported fixed-function route";
@@ -1399,7 +1412,7 @@ void store_start(id<MTLDevice> device) {
         word(key, r.vapSelect[j]);
     }
     for (uint32_t v : {r.fog, r.fogSelect, r.fogOutput, r.clipPlanes, r.flat, r.rop, r.textureFixed, r.generated,
-                       r.generatedShift, r.discard, r.generatedScale})
+                       r.generatedShift, r.discard, r.generatedScale, r.stipple})
         word(key, v);
     PtR2Program *cached = _programs[key];
     if (cached)
@@ -2770,13 +2783,14 @@ void store_start(id<MTLDevice> device) {
         [_encoder setFragmentBytes:&alpha length:sizeof alpha atIndex:1];
         memcpy(_boundAlpha, &alpha, sizeof alpha);
     }
-    if (p->route.fog || p->route.textureFixed) { /* PtFixed in fixedSource() */
+    if (p->route.fog || p->route.textureFixed || p->route.stipple) { /* PtFixed in fixedSource() */
         struct {
             float fog[4], fogTerm[4], border[16][4], lod[16];
             uint32_t mode[16];
             float key[16][4];
+            uint32_t stipple[32];
         } fx;
-        static_assert(sizeof fx == 672, "PtFixed layout");
+        static_assert(sizeof fx == 800, "PtFixed layout");
         memcpy(fx.fog, r.fog, 3 * sizeof(float));
         fx.fog[3] = 0;
         fx.fogTerm[0] = r.fog[3];
@@ -2786,6 +2800,7 @@ void store_start(id<MTLDevice> device) {
         memcpy(fx.lod, r.lodBias, sizeof fx.lod);
         memcpy(fx.mode, r.textureMode, sizeof fx.mode);
         memcpy(fx.key, r.chromaKey, sizeof fx.key);
+        memcpy(fx.stipple, r.stipple, sizeof fx.stipple);
         [_encoder setFragmentBytes:&fx length:sizeof fx atIndex:2];
     }
     if (p->route.clipPlanes)
@@ -2959,13 +2974,17 @@ void store_start(id<MTLDevice> device) {
     return frame;
 }
 - (PtR2Readback *)readback:(PtR2Target *)t resolveControl:(uint32_t)c error:(NSError **)error {
+    return [self readback:t y:0 height:t ? t.height : 0 resolveControl:c error:error];
+}
+- (PtR2Readback *)readback:(PtR2Target *)t y:(uint32_t)y0 height:(uint32_t)h resolveControl:(uint32_t)c
+                     error:(NSError **)error {
     if (![self owner:error] || ![self valid:t ? t->lease : nil error:error])
         return nil;
-    if (!t->initialized || !(c & 1) || (c & ~7u)) {
-        fail(error, @"Uninitialized target or unsupported resolve control");
+    if (!t->initialized || !(c & 1) || (c & ~7u) || !h || y0 > t.height || h > t.height - y0) {
+        fail(error, @"Uninitialized target, unsupported resolve control or rows outside it");
         return nil;
     }
-    size_t row = ((size_t)t.width * 4 + 255) & ~size_t(255), bytes = row * t.height;
+    size_t row = ((size_t)t.width * 4 + 255) & ~size_t(255), bytes = row * h;
     if (![self admit:bytes error:error])
         return nil;
     R2Lease *lease = [self buffer:NULL bytes:bytes error:error];
@@ -2984,8 +3003,8 @@ void store_start(id<MTLDevice> device) {
     [e copyFromTexture:from
                          sourceSlice:0
                          sourceLevel:0
-                        sourceOrigin:MTLOriginMake(0, 0, 0)
-                          sourceSize:MTLSizeMake(t.width, t.height, 1)
+                        sourceOrigin:MTLOriginMake(0, y0, 0)
+                          sourceSize:MTLSizeMake(t.width, h, 1)
                             toBuffer:lease->buffer
                    destinationOffset:0
               destinationBytesPerRow:row
@@ -2995,7 +3014,7 @@ void store_start(id<MTLDevice> device) {
     r->lease = lease;
     r->rowBytes = row;
     r->width = t.width;
-    r->height = t.height;
+    r->height = h;
     r->status.store(0);
     [_readbacks addObject:r];
     [_leases addObject:r];

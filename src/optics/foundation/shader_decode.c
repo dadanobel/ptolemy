@@ -146,8 +146,10 @@ static PtR2ShaderStatus decode_us(PtR2ShaderIR *p, PtR2ShaderError *e) {
             size_t at = 7 + nt + k;
             uint32_t ra = w[at], aa = w[at + na], ri = w[at + 2 * na], ai = w[at + 3 * na];
             unsigned rop = (ri >> 23) & 15, aop = (ai >> 23) & 15;
+            /* Not checked: US_ALU_RGB_ADDR bit 31, which AMD's R3xx register guide does not define, and US_ALU_ALPHA_ADDR
+             * STAT_WE (31:28), a performance statistic. Panther's window server sets them (u530: 354 draws refused). */
             if (rop >= 11 || aop >= 12 || rgb_op[rop] == 255 || alpha_op[aop] == 255 || ((ri >> 27) & 7) == 7 ||
-                ((ai >> 27) & 7) == 7 || (ra & 0x80000000u) || (aa & 0xf0000000u))
+                ((ai >> 27) & 7) == 7)
                 return fail(e, PT_R2_SHADER_UNSUPPORTED, w, n, at, "US ALU opcode/modifier/address encoding");
             PtR2ShaderStep *s = &p->step[p->step_count++];
             s->kind = PT_R2_STEP_US;

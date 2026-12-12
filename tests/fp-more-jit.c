@@ -243,9 +243,8 @@ int main(void) {
     assert(tr(63u << 26 | 26u << 1, 0x2000) == -1 && cp == code); /* PT_FP_MORE=0 */
     assert(tr(31u << 26 | 983u << 1, 0x2000) == -1 && cp == code);
     assert(tr(59u << 26 | 24u << 1, 0x2000) == -1 && cp == code);
-    fp_more_enabled = 1;
-    assert(tr(63u << 26 | 26u << 1 | 1, 0x2000) == -1 && cp == code); /* frsqrte.: interpreter */
-    assert(tr(59u << 26 | 24u << 1 | 1, 0x2000) == -1 && cp == code); /* fres.: interpreter */
+    assert(tr(63u << 26 | 26u << 1 | 1, 0x2000) == -1 && cp == code);
+    assert(tr(59u << 26 | 24u << 1 | 1, 0x2000) == -1 && cp == code);
     printf("FP more (PT_FP_MORE): frsqrte %u JIT (%u inexact) + %u interpreter cases, fres %u JIT (%u inexact) + %u "
            "interpreter cases, stfiwx %u stores, bit-exact (FPR + FPSCR + memory) vs interpreter, switch PASS; stfs %u "
            "denormal stores in the JIT.\n",

@@ -17,6 +17,11 @@ typedef struct {
     uint32_t gen, w, h, image[64 * 64], gamma_gen, gamma[256];
     int gamma_on;
 } PtHwCursor;
+/* View > Take Screenshot: the window puts a directory in want; the CPU thread takes it, writes the frame there as
+ * shot-0000.ppm (as --shots does) and puts the same pointer in done. The window frees it. */
+typedef struct {
+    _Atomic(char *) want, done;
+} PtShotRequest;
 /* Window mode of the standalone board: AppKit on the main thread, machine() on its own thread.
  * machine() calls ready() once devices exist, and detach() before destroying them. The display is the Radeon frame lease. */
 typedef struct {
@@ -30,10 +35,13 @@ typedef struct {
     struct PtAgent **agent;
     int (*media)(const char *path, int slot);
     PtHwCursor *hw_cursor;
+    PtShotRequest *shot;
 } PtStandWindow; /* any thread but the CPU owner; path NULL ejects slot 0 CD/DVD, 1 USB disk */
 /* Exit status of a machine that asked to restart (guest reset or the window's menu); in window mode main() re-executes. */
 #define PT_EXIT_RESTART 95
 int pt_stand_window_main(PtStandWindow *);
+/* firmware.c, any thread: View > Voodoo5 Screen shown, changed first if toggle; -1 without a second card. */
+int pt_voodoo5_screen(int toggle);
 void pt_stand_window_ready(void);
 /* CPU stopped, AppKit loop still running: detach input and drain the final Metal
  * submission on main before the CPU destroys devices/events or releases VRAM. */

@@ -5,9 +5,11 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <string.h>
-#include <dlfcn.h>
+#include "image.h"
 #include <sys/utsname.h>
 #include "sleep_guard.h"
+#include "game_kind.h"
+#include "about.h"
 
 @interface PtolemyAgent : NSObject {
     NSWindow *window;
@@ -22,8 +24,7 @@
     NSFileHandle *log;
     BOOL quitting, stopping;
     PtSleepGuard sleepGuard;
-    void *powerLibrary;
-    NSMenuItem *sleepItem;
+    NSMenuItem *sleepItem, *allowItem;
     NSMenu *games;
     unsigned frontTries;
 }
@@ -67,32 +68,65 @@ static NSString *shim_path(void) {
     } else if (++frontTries > 40)
         [t invalidate];
 }
+/* game_kind.h carries Launch Services' flags by value: this fails to compile if they are not the system's. */
+typedef char PtGameKindFlags[PT_LS_APPLICATION == kLSItemInfoIsApplication && PT_LS_NATIVE == kLSItemInfoIsNativeApp &&
+                                             PT_LS_CLASSIC == kLSItemInfoIsClassicApp &&
+                                             PT_LS_PREFERS_CLASSIC == kLSItemInfoAppPrefersClassic
+                                     ? 1
+                                     : -1];
 - (void)play:(NSString *)path {
     NSFileManager *files = [NSFileManager defaultManager];
+    NSURL *url = [NSURL fileURLWithPath:path];
+    LSItemInfoRecord info = {0};
+    OSStatus result = LSCopyItemInfoForURL((CFURLRef)url, kLSRequestBasicFlagsOnly | kLSRequestAppTypeFlags, &info);
+    enum PtGameKind kind = pt_game_kind(result, info.flags);
+    NSTask *game = nil;
     BOOL folder = NO;
     NSString *program = path;
     if ([files fileExistsAtPath:path isDirectory:&folder] && folder)
         program = [[NSBundle bundleWithPath:path] executablePath];
-    NSData *head = program ? [[NSFileHandle fileHandleForReadingAtPath:program] readDataOfLength:8] : nil;
-    NSMutableDictionary *env = [NSMutableDictionary dictionaryWithDictionary:[[NSProcessInfo processInfo] environment]];
-    NSTask *game = [[[NSTask alloc] init] autorelease];
-    [env setObject:shim_path() forKey:@"DYLD_INSERT_LIBRARIES"];
-    [game setEnvironment:env];
-    if ([head length] == 8 && !memcmp([head bytes], "Joy!peff", 8)) { /* CFM: Apple's loader runs it, as Finder does */
-        [game setLaunchPath:@"/System/Library/Frameworks/Carbon.framework/Versions/A/Support/LaunchCFMApp"];
-        [game setArguments:[NSArray arrayWithObject:program]];
-    } else if (program)
-        [game setLaunchPath:program];
-    @try {
-        if (!program || ![files fileExistsAtPath:shim_path()])
-            [NSException raise:@"Ptolemy" format:@"%@", program ? @"The shim of Ptolemy Tools is missing" : @"Not a program"];
-        [game launch];
-    } @catch (NSException *x) {
+    NS_DURING /* not @try: the Objective-C runtime of 10.2 has no objc_exception_* */
+        if (kind != PT_GAME_INVALID && program) {
+            NSData *code = [NSData dataWithContentsOfMappedFile:program];
+            if (!pt_uses_drawsprocket([code bytes], [code length]))
+                [NSException raise:@"Ptolemy" format:@"This program does not use DrawSprocket. Open it from the Finder."];
+        }
+        if (kind == PT_GAME_CLASSIC) { /* as Finder opens it; the shim is for Mac OS X's DrawSprocket */
+            LSLaunchURLSpec spec = {(CFURLRef)url, NULL, NULL,
+                                    kLSLaunchDefaults | kLSLaunchStartClassic | kLSLaunchInClassic, NULL};
+            result = LSOpenFromURLSpec(&spec, NULL);
+            if (result == kLSNoClassicEnvironmentErr)
+                [NSException raise:@"Ptolemy"
+                            format:@"This game is for Mac OS 9. It needs Classic, which this system does not have."];
+            if (result != noErr)
+                [NSException raise:@"Ptolemy"
+                            format:@"Classic could not open this game (Launch Services %ld).", (long)result];
+        } else {
+            if (kind != PT_GAME_NATIVE)
+                [NSException raise:@"Ptolemy" format:@"Select a game application."];
+            if (![files fileExistsAtPath:shim_path()])
+                [NSException raise:@"Ptolemy" format:@"The shim of Ptolemy Tools is missing."];
+            if (!program)
+                [NSException raise:@"Ptolemy" format:@"The application has no executable."];
+            NSData *head = [[NSFileHandle fileHandleForReadingAtPath:program] readDataOfLength:8];
+            NSMutableDictionary *env =
+                    [NSMutableDictionary dictionaryWithDictionary:[[NSProcessInfo processInfo] environment]];
+            game = [[[NSTask alloc] init] autorelease];
+            [env setObject:shim_path() forKey:@"DYLD_INSERT_LIBRARIES"];
+            [game setEnvironment:env];
+            if ([head length] == 8 && !memcmp([head bytes], "Joy!peff", 8)) { /* CFM: Apple's loader runs it */
+                [game setLaunchPath:@"/System/Library/Frameworks/Carbon.framework/Versions/A/Support/LaunchCFMApp"];
+                [game setArguments:[NSArray arrayWithObject:program]];
+            } else
+                [game setLaunchPath:program];
+            [game launch];
+        }
+    NS_HANDLER
         [NSApp activateIgnoringOtherApps:YES];
         NSRunAlertPanel([[files displayNameAtPath:path] stringByAppendingString:@" could not be started"], @"%@", @"OK",
-                        nil, nil, [x reason]);
+                        nil, nil, [localException reason]);
         return;
-    }
+    NS_ENDHANDLER
     NSMutableArray *recent = [NSMutableArray arrayWithObject:path];
     NSEnumerator *e = [[[NSUserDefaults standardUserDefaults] arrayForKey:@"DrawSprocketGames"] objectEnumerator];
     NSString *other;
@@ -101,13 +135,16 @@ static NSString *shim_path(void) {
             [recent addObject:other];
     [[NSUserDefaults standardUserDefaults] setObject:recent forKey:@"DrawSprocketGames"];
     [self listGames];
-    frontTries = 0;
-    [NSTimer scheduledTimerWithTimeInterval:0.25
-                                     target:self
-                                   selector:@selector(front:)
-                                   userInfo:[NSNumber numberWithInt:[game processIdentifier]]
-                                    repeats:YES];
-    [self append:[[NSString stringWithFormat:@"DrawSprocket game started with the shim: %@\n", path]
+    if (game) {
+        frontTries = 0;
+        [NSTimer scheduledTimerWithTimeInterval:0.25
+                                         target:self
+                                       selector:@selector(front:)
+                                       userInfo:[NSNumber numberWithInt:[game processIdentifier]]
+                                        repeats:YES];
+    }
+    [self append:[[NSString stringWithFormat:@"DrawSprocket game %@: %@\n",
+                                             game ? @"started with the shim" : @"opened in Classic", path]
                          dataUsingEncoding:NSUTF8StringEncoding]];
 }
 - (void)openGame:(id)sender {
@@ -146,11 +183,10 @@ static NSString *shim_path(void) {
     if (n > 65536)
         [[text textStorage] deleteCharactersInRange:NSMakeRange(0, n - 65536)];
     [text scrollRangeToVisible:NSMakeRange([[text string] length], 0)];
-    if (log)
-        @try {
+    if (log) {
+        NS_DURING
             [log writeData:data];
-        } @catch (NSException *e) {
-            (void)e;
+        NS_HANDLER
             [log closeFile];
             [log release];
             log = nil;
@@ -159,7 +195,8 @@ static NSString *shim_path(void) {
                 stopping = YES;
                 [task terminate];
             }
-        }
+        NS_ENDHANDLER
+    }
 }
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     (void)notification;
@@ -194,10 +231,16 @@ static NSString *shim_path(void) {
     iconOff = [[NSImage alloc] initWithContentsOfFile:[[NSBundle mainBundle] pathForResource:@"PtolemyAgentOff" ofType:@"png"]];
     [item setImage:iconOff];
     NSMenu *menu = [[[NSMenu alloc] initWithTitle:@"Ptolemy"] autorelease];
-    NSMenuItem *show = [menu addItemWithTitle:@"Show status and command log" action:@selector(show:) keyEquivalent:@""];
+    [[menu addItemWithTitle:@"About Ptolemy Tools" action:@selector(about:) keyEquivalent:@""] setTarget:self];
+    [menu addItem:[NSMenuItem separatorItem]];
+    /* Checked while the Mac may run commands as this user: Send Files, Shut Down and Restart from the Mac go this way. */
+    allowItem = [menu addItemWithTitle:@"Allow Commands from the Mac" action:@selector(toggle:) keyEquivalent:@""];
+    [allowItem setTarget:self];
+    NSMenuItem *show = [menu addItemWithTitle:[NSString stringWithUTF8String:"Show Command Log\xe2\x80\xa6"]
+                                       action:@selector(show:)
+                                keyEquivalent:@""];
     [show setTarget:self];
-    NSMenuItem *stop = [menu addItemWithTitle:@"Enable / Stop" action:@selector(toggle:) keyEquivalent:@""];
-    [stop setTarget:self];
+    [menu addItem:[NSMenuItem separatorItem]];
     /* Antiochus, Ptolemy's own benchmark, and its demonstration: the applications the Tools installer put beside it. */
     NSMenu *tools = [[[NSMenu alloc] initWithTitle:@"Antiochus"] autorelease];
     /* The ellipsis as UTF-8 bytes: GCC 4.0 does not take a non-ASCII character in an @"" literal. */
@@ -207,7 +250,7 @@ static NSString *shim_path(void) {
     [[tools addItemWithTitle:@"rosettast" action:@selector(rosettast:) keyEquivalent:@""] setTarget:self];
     [[menu addItemWithTitle:@"Antiochus" action:NULL keyEquivalent:@""] setSubmenu:tools];
     [menu addItem:[NSMenuItem separatorItem]];
-    [menu addItemWithTitle:@"Quit Ptolemy Agent" action:@selector(terminate:) keyEquivalent:@"q"];
+    [menu addItemWithTitle:@"Quit Ptolemy Tools" action:@selector(terminate:) keyEquivalent:@"q"];
     [item setMenu:menu];
     if ([[NSFileManager defaultManager] fileExistsAtPath:shim_path()]) {
         games = [[NSMenu alloc] initWithTitle:@"DrawSprocket Games"];
@@ -215,20 +258,25 @@ static NSString *shim_path(void) {
                           action:@selector(openGame:)
                    keyEquivalent:@""] setTarget:self];
         [games addItem:[NSMenuItem separatorItem]];
-        NSMenuItem *g = [[[NSMenuItem alloc] initWithTitle:@"DrawSprocket Games (Cro-Mag Rally)" action:NULL
+        NSMenuItem *g = [[[NSMenuItem alloc] initWithTitle:@"DrawSprocket Games" action:NULL
                                              keyEquivalent:@""] autorelease];
         [g setSubmenu:games];
         [menu insertItem:g atIndex:[menu indexOfItemWithTitle:@"Antiochus"] + 1]; /* above the separator and Quit */
         [self listGames];
     }
     struct utsname os;
-    if (!uname(&os) && atoi(os.release) >= 9) {
-        powerLibrary = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY | RTLD_LOCAL);
-        if (powerLibrary) {
-            sleepGuard.create = dlsym(powerLibrary, "IOPMAssertionCreate");
-            sleepGuard.release = dlsym(powerLibrary, "IOPMAssertionRelease");
+    int darwin = uname(&os) ? 0 : atoi(os.release);
+    int showSleep = darwin >= 9;
+#ifdef PT_TIGER_SLEEP
+    sleepGuard.use_notifications = darwin == 8;
+    showSleep |= sleepGuard.use_notifications;
+#endif
+    if (showSleep) {
+        if (darwin >= 9 && pt_image("/System/Library/Frameworks/IOKit.framework/IOKit")) {
+            sleepGuard.create = pt_symbol("_IOPMAssertionCreate");
+            sleepGuard.release = pt_symbol("_IOPMAssertionRelease");
         }
-        sleepItem = [menu addItemWithTitle:@"Prevent Automatic Guest Sleep"
+        sleepItem = [menu addItemWithTitle:@"Prevent Sleep When Idle"
                                     action:@selector(guestSleep:)
                              keyEquivalent:@""];
         [sleepItem setTarget:self];
@@ -247,7 +295,18 @@ static NSString *shim_path(void) {
      * idle than the worker itself (t952). */
     timer = [[NSTimer scheduledTimerWithTimeInterval:0.5 target:self selector:@selector(poll:) userInfo:nil
                                              repeats:YES] retain];
+    /* also while a quit waits for the worker (NSTerminateLater runs the loop in this mode) */
+    [[NSRunLoop currentRunLoop] addTimer:timer forMode:NSModalPanelRunLoopMode];
     [self toggle:nil];
+}
+/* About Ptolemy Tools, with the version from the bundle. */
+- (void)about:(id)sender {
+    NSMutableString *v = [NSMutableString stringWithString:[[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"]];
+    (void)sender;
+    [v replaceOccurrencesOfString:@"b" withString:@" beta " options:0 range:NSMakeRange(0, [v length])];
+    [PTAboutView showTitle:@"About Ptolemy Tools"
+                      text:[NSString stringWithFormat:@"Ptolemy Tools\nVersion %@\nConnects this Mac OS X with Ptolemy on your Mac\n"
+                                                       "Ptolemy is free software (GPL-2.0-or-later)", v]];
 }
 - (void)show:(id)sender {
     (void)sender;
@@ -316,11 +375,11 @@ static NSString *shim_path(void) {
     [task setStandardError:pipe];
     int fd = [[pipe fileHandleForReading] fileDescriptor];
     fcntl(fd, F_SETFL, O_NONBLOCK);
-    @try {
+    NS_DURING
         [task launch];
         [[pipe fileHandleForWriting] closeFile];
-    } @catch (NSException *e) {
-        [status setStringValue:[e reason]];
+    NS_HANDLER
+        [status setStringValue:[localException reason]];
         [task release];
         task = nil;
         [pipe release];
@@ -329,10 +388,12 @@ static NSString *shim_path(void) {
         [log release];
         log = nil;
         return;
-    }
+    NS_ENDHANDLER
     stopping = NO;
     [toggle setTitle:@"Stop development access"];
     [item setImage:iconOn];
+    [item setTitle:@"Ptolemy: ON"];
+    [allowItem setState:NSOnState];
     [status setStringValue:
                     @"ON - Commands and results are logged below and in ~/Library/Application Support/Ptolemy/agent.log"];
 }
@@ -359,6 +420,8 @@ static NSString *shim_path(void) {
         [log release];
         log = nil;
         [item setImage:iconOff];
+        [item setTitle:@"Ptolemy: OFF"];
+        [allowItem setState:NSOffState];
         [toggle setTitle:@"Enable development access"];
         [toggle setEnabled:YES];
         stopping = NO;
@@ -368,22 +431,20 @@ static NSString *shim_path(void) {
                                         @"OFF - Worker exited (%d). Log retained. If it crashed during a command, restart the guest system before reconnecting.",
                                         result]];
         if (quitting)
-            [NSApp terminate:nil];
+            [NSApp replyToApplicationShouldTerminate:YES];
     }
 }
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)application {
     (void)application;
-    if (task) {
+    if (task) { /* the worker stops first; a log out or shut down waits for it - NSTerminateCancel cancelled them on 10.2 */
         quitting = YES;
         [self toggle:nil];
-        return NSTerminateCancel;
+        return NSTerminateLater;
     }
     return NSTerminateNow;
 }
 - (void)dealloc {
     pt_sleep_guard_set(&sleepGuard, 0);
-    if (powerLibrary)
-        dlclose(powerLibrary);
     [timer invalidate];
     [timer release];
     [[NSStatusBar systemStatusBar] removeStatusItem:item];

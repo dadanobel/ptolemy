@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // `Ptolemy --snapshot DIR`: every state of the launcher's window drawn into PNG files without showing a window (no screen
 // recording permission, no library, no engine): empty, an image dragged over, the new machine's sheet with its disk size,
-// the list with Tiger and Leopard and each one's pane, the settings - in the light and the dark appearance, and again with
+// the list with Tiger and Leopard and each one's pane, the settings, the panes of Panther, Jaguar and Mac OS 9, About Ptolemy
+// and its puzzle - in the light and the dark appearance, and again with
 // reduced transparency. The windows are the real ones (Launcher.swift) over made-up machines.
 // What a snapshot cannot show: the system's live materials (glass, the sidebar's blur) are composed by the window server
 // over what lies behind a window on screen; drawn off screen they are holes. So the list is drawn without the sidebar's
@@ -83,7 +84,7 @@ func productSnapshot(_ directory: String) throws {
     }
     let empty = StageModel(
         guest: nil, status: "Welcome", name: "No machines yet", system: "",
-        specs: "Drop a Tiger or Leopard install DVD image onto this window, or choose New Machine…", note: "",
+        specs: "Drop a Mac OS 9, Jaguar, Panther, Tiger or Leopard install disc image onto this window, or choose New Machine…", note: "",
         primary: "New Machine…", primaryEnabled: true, actionsEnabled: false, busy: false)
     var written = 0, list = ""
     for dark in [false, true] {
@@ -155,6 +156,29 @@ func productSnapshot(_ directory: String) throws {
             ui.sidebar.set(rows, selected: 0)
             ui.stage.show(pane(ready, running: false))
             try write("8-settings", sheet: settings.alert.window.contentView)
+            for (version, build) in [("10.3.9", "7W98"), ("10.2.8", "6R73"), ("9.2.2", "Mac OS 9.2.2")] {
+                var i = Installation(installer: "/CD.iso", installerIdentity: InstallerIdentity(version: version, build: build))
+                i.name = i.installerIdentity.system
+                i.phase = .ready
+                ui.sidebar.set([row(ready, "Stopped"), row(leopard, "Stopped"), row(i, "Stopped")], selected: 2)
+                ui.stage.show(pane(i, running: false))
+                ui.setPrimary("Start \(i.name)", showsWindow: false)
+                try write("9-" + i.name.lowercased().replacingOccurrences(of: " ", with: "-"))
+            }
+            /* About Ptolemy, then a click on its icon: the puzzle. Its window is moved off screen as soon as it shows. */
+            (NSClassFromString("PTAboutView") as AnyObject?)?.perform(NSSelectorFromString("showPtolemy:"), with: "1.0 beta 6 · dev1")
+            guard let about = NSApp.windows.first(where: { $0.title == "About Ptolemy" }), let view = about.contentView else {
+                throw InstallError("No About window (guest/agent/about.h not linked)")
+            }
+            about.setFrameOrigin(NSPoint(x: -30000, y: -29000))
+            about.appearance = look
+            try write("10-about", sheet: view)
+            let click = NSEvent.mouseEvent(
+                with: .leftMouseDown, location: NSPoint(x: view.bounds.midX, y: view.bounds.maxY - 56), modifierFlags: [],
+                timestamp: 0, windowNumber: about.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)
+            if let click { view.mouseDown(with: click) }
+            try write("11-about-puzzle", sheet: view)
+            about.orderOut(nil)
             ui.window.orderOut(nil)
         }
     }

@@ -14,7 +14,12 @@ enum {
     ND_ATAPI_OUT,
     ND_ATAPI_WAIT
 };
+/* One access into the channel's ring of the last 256 (time, register, value, and the state after it), dumped when it is
+ * asked for (log_on). */
+void pt_ata_note(PtAta *, uint16_t at, int write, uint32_t value);
 static inline void nd_ata_irq(PtAta *a, int set) {
+    if (a->log_on && set != a->pending)
+        pt_ata_note(a, 0xfff, 2, (uint32_t)set);
     a->pending = set;
     if (a->irq)
         a->irq(a->opaque, set && !(a->control & 2));
@@ -25,6 +30,15 @@ static inline void nd_ata_done(PtAta *a) {
     a->status = a->optical ? 0x40 : 0x50;
     a->error = 0;
     nd_ata_irq(a, 1);
+}
+/* The end of a PIO data-in command (READ SECTORS/MULTIPLE, IDENTIFY, IDENTIFY PACKET DEVICE): the device asserted INTRQ
+ * before each data block and asserts none after the last one (ATA/ATAPI-6, PIO data-in protocol). The extra one we
+ * raised here was level and never read away by Mac OS 9, whose driver no longer expects it: an interrupt storm (u306). */
+static inline void nd_ata_done_in(PtAta *a) {
+    a->busy = a->retry = 0;
+    a->phase = 0;
+    a->status = a->optical ? 0x40 : 0x50;
+    a->error = 0;
 }
 static inline void nd_ata_error(PtAta *a, unsigned error) {
     a->busy = a->retry = 0;

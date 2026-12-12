@@ -149,6 +149,20 @@ int main(void) {
         assert((g[0] | g[1] << 8 | g[2] << 16 | (uint32_t)g[3] << 24) == 0xff00ff00u); /* the colour owner's pixel */
         draw(x, d, C0, 0x900000, 0.5f, 0, 0, 1);
         assert(pixel(x, d, C0) == 0xff0000ffu);
+        /* Colour first, then an explicit Z clear inside it. Depth written afterwards
+         * must be readable. The colour prefix outside the Z storage must survive. */
+        enum { C6 = 0xc00000, Z6 = C6 + 8 * N * 4, Z7 = 0xd00000 };
+        draw(x, d, C6, Z7, 0.25f, 0, 1, 0);
+        assert(!m->clear(x, d, Z6, 2));
+        draw(x, d, C0, Z6, 0.375f, 1, 0, 0);
+        uint8_t got[4], depth_bytes[4], green[] = {0, 255, 0, 255};
+        assert(optics_depth_pack(2, 0.375f, 0, depth_bytes));
+        finish(x, d, Z6 + (N / 2 * N + N / 2) * 4, got, 4);
+        assert(!memcmp(got, depth_bytes, 4));
+        finish(x, d, C6 + 4 * N * 4, got, 4);
+        assert(!memcmp(got, green, 4));
+        draw(x, d, C6, Z7, 0.125f, 0, 0, 1); /* reuse as colour once more */
+        assert(pixel(x, d, C6) == 0xff0000ffu);
         /* ARGB16161616 drawn with OUT_FMT C4_16_FP (Leopard's GL_RGBA16F FBO, u195 #8): the export holds halves (it held
          * unorm16, 0xffff - a half NaN - for 1.0), and an import reads halves (a pixel outside the scissor survives the
          * round trip). Channels C0..C3 = B, G, R, A (output selects 0: 0x1b). */

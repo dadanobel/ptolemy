@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 enum { RAM = 32 << 20, BASE = 0x20000000, PAGES = RAM / 4096 };
 static uint8_t *ram, access_[PAGES]; /* 0 writable, 1 read-only, 2 unmapped */
@@ -142,13 +143,49 @@ int main(void) {
     const uint32_t avcc = BASE + 0x1000, data = BASE + 0x100000, out = BASE + 0x1000000;
     ram[0x1000] = 1;
 
+    { /* Ptolemy Tools Classic: its three calls need no agent and no user state; each gives a line for the log */
+        char line[PTA_CLASSIC_LINE];
+        memcpy(ram + 0x2ffa, "Mac\xa5OS 9!", 9); /* across a page boundary; a Mac Roman bullet */
+        c->gpr[0] = PTA_MAGIC, c->gpr[3] = PTA_CLASSIC_PULSE, c->gpr[4] = 7;
+        assert(pt_classic_hypercall(c, PTA_INSN, line) == 1 && !strcmp(line, "pulse 7") && c->gpr[3] == PTA_OK);
+        c->gpr[3] = PTA_CLASSIC_ERROR, c->gpr[4] = (uint32_t)-491;
+        assert(pt_classic_hypercall(c, PTA_INSN, line) == 1 && !strcmp(line, "system error -491"));
+        c->gpr[3] = PTA_CLASSIC_TEXT, c->gpr[4] = 0, c->gpr[5] = BASE + 0x2ffa, c->gpr[6] = 9;
+        assert(pt_classic_hypercall(c, PTA_INSN, line) == 1 && !strcmp(line, "DebugStr: Mac?OS 9!") && c->gpr[3] == PTA_OK);
+        protect(BASE + 0x3000, 1, 2); /* the second page gone: nothing is copied, the log says so */
+        c->gpr[3] = PTA_CLASSIC_TEXT, c->gpr[4] = 1;
+        assert(pt_classic_hypercall(c, PTA_INSN, line) == 1 && c->gpr[3] == PTA_FAULT && strstr(line, "not readable"));
+        protect(BASE + 0x3000, 1, 0);
+        c->gpr[3] = PTA_CLASSIC_TEXT, c->gpr[6] = 256; /* longer than a Pascal string */
+        assert(pt_classic_hypercall(c, PTA_INSN, line) == 1 && c->gpr[3] == PTA_FAULT);
+        { /* the host's clock in Mac OS seconds */
+            time_t now = time(NULL);
+            struct tm local;
+            localtime_r(&now, &local);
+            int64_t mac = (int64_t)now + local.tm_gmtoff + 2082844800;
+            c->gpr[3] = PTA_CLASSIC_HOST, c->gpr[4] = 77;
+            assert(pt_classic_hypercall(c, PTA_INSN, line) == 1 && !line[0] && c->gpr[3] == PTA_OK);
+            assert((int64_t)c->gpr[4] - mac >= 0 && (int64_t)c->gpr[4] - mac <= 2);
+            assert(mac > 3786825600ll && "after 1 January 2024 in any time zone");
+            c->gpr[3] = PTA_CLASSIC_HOST + 1; /* the next number is not one of these calls */
+            assert(pt_classic_hypercall(c, PTA_INSN, line) == 0);
+        }
+        c->gpr[3] = PTA_HELLO; /* the agent's calls are not these */
+        assert(pt_classic_hypercall(c, PTA_INSN, line) == 0);
+        c->gpr[3] = PTA_CLASSIC_PULSE;
+        assert(pt_classic_hypercall(c, PTA_INSN + 1, line) == 0);
+    }
     /* no agent: its own calls are not answered at all, the video calls are; supervisor code is denied */
     c->gpr[0] = PTA_MAGIC;
     c->gpr[3] = PTA_HELLO;
     assert(pt_agent_hypercall(c, PTA_INSN, NULL) == 0);
     assert(call(PTA_VIDEO_PROBE, 0, 0, 0, 0) == PTA_OK && r4 == PTV_VERSION && r5 == 1);
+    assert(c->gpr[6] == PTA_PROBE_TOOLS && "what Tools Classic may call: this engine knows it, there is no agent");
+    c->gpr[0] = PTA_MAGIC, c->gpr[3] = PTA_VIDEO_PROBE, c->gpr[6] = 0;
+    assert(pt_agent_hypercall(c, PTA_INSN, (PtAgent *)ram) == 1 && c->gpr[6] == (PTA_PROBE_TOOLS | 1) && "an agent");
     c->msr &= ~(uint32_t)MSR_PR;
-    assert(call(PTA_VIDEO_PROBE, 0, 0, 0, 0) == PTA_DENIED);
+    c->gpr[6] = 0;
+    assert(call(PTA_VIDEO_PROBE, 0, 0, 0, 0) == PTA_DENIED && !c->gpr[6]);
     c->msr |= MSR_PR;
     c->gpr[3] = PTA_VIDEO_CLOSE + 1; /* past the video calls: the agent's, unanswered here */
     assert(pt_agent_hypercall(c, PTA_INSN, NULL) == 0);

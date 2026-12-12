@@ -31,6 +31,12 @@ typedef struct {
     uint64_t fence_waits, completions_deferred, materialize_failures, native_frames, copied_frames, rbbm_reads,
             guard_faults, guard_emulated, guard_groups, direct_switches;
     uint64_t cpu_vram_accesses, cpu_vram_bytes; /* trapped CPU aperture accesses (OPTICS_HITCH) */
+    /* How the guest ends its frames and what it waits for (OPTICS_RATE prints these per second): changes of
+     * CRTC_OFFSET (page flips), 2D copies of 64x64 pixels or more into the picture on screen (the largest one's
+     * size), changes of the 3D colour target, WAIT_UNTIL writes (their bits together), vertical blank interrupts
+     * acknowledged, and reads of the registers a driver polls for the blank. */
+    uint64_t flips, screen_copies, target_changes, wait_untils, vblank_acks, vblank_reads;
+    uint32_t screen_copy_width, screen_copy_height, wait_until_bits;
     int failed; /* GPU/export failure: the CP stopped; only a device reset clears it */
 } OpticsFrontendStats;
 void optics_frontend_stats(const PtRadeon *, OpticsFrontendStats *);
@@ -44,8 +50,8 @@ void optics_frontend_status(PtRadeon *, OpticsStatus *);
 typedef int (*OpticsCpuFault)(void *device, uint64_t offset, uint64_t far, int write, uint64_t pc,
                               uint32_t instruction);
 void optics_frontend_set_cpu_fault(OpticsCpuFault);
-int optics_frontend_cpu_grant(PtRadeon *, uint64_t offset,
-                              int write); /* fast VRAM: stage-2 fault on the CPU view; 1 = re-run, -1 = fatal */
+/* fast VRAM: stage-2 fault on the CPU view; 1 = opened, 2 = was open already (both: re-run), -1 = fatal */
+int optics_frontend_cpu_grant(PtRadeon *, uint64_t offset, int write);
 /* Test hook: every device write-back into guest RAM (physical address, LE dword value), in program order. */
 typedef void (*OpticsWritebackHook)(void *, uint64_t pa, uint32_t value);
 void optics_frontend_set_writeback_hook(OpticsWritebackHook, void *);

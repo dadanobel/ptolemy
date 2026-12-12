@@ -11,6 +11,9 @@
  *   --msaa draws full screen with multisampling and counts antialiased edge pixels (link with ApplicationServices).
  *   --upload re-uploads a format case's texture at 512 x 512 and draws it, for SECONDS (for the CPU profiler).
  *   --alpha checks RGBA bytes converted to GL_RGB5_A1 by the driver texel for texel, at widths from 4 to 512.
+ *   --speed N (before the case prefixes) also times each case: N frames on the accelerated renderer, one draw and
+ *   glFinish each, after one warm-up draw; the line gets us=median/p95/worst and spikes (frames over 4x the median,
+ *   i.e. stalls). The same cases on any Radeon the driver accepts (R200, R300): the software renderer stays the oracle.
  * Build in Tiger: gcc -O2 -o gl-features gl-features.c -framework OpenGL */
 #include <ApplicationServices/ApplicationServices.h>
 #include <OpenGL/OpenGL.h>
@@ -20,7 +23,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
 #include <time.h>
+#include <mach/mach_time.h>
 
 #ifndef GL_TEXTURE_FILTER_CONTROL_EXT
 #define GL_TEXTURE_FILTER_CONTROL_EXT 0x8500
@@ -43,6 +48,14 @@ enum {
     H = 128
 };
 static CGLContextObj ctx[2]; /* 0: accelerated, 1: software */
+static int speed_frames;    /* --speed N */
+static double speed_seconds;
+static unsigned speed_spikes;
+static char speed_note[96];
+static int cmp_u64(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? -1 : x > y;
+}
 static unsigned char soft[W * H * 4], img[2][W * H * 4];
 static float depth[2][W * H];
 
@@ -1583,6 +1596,32 @@ static void layout_textures(void) {
         }
 }
 
+/* --speed: the case drawn speed_frames times on the accelerated renderer, glFinish after each (a frame), after one
+ * warm-up draw (first-use uploads and program builds); median, 95th percentile and worst frame in microseconds. */
+static void time_case(const Case *c) {
+    static uint64_t t[1024];
+    mach_timebase_info_data_t tb;
+    int n = speed_frames > 1024 ? 1024 : speed_frames, i, spikes = 0;
+    double us;
+    mach_timebase_info(&tb);
+    us = (double)tb.numer / tb.denom / 1000.0;
+    CGLSetCurrentContext(ctx[0]);
+    c->draw();
+    glFinish();
+    for (i = 0; i < n; i++) {
+        uint64_t t0 = mach_absolute_time();
+        c->draw();
+        glFinish();
+        t[i] = mach_absolute_time() - t0;
+        speed_seconds += t[i] * us / 1e6;
+    }
+    qsort(t, n, sizeof *t, cmp_u64);
+    for (i = 0; i < n; i++)
+        spikes += t[i] > 4 * t[n / 2];
+    speed_spikes += spikes;
+    snprintf(speed_note, sizeof speed_note, " us=%.0f/%.0f/%.0f spikes=%d", t[n / 2] * us, t[n * 95 / 100] * us,
+             t[n - 1] * us, spikes);
+}
 /* One case: drawn into both contexts (or into the accelerated one, against its expected image), read back, compared and
  * printed; 1 if it failed. */
 static int run_case(const Case *c, const char *out) {
@@ -1599,6 +1638,8 @@ static int run_case(const Case *c, const char *out) {
                missing & 2 ? " software" : "");
         return 0;
     }
+    if (speed_frames)
+        time_case(c);
     error[1] = 0;
     if (c->expect)
         c->expect(img[1]);
@@ -1635,6 +1676,8 @@ static int run_case(const Case *c, const char *out) {
             }
         printf(" channels=%d/%d/%d/%d", m[0], m[1], m[2], m[3]);
     }
+    if (speed_frames)
+        printf("%s", speed_note);
     putchar('\n');
     fflush(stdout);
     if (out) {
@@ -1651,6 +1694,12 @@ int main(int argc, char **argv) {
     if (argc > 2 && !strcmp(argv[1], "--out")) {
         out = argv[2];
         first = 3;
+    }
+    if (argc > first + 1 && !strcmp(argv[first], "--speed")) {
+        speed_frames = atoi(argv[first + 1]);
+        first += 2;
+        if (speed_frames < 1)
+            return 2;
     }
     if (!make_contexts())
         return 2;
@@ -1711,5 +1760,7 @@ int main(int argc, char **argv) {
         }
     }
     printf("failures %d\n", failures);
+    if (speed_frames)
+        printf("speed: %d frames a case, %.3f s timed, %u spikes\n", speed_frames, speed_seconds, speed_spikes);
     return failures > 100 ? 100 : failures;
 }

@@ -149,7 +149,7 @@ struct ide_drive {
 	char		model[41];	/* name */
 	int		nr;
 
-	unsigned long	sectors;
+	unsigned long long	sectors;
 
 	unsigned int	max_sectors;
 

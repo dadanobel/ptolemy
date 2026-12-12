@@ -260,6 +260,43 @@ void pt_screamer_service(PtScreamer *s, uint64_t now) {
     }
     s->native_servicing = 0;
 }
+/* Sound input. The codec delivers samples at its rate whether anyone listens or not, so input descriptors complete and
+ * interrupt on time; with no host microphone the samples are silence. Mac OS 9's sound driver depends on it at start-up:
+ * it stops its input program by setting status bit s0, which the descriptors' branch condition turns into a STOP once
+ * the descriptor in progress completes, and polls ChannelStatus until ACTIVE drops (disassembly of the driver in
+ * "Mac OS ROM" 10.1.1; a parked descriptor kept it there for good). */
+uint64_t pt_screamer_input(PtScreamer *s, PtDma *in, uint64_t now) {
+    /* ponytail: whole nanoseconds per byte, 0.02% fast at 44.1 kHz; an exact phase when a host microphone feeds this */
+    uint64_t per = 1000000000u / (s->rate * 4);
+    if (!(in->regs[1] & PT_DMA_ACTIVE) || in->regs[1] & PT_DMA_PAUSE || now < s->in_ns)
+        s->in_ns = now;
+    for (;;) {
+        PtDmaSlice slice;
+        int busy = 0, k = pt_dma_next(in, &slice);
+        if (k != 1) { /* stopped, dead, or a WAIT or a busy page: no input accumulates meanwhile */
+            s->in_ns = now;
+            return !k && (in->regs[1] & PT_DMA_ACTIVE) ? now + 1000000 : UINT64_MAX;
+        }
+        uint64_t due = (now - s->in_ns) / per;
+        if (due > 65536) { /* a long host stall drops input, as a full FIFO would */
+            due = 65536;
+            s->in_ns = now - due * per;
+        }
+        if (!due)
+            return s->in_ns + slice.length * per;
+        unsigned n = slice.length < due ? slice.length : (unsigned)due;
+        uint8_t *p = slice.input ? pt_ram_use(in->ram, slice.address, n, 1, &busy) : NULL;
+        if (p)
+            memset(p, 0, n);
+        else if (slice.input && busy)
+            return now + 100000;
+        if (!p || pt_dma_advance(in, slice.generation, n)) {
+            pt_dma_fail(in);
+            return UINT64_MAX;
+        }
+        s->in_ns += n * per;
+    }
+}
 uint32_t pt_screamer_read(PtScreamer *s, unsigned offset, uint64_t now) {
     pt_screamer_service(s, now);
     if (offset > 0x50 || (offset & 15))

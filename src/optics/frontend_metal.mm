@@ -55,6 +55,7 @@ struct Surface {
                                                                      * per pixel of R300 colour format fmt; sel: its US_OUT_FMT_0 selects (colour_layout) */
     uint64_t cached_seen = ~0ull; /* cache_adds when draws into it last dropped overlapping cached textures */
     uint8_t aa = 1; /* the R300 samples it is drawn with (GB_AA_CONFIG), 1: single-sample */
+    uint32_t dy0 = 0, dy1 = 0; /* while dirty: the guest rows the GPU wrote, [dy0, dy1) (a write-back reads only them) */
     uint64_t zgpu = 0, zstart = 0, zend = 0;
     uint32_t zpitch = 0;
     PtR2IoToken zwatch{};
@@ -238,17 +239,20 @@ struct KeyEq {
  * below. Micro-tiled (TX_OFFSET [4:3] = 1; Tiger's driver tiles every texture it uploads): each level whole 32-byte
  * micro tiles, 8 bytes by 4 rows for one-byte texels, 32 by 1 for 16-byte elements (DXT3/5 blocks), 16 by 2 otherwise,
  * so a small level's rows and row count are padded; the bytes stay in linear order (the CPU writes through a de-tiling
- * surface, not modelled). Measured with gl-features --layout and Halo's textures (OPTICS_TEXTURE_DUMP). Returns the
- * total. */
-static size_t texture_levels(const OpticsTexture *t, PtR2Levels *lv) {
+ * surface, not modelled). Measured with gl-features --layout and Halo's textures (OPTICS_TEXTURE_DUMP). A Radeon 9000's
+ * one-byte micro tiles are 16 bytes by 2 rows: Tiger's RV250 driver uploads an 8x8 L8 or RGB332 texture as rows of 16
+ * bytes (u407: 2D copies of 16x8 bytes at pitch 16). Returns the total. */
+static size_t texture_levels(const OpticsTexture *t, PtR2Levels *lv, bool r200) {
     size_t total = 0;
     unsigned bpp = t->bpp, micro = (t->tile >> 1 & 3) == 1,
-             tw = bpp == 1    ? 8
-                  : bpp >= 16 ? 32
-                              : 16,
-             th = bpp == 1    ? 4
-                  : bpp >= 16 ? 1
-                              : 2;
+             tw = bpp == 1 && !r200 ? 8
+                  : bpp >= 16 && !r200 ? 32
+                                       : 16,
+             th = bpp == 1 && !r200 ? 4
+                  : bpp >= 16 && !r200 ? 1
+                                       : 2; /* R200: 16 bytes x 2 rows for every format, DXT3/5 blocks too (u413: a
+                                             * 64x16 DXT5's levels at 0, 400, 500, 580, 5c0, 5e0, 600 - each two block
+                                             * rows, the 16-wide ones 16 bytes) */
     lv->levels = t->levels;
     for (unsigned k = 0; k < t->levels; k++) {
         uint32_t w = std::max(1u, t->width >> k), h = std::max(1u, t->height >> k),
@@ -258,7 +262,10 @@ static size_t texture_levels(const OpticsTexture *t, PtR2Levels *lv) {
         if (micro) {
             row = (row + tw - 1) / tw * tw;
             rows = (rows + th - 1) / th * th;
-        }
+        } else if (r200 && t->layout < OPTICS_PIXEL_DXT1)
+            row = (row + 31) & ~(size_t)31; /* R200: linear rows of 32 bytes at least - Mac OS 9's ATI driver stores an 8x16
+                                             * ARGB1555 glyph as 16-byte rows each followed by 16 bytes of padding
+                                             * (b6-005c, Combat Mission's text) */
         lv->row[k] = row;
         lv->face[k] = row * rows;
         lv->offset[k] = total;
@@ -382,6 +389,7 @@ struct Exec {
     uint64_t stats_raw_draws = 0, stats_raw_bytes = 0, stats_vte2_draws = 0;
     uint64_t stats_draws = 0, stats_imports = 0, stats_writebacks = 0, stats_commits = 0, stats_texture_hits = 0,
              stats_texture_uploads = 0, stats_compiles = 0, stats_grown = 0, grown_at = 0; /* frame(): scanout growths */
+    uint64_t stats_tex_grown = 0, tex_grown_at = 0; /* draw(): surfaces grown to a taller texture over them */
     uint64_t stats_skipped = 0; /* async shaders: draws skipped while their shader compiled */
     uint64_t upload_ns = 0;
     uint32_t upload_last[5] =
@@ -406,6 +414,7 @@ struct Exec {
     std::vector<PendingClear> pending;
     std::vector<Depth> depths;
     uint64_t depth_reads_refused = 0, depth_drops = 0;
+    unsigned depth_alias_reports = 0;
     std::vector<Big> big;
     PtR2Texture *snap = nil;
     uint64_t snap_version = 0; /* scanout snapshot in flight */
@@ -552,11 +561,17 @@ struct Exec {
         }
     }
     /* The GPU writes the surface: on the clean->dirty edge its pages become GPU-owned. false: no ownership (fail). */
-    bool touch(Surface &s) {
+    bool touch(Surface &s) { return touch_rows(s, 0, s.height); }
+    /* As touch, for a draw that writes only rows [y0, y1) (its scissor). */
+    bool touch_rows(Surface &s, uint32_t y0, uint32_t y1) {
         if (!s.dirty && !own(s.watch, s.own, s.start, s.end, s.gpu, ""))
             return false;
+        if (!s.dirty)
+            s.dy0 = s.height, s.dy1 = 0;
         s.dirty = true;
         s.version = next_version++;
+        s.dy0 = std::min(s.dy0, std::min(y0, s.height));
+        s.dy1 = std::max(s.dy1, std::min(y1, s.height));
         return true;
     }
     /* The GPU writes a linear depth buffer: on the clean->dirty edge its pages become GPU-owned, so a CPU read exports it. */
@@ -688,8 +703,20 @@ struct Exec {
         NSData *rgba = nil;
         static const int rate = env("OPTICS_RATE", 0) != 0; /* OPTICS_RATE: where a write-back's time goes */
         uint64_t t0 = rate ? now() : 0, t1 = t0, t2 = t0, t3 = t0, pending = committed - finished;
+        /* Only the rows the GPU wrote (draws keep to their scissor): a Mac OS 9 QuickDraw accelerator draws a few rows
+         * between its CPU's writes, and each write-back of the whole screen (5.4 MB read and packed per pixel at
+         * 1472 x 924) made MacBench's graphics wait 36 s on the CP (b6-023a MB2). A fast clear or multisampling: all. */
+        uint32_t y0 = 0, rows_n = s.height;
+        if (s.aa == 1 && !s.clear && s.dy1 > s.dy0 && s.dy1 - s.dy0 < s.height)
+            y0 = s.dy0, rows_n = s.dy1 - s.dy0;
         PtR2Readback *rb = retry(
-                [&] { return owner.on([&] { return [renderer readback:s.target resolveControl:1 error:&e]; }); }, &e);
+                [&] {
+                    return owner.on([&] {
+                        return rows_n == s.height ? [renderer readback:s.target resolveControl:1 error:&e]
+                                                  : [renderer readback:s.target y:y0 height:rows_n resolveControl:1 error:&e];
+                    });
+                },
+                &e);
         if (rb && commit(&e)) {
             if (rate)
                 t1 = t2 = t3 = now();
@@ -706,12 +733,14 @@ struct Exec {
             broken = true;
             return false;
         }
-        std::vector<uint8_t> rows((size_t)s.width * s.height * s.bpp);
+        std::vector<uint8_t> rows((size_t)s.width * rows_n * s.bpp);
         const uint8_t *p = (const uint8_t *)rgba.bytes;
         for (size_t i = 0, o = 0; o < rows.size(); i += 4, o += s.bpp)
             colour_pack(s.fmt, s.sel, p + i, &rows[o]);
         /* The GPU-owned pages receive the export through their captured spans, then open; the clean copy is watched. */
-        PtR2IoResult r = pt_r2_io_write_complete(io(), s.own, rows.data(), rows.size());
+        PtR2IoResult r = rows_n == s.height ? pt_r2_io_write_complete(io(), s.own, rows.data(), rows.size())
+                                            : pt_r2_io_write_complete_range(io(), s.own, rows.data(),
+                                                                            (size_t)y0 * s.width * s.bpp, rows.size());
         s.own = PtR2IoToken{};
         if (r != PT_R2_IO_OK) {
             NSLog(@"optics-frontend: surface write-back at %#llx: %s", (unsigned long long)s.gpu, pt_r2_io_result(r));
@@ -788,6 +817,25 @@ struct Exec {
         return apply_clear(s, optics_frontend_register(dev, 0x4e14), optics_frontend_register(dev, 0x4f28),
                            optics_frontend_register(dev, 0x4f10));
     }
+    /* A Radeon 9000's 24-bit depth words (Z 23:0, stencil 31:24) to the R300's the executor packs (Z 31:8, stencil 7:0),
+     * or back (to_card) - at VRAM, the only place the guest sees them. Other cards and D16: as they are. */
+    void card_depth(uint8_t *p, size_t n, unsigned format, bool to_card) {
+        if (format != 2 || !optics_frontend_r200(dev))
+            return;
+        for (size_t i = 0; i + 4 <= n; i += 4) {
+            uint32_t v;
+            memcpy(&v, p + i, 4);
+            v = to_card ? v >> 8 | v << 24 : v << 8 | v >> 24;
+            memcpy(p + i, &v, 4);
+        }
+    }
+    NSData *card_depth(NSData *data, unsigned format) {
+        if (!data || format != 2 || !optics_frontend_r200(dev))
+            return data;
+        NSMutableData *m = [data mutableCopy];
+        card_depth((uint8_t *)m.mutableBytes, m.length, format, true);
+        return m;
+    }
     /* Uploads rows [first, end) of a depth buffer from VRAM into its GPU storage. */
     bool load_depth(Depth &z, uint32_t first, uint32_t end) {
         if (first == end)
@@ -798,6 +846,7 @@ struct Exec {
         busy = true;
         int ok = optics_frontend_gpu_read(dev, z.zb + (uint64_t)first * z.width * bpp, bytes.data(), n);
         busy = false;
+        card_depth(bytes.data(), n, z.format, false);
         NSError *e = nil;
         if (!ok || !retry(
                            [&] {
@@ -816,6 +865,22 @@ struct Exec {
             return false;
         }
         return true;
+    }
+    void trace_depth_alias(const char *phase, uint64_t start, uint64_t end, const Surface &s) {
+        if (!optics_trace() || depth_alias_reports >= 32)
+            return;
+        depth_alias_reports++;
+        NSLog(@"optics-depth-alias %s Z [%#llx,%#llx) CB %#llx [%#llx,%#llx) %ux%u x%u sample %u version %llu writer %u",
+                  phase, (unsigned long long)start, (unsigned long long)end, (unsigned long long)s.gpu,
+                  (unsigned long long)s.start, (unsigned long long)s.end, s.width, s.height, s.bpp, s.aa,
+                  (unsigned long long)s.version, !!s.own.id);
+    }
+    void trace_depth_owners(const char *phase, uint64_t start, uint64_t end) {
+        if (optics_trace() && start < end)
+            for (auto &s : owned)
+                if (s.own.id && s.start < s.end && (s.start >> 12) <= ((end - 1) >> 12) &&
+                    (start >> 12) <= ((s.end - 1) >> 12))
+                    trace_depth_alias(phase, start, end, s);
     }
     /* A CPU read of a GPU-only depth buffer (glReadPixels of depth): its current rows are written to VRAM first, in the GPU's
      * byte order (the aperture applies ZB_DEPTHPITCH's endian swap for the CPU), as the CPU sees a tiled buffer through a
@@ -855,7 +920,7 @@ struct Exec {
                 &e);
         NSData *data = nil;
         if (rb && commit(&e) && drain())
-            data = owner.on([&] { return [renderer copyDepthReadback:rb format:z.format error:&e]; });
+            data = card_depth(owner.on([&] { return [renderer copyDepthReadback:rb format:z.format error:&e]; }), z.format);
         uint64_t a = z.start + (uint64_t)y0 * stride,
                  n = (uint64_t)(y1 - y0 - 1) * stride + row; /* rows at ZB_DEPTHPITCH */
         if (!data || data.length != row * (y1 - y0) ||
@@ -878,6 +943,7 @@ struct Exec {
             if (shown++ < 8)
                 NSLog(@"optics-frontend: depth %#llx rows %u-%u over a page a GPU colour target owns: stale, dropped",
                       (unsigned long long)z.zb, y0, y1);
+            trace_depth_owners("export", a, a + n);
             z.stale = true;
             return true;
         }
@@ -921,7 +987,7 @@ struct Exec {
                 &e);
         NSData *data = nil;
         if (rb && commit(&e) && drain())
-            data = owner.on([&] { return [renderer copyDepthReadback:rb format:z.format error:&e]; });
+            data = card_depth(owner.on([&] { return [renderer copyDepthReadback:rb format:z.format error:&e]; }), z.format);
         if (!data || data.length != z.end - z.start) {
             NSLog(@"optics-frontend: depth export failed: %@", e);
             broken = true;
@@ -1003,7 +1069,7 @@ struct Exec {
                                    : nil;
         NSData *data = nil;
         if (rb && commit(&e) && drain())
-            data = owner.on([&] { return [renderer copyDepthReadback:rb format:2 error:&e]; });
+            data = card_depth(owner.on([&] { return [renderer copyDepthReadback:rb format:2 error:&e]; }), 2);
         if (!data ||
             data.length != (size_t)W * (y1 - y0) * 4) { /* not exported: the read sees VRAM, the executor goes on */
             if (!depth_reads_refused++)
@@ -1216,6 +1282,22 @@ struct Exec {
     int clear(uint64_t gpu, int plane) {
         bool done = false;
         if (plane == 2) {
+            uint64_t start;
+            if (depth_io() && optics_frontend_vram_offset(dev, gpu, &start)) {
+                for (size_t i = 0; i < owned.size();) {
+                    Surface &s = owned[i];
+                    if (s.start <= start && start < s.end && s.aa == 1 && !s.clear) {
+                        /* The old colour predates this Z clear. Preserve its full contents,
+                         * including pixels outside Z, before releasing the pages for reuse. */
+                        trace_depth_alias("clear", start, start + 1, s);
+                        if (!write_back(s))
+                            return 1;
+                        forget(s);
+                        owned.erase(owned.begin() + i);
+                    } else
+                        i++;
+                }
+            }
             for (auto &z : depths)
                 if (z.zb == gpu) {
                     z.clear = 1;
@@ -1713,9 +1795,12 @@ struct Exec {
             *code = failhard(why, "depth import", nil);
             return nullptr;
         }
-        if (!watch(z.watch, z.start, z.end - z.start) && use_capacity) {
-            *code = failhard(why, "depth extent watch", nil);
-            return nullptr;
+        if (!watch(z.watch, z.start, z.end - z.start)) {
+            trace_depth_owners("bind", z.start, z.end);
+            if (use_capacity) {
+                *code = failhard(why, "depth extent watch", nil);
+                return nullptr;
+            }
         }
         static unsigned shown;
         if (optics_trace() && shown++ < 16)
@@ -1892,10 +1977,10 @@ struct Exec {
         commit(&e);
         (void)drain();
         NSDictionary *g = owner.on([&] { return [renderer diagnostics]; });
-        NSLog(@"optics-frontend: executor draws %llu imports %llu (scanout growths %llu) writebacks %llu commits %llu, textures %llu uploaded %llu reused (%llu GART by content); renderer batches %@, GPU %.3f s, "
+        NSLog(@"optics-frontend: executor draws %llu imports %llu (scanout growths %llu, texture growths %llu) writebacks %llu commits %llu, textures %llu uploaded %llu reused (%llu GART by content); renderer batches %@, GPU %.3f s, "
                "submit->callback mean %@ ns max %@ ns, passes %@, programs %@ (MSL libraries %@; compiling %.1f s, of it MSL %.1f s; %@ libraries took 50 ms or more, the longest %.0f ms; in the background while draws waited: %@ libraries, %.1f s, the longest %.0f ms), backpressure %@; depth storages %zu live, %llu dropped by CPU writes, %llu CPU reads of GPU depth served from VRAM, %llu exports skipped (pending clear, another ZB_FORMAT)",
               (unsigned long long)stats_draws, (unsigned long long)stats_imports, (unsigned long long)stats_grown,
-              (unsigned long long)stats_writebacks,
+              (unsigned long long)stats_tex_grown, (unsigned long long)stats_writebacks,
               (unsigned long long)stats_commits, (unsigned long long)stats_texture_uploads,
               (unsigned long long)stats_texture_hits, (unsigned long long)stats_gart_hits, g[@"epochCompletedBatches"],
               [g[@"epochGPUSeconds"] doubleValue], g[@"epochMeanSubmitToCallbackNS"], g[@"epochMaxSubmitToCallbackNS"],
@@ -2103,18 +2188,49 @@ int Exec::draw(const OpticsDraw *d, const char **why) {
                 continue;
             }
             PtR2Levels lv;
-            size_t n = texture_levels(t, &lv);
+            size_t n = texture_levels(t, &lv, optics_frontend_r200(dev));
             uint64_t to;
             if (optics_frontend_vram_offset(dev, t->offset, &to)) {
                 /* A GPU-owned ARGB8888 (ARGB16161616) surface sampled whole as W8Z8Y8X8 (W16Z16Y16X16): a swizzled view of its target, no readback.
                  * Its top-left part (the window server samples a window's visible width of its padded backing
-                 * store: 892 of 896, 60 of 64): a GPU copy of that rectangle, also without a readback. */
+                 * store: 892 of 896, 60 of 64): a GPU copy of that rectangle, also without a readback.
+                 * Both views have only level zero. A mip chain needs the owned bytes and the other levels in VRAM. */
                 Surface *src = nullptr;
                 for (auto &s : owned)
-                    if (!t->cube && !t->depth && s.gpu == t->offset &&
+                    if (t->levels == 1 && !t->cube && !t->depth && s.gpu == t->offset &&
                         ((s.fmt == 6 && t->format == 0xc) || (s.fmt == 10 && t->format == 0xe)) &&
                         t->pitch == s.width && t->width <= s.width && t->height <= s.height) {
                         src = &s;
+                        break;
+                    }
+                /* Taller than the surface it starts at (Doom 3's _currentRender, 1024x1024 over its 1024x769 frame:
+                 * 1629 write-backs in demo1 and the command thread waiting 22 % of its time, b6-046a; the window server's
+                 * 1472x28 over 1472x22): the surface grows to the texture once - written back, imported again with its
+                 * rows below from VRAM, as the scanout does - and the views below serve it from then on. Draws find a
+                 * surface at least their height. At most one growth per 500 ms (a CPU write drops the taller surface). */
+                for (auto &s : owned)
+                    if (!src && t->levels == 1 && !t->cube && !t->depth && s.gpu == t->offset && s.gpu != d->cb_offset &&
+                        s.aa == 1 && ((s.fmt == 6 && t->format == 0xc) || (s.fmt == 10 && t->format == 0xe)) &&
+                        t->pitch == s.width && t->width <= s.width && t->height > s.height && t->height <= 8192 &&
+                        now() - tex_grown_at >= 500 * NSEC_PER_MSEC) {
+                        const char *gwhy = nullptr;
+                        int gcode = 0;
+                        uint64_t g = s.gpu;
+                        uint32_t gw = s.width;
+                        uint8_t gf = s.fmt, gs = s.sel;
+                        tex_grown_at = now();
+                        src = import(g, gw, t->height, gf, gs, &gwhy, &gcode); /* moves the owned surfaces */
+                        if (!src && broken)
+                            return gcode;
+                        stats_tex_grown += src ? 1 : 0;
+                        if (!ram) {
+                            surface = nullptr;
+                            for (auto &x : owned)
+                                if (x.gpu == d->cb_offset && x.width == W && x.fmt == cfmt)
+                                    surface = &x;
+                            if (!surface)
+                                return fail(why, "colour target dropped by a texture's surface growth", nil);
+                        }
                         break;
                     }
                 if (src && src->target != surface->target) {
@@ -2242,7 +2358,8 @@ int Exec::draw(const OpticsDraw *d, const char **why) {
                      * texture_levels gives, at least 64 KiB), each name once, at most 3000, to work out the driver's layout of mip levels */
                     static const char *dir = getenv("OPTICS_TEXTURE_DUMP"), *skip = getenv("OPTICS_TEXTURE_DUMP_SKIP");
                     static std::vector<std::string> done; /* SKIP: formats as "0c 0f" */
-                    if (dir && t->levels > 1 && done.size() < 3000) {
+                    static const char *at = getenv("OPTICS_TEXTURE_DUMP_AT"); /* development: this texture too, any shape */
+                    if (dir && (t->levels > 1 || t->depth > 1 || (at && strtoul(at, NULL, 16) == t->offset)) && done.size() < 3000) {
                         char code[4];
                         snprintf(code, sizeof code, "%02x", t->format);
                         char p[512];
@@ -2660,7 +2777,8 @@ int Exec::draw(const OpticsDraw *d, const char **why) {
                     memcpy(r.select[k], d->component[k], 4);
                 }
         r.generatedShift = (uint8_t)(d->stipple_shift[0] | d->stipple_shift[1] << 4);
-        if (r.generated && scale != PT_R2_SCALE_ONE)
+        r.stipple = d->poly_stipple;
+        if ((r.generated || r.stipple) && scale != PT_R2_SCALE_ONE)
             r.generatedScale = (uint8_t)scale;
         std::vector<float> vb;
         bool rawFetch = false;
@@ -2726,7 +2844,7 @@ int Exec::draw(const OpticsDraw *d, const char **why) {
                         epilogue[c] = vp[c];
                     epilogue[6] = W;
                     epilogue[7] = surface->height;
-                    epilogue[8] = (float)((d->vte & 0x33f) | (d->depth_enable ? 0x400 : 0));
+                    epilogue[8] = (float)((d->vte & 0x33f) | (d->depth_enable ? 0x400 : 0) | (d->vte & 0x400 ? 0x800 : 0));
                 }
             } else {
                 rawFetch = false;
@@ -2977,10 +3095,13 @@ int Exec::draw(const OpticsDraw *d, const char **why) {
         for (unsigned u = 0; u < 16; u++)
             raster.textureMode[u] = d->border_mode[u] | (uint32_t)d->chroma[u] << 5;
         memcpy(raster.chromaKey, d->chroma_key, sizeof raster.chromaKey);
+        memcpy(raster.stipple, d->stipple_rows, sizeof raster.stipple);
         for (unsigned c = 0; c < 4; c++)
             raster.blendColor[c] = (d->blend_color >> (c == 3 ? 24 : 16 - 8 * c) & 255) / 255.0f; /* ARGB8888 -> RGBA */
         static const float zero[4] = {0, 0, 0, 0};
-        if (!ram && owner.enabled() && !touch(*surface))
+        uint32_t ry0 = (uint32_t)std::max<int32_t>(0, d->scissor[1]),
+                 ry1 = (uint32_t)std::max<int32_t>(0, std::min<int32_t>(d->scissor[3], (int32_t)surface->height));
+        if (!ram && owner.enabled() && !touch_rows(*surface, ry0, ry1))
             return failhard(why, "reserved colour destination", nil);
         if (!retry(
                     [&] {
@@ -2999,7 +3120,7 @@ int Exec::draw(const OpticsDraw *d, const char **why) {
                         return failhard(why, "depth ownership", nil);
                     z.dirty = true; /* other layouts too: VRAM no longer holds it (export_depth) */
                 }
-        if (!ram && !touch(*surface))
+        if (!ram && !touch_rows(*surface, ry0, ry1))
             return failhard(why, "VRAM ownership", nil);
         stats_draws++;
         if (gpu && r.vte == 2)

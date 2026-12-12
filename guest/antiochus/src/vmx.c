@@ -67,3 +67,24 @@ int ant_vmx(const char *id, AntWork *w) {
     w->data = d; w->run = run; w->check = check; w->destroy = destroy;
     ant_number("bytes", VMX_BYTES); return 1;
 }
+
+/* The diagnostic supplies padded input planes, so both aligned LVX reads stay inside each fixture. */
+static vector unsigned char read422(const unsigned char *p) {
+    return vec_perm(vec_ld(0, p), vec_ld(15, p), vec_lvsl(0, p));
+}
+
+void ant_vmx_pack422(const unsigned char *y, const unsigned char *u, const unsigned char *v,
+                     unsigned char *out, unsigned width, unsigned uyvy) {
+    unsigned x;
+    for (x = 0; x < width; x += 16) {
+        vector unsigned char luma = read422(y+x);
+        vector unsigned char chroma = vec_mergeh(read422(u+x/2), read422(v+x/2));
+        vector unsigned char first = uyvy ? chroma : luma, second = uyvy ? luma : chroma;
+        unsigned char block[32] __attribute__((aligned(16)));
+        unsigned count = width - x < 16 ? width - x : 16;
+        vec_st(vec_mergeh(first, second), 0, block);
+        vec_st(vec_mergel(first, second), 16, block);
+        /* A short final group may have as few as two pixels. Preserve the bytes after it. */
+        memcpy(out + 2*x, block, 2*count);
+    }
+}

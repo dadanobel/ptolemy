@@ -7,6 +7,7 @@
   <object source="briq/briq.fs"/>
   <object source="QEMU,VGA.bin" target="fcode" condition="DRIVER_VGA"/>
   <object source="Ptolemy,Radeon.bin" target="fcode" condition="DRIVER_VGA"/>
+  <object source="Ptolemy,VSA100.bin" target="fcode" condition="DRIVER_VGA"/>
  </dictionary>
 
   <dictionary name="openbios-pearpc" init="openbios" target="forth" condition="PEARPC">
@@ -15,6 +16,7 @@
   <object source="pearpc/pearpc.fs"/>
   <object source="QEMU,VGA.bin" target="fcode" condition="DRIVER_VGA"/>
   <object source="Ptolemy,Radeon.bin" target="fcode" condition="DRIVER_VGA"/>
+  <object source="Ptolemy,VSA100.bin" target="fcode" condition="DRIVER_VGA"/>
  </dictionary>
 
   <dictionary name="openbios-qemu" init="openbios" target="forth" condition="QEMU">
@@ -23,6 +25,7 @@
   <object source="qemu/qemu.fs"/>
   <object source="QEMU,VGA.bin" target="fcode" condition="DRIVER_VGA"/>
   <object source="Ptolemy,Radeon.bin" target="fcode" condition="DRIVER_VGA"/>
+  <object source="Ptolemy,VSA100.bin" target="fcode" condition="DRIVER_VGA"/>
  </dictionary>
 
  <dictionary name="openbios-mol" init="openbios" target="forth" condition="MOL">
@@ -31,6 +34,7 @@
   <object source="mol/mol.fs"/>
   <object source="QEMU,VGA.bin" target="fcode" condition="DRIVER_VGA"/>
   <object source="Ptolemy,Radeon.bin" target="fcode" condition="DRIVER_VGA"/>
+  <object source="Ptolemy,VSA100.bin" target="fcode" condition="DRIVER_VGA"/>
  </dictionary>
 
  <!-- HACK ALERT -->

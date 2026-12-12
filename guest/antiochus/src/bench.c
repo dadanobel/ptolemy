@@ -87,7 +87,12 @@ int main(int argc, char **argv) {
     memset(&work, 0, sizeof work);
     if(argc<3 && strstr(argv[0],"/Rosetta"))return ant_panorama("gpu-rosetta",NULL,1)?0:1;
     if(argc==2 && !strcmp(argv[1],"--list-shaders")) return ant_sr_list();
-    if(argc==2 && !strcmp(argv[1],"--list-graphics")) { int rc=ant_cf_list(); return rc?rc:ant_sr_list(); }
+    if(argc==2 && !strcmp(argv[1],"--list-radeon")) return ant_radeon_list();
+    if(argc==2 && !strcmp(argv[1],"--list-graphics")) {
+        int rc=ant_cf_list();
+        if(!rc) rc=ant_sr_list();
+        return rc?rc:ant_radeon_list();
+    }
     if (argc == 2 && !strcmp(argv[1],"--list-conformance")) return ant_cf_list();
     if (argc != 3 || strchr(argv[1], '/') || strlen(argv[1]) > 64) return 64;
     ant_text("protocol", ANT_PROTOCOL); ant_text("version", ANT_VERSION);
@@ -100,6 +105,16 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "gpu-window") || !strcmp(argv[1], "gpu-window-offscreen")) {
         pass=ant_window(argv[1],argv[2]);
         ant_text("status",pass?"pass":"fail");return ferror(stdout)?2:pass?0:1;
+    }
+    if (!strcmp(argv[1], "vmx-media-422")) {
+        /* A scalar fallback here would report coverage of instructions the guest never executed. */
+        if (!ant_has_vmx()) {
+            ant_text("status", "unsupported");
+            return ferror(stdout) ? 2 : 0;
+        }
+        pass = ant_media422();
+        ant_text("status", pass ? "pass" : "fail");
+        return ferror(stdout) ? 2 : pass ? 0 : 1;
     }
     if (!strcmp(argv[1], "cpu-state")) {
         pass = ant_ppc_state();

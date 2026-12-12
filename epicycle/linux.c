@@ -121,11 +121,16 @@ int sys_call(CPU *c) {
     case 232:
         res = 1000;
         break; // set_tid_address
+    case 221: // futex, one thread: FUTEX_WAKE wakes nobody, FUTEX_WAIT finds the word changed (EAGAIN) - glibc aborts
+        res = (r[4] & 127) == 0 ? 11 : 0; // on ENOSYS ("The futex facility returned an unexpected error code")
+        err = (r[4] & 127) == 0;
+        break;
     case 54:
+    case 125:
     case 173:
     case 174:
         res = 0;
-        break; // ioctl, rt_sigaction, rt_sigprocmask
+        break; // ioctl, mprotect (no protections here; glibc's static start needs it), rt_sigaction, rt_sigprocmask
     default:
         fprintf(stderr, "ptolemy: syscall %u not implemented\n", nr);
         res = 38;
@@ -150,7 +155,7 @@ void guest_prepare(CPU *c, int n, char **args) { // ELF, stack and registers; c-
     c->npreg = 1;
     uint32_t top = 0x7fff0000, sp;
     map(c, top - 0x100000, top);
-    // stack: argc, argv[], NULL, envp NULL, auxv {AT_PAGESZ,4096},{AT_NULL}
+    // stack: argc, argv[], NULL, envp NULL, auxv {AT_HWCAP},{AT_PAGESZ,4096},{AT_RANDOM},{AT_NULL}
     uint32_t strs = top - 0x1000, ptrs[64];
     for (int i = 0; i < n && i < 64; i++) {
         size_t l = strlen(args[i]) + 1;
@@ -168,10 +173,14 @@ void guest_prepare(CPU *c, int n, char **args) { // ELF, stack and registers; c-
     p += 4;
     wbe32(c->mem + p, 0);
     p += 4;
-    wbe32(c->mem + p, 6);
-    wbe32(c->mem + p + 4, 4096);
-    wbe32(c->mem + p + 8, 0);
-    wbe32(c->mem + p + 12, 0);
+    /* AT_HWCAP: PPC_FEATURE_32 | HAS_FPU, with PT_G4 also HAS_ALTIVEC (getauxval is how Linux programs - FFmpeg's
+     * checkasm - find VMX); AT_RANDOM: 16 fixed bytes (glibc's static start reads its canary there; fixed, so runs
+     * repeat). */
+    uint32_t rnd = (strs + 15) & ~15u;
+    memset(c->mem + rnd, 0x5a, 16);
+    const uint32_t aux[] = {16, 0x88000000u | (getenv("PT_G4") ? 0x10000000u : 0), 6, 4096, 25, rnd, 0, 0};
+    for (unsigned i = 0; i < 8; i++)
+        wbe32(c->mem + p + 4 * i, aux[i]);
     c->gpr[1] = sp;
 }
 
@@ -234,6 +243,8 @@ void sys_dump(CPU *c) {
 #ifndef PT_HVF
 #include <signal.h>
 #include <ucontext.h>
+#include <asm/sigcontext.h>
+#include <string.h>
 // Bare metal in the stand: RAM is a memfd. With DR=1 JIT code accesses data through an EA window (one each for PR=0
 // and PR=1): window pages are mapped onto RAM pages on access faults, like the ARM tables in the HVF VM.
 static int ramfd;
@@ -269,6 +280,21 @@ static void mmio_emul(CPU *c, ucontext_t *uc,
     }
     uc->uc_mcontext.pc += 4;
     jit_mmio_n++;
+}
+/* NEON register n of a signal frame (its FPSIMD record in __reserved), for jit_restore_vr. */
+static void simd_reg(void *ctx, unsigned n, uint8_t q[16]) {
+    ucontext_t *uc = ctx;
+    for (size_t o = 0; o + 8 <= sizeof uc->uc_mcontext.__reserved;) {
+        const struct _aarch64_ctx *h = (const void *)(uc->uc_mcontext.__reserved + o);
+        if (!h->magic || !h->size)
+            break;
+        if (h->magic == FPSIMD_MAGIC) {
+            memcpy(q, &((const struct fpsimd_context *)h)->vregs[n], 16);
+            return;
+        }
+        o += h->size;
+    }
+    memset(q, 0, 16);
 }
 /* SIGSEGV handler of the standalone runner: emulates MMIO accesses and turns other guest faults into PowerPC
  * exceptions. */
@@ -307,6 +333,7 @@ static void on_segv(int sig, siginfo_t *si, void *uc_) {
             signal(SIGSEGV, SIG_DFL);
             return;
         }
+        jit_restore_vr(c, uc->uc_mcontext.pc, simd_reg, uc);
         c->spr[SPR_DAR] = pg[k];
         c->spr[SPR_DSISR] = why;
         ppc_exception(c, 0x300, c->pc, 0);

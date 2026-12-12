@@ -26,7 +26,17 @@ definitions of the Linux and Mesa Radeon drivers (`radeon_reg.h`, `r300_reg.h`),
 Designing PCI Cards and Drivers, Motorola/Freescale's MPC7450 and AltiVec manuals, and the battery reply format
 in Linux `drivers/macintosh/via-pmu.c`. No source code was copied from them.
 
+## In the application, not in the repository
+
+The Voodoo 5's Mac OS 9 drivers are 3dfx Interactive's: 3Dfx Rave, the Glide 2.x and 3.x libraries, the 3dfx
+Graphics Accelerator extension, 3dfx MacTools, the OpenGL renderer, and the board's ROM image with its display driver.
+The application build takes them from the Macintosh Voodoo 5 CD (`tools/pack-3dfx-classic.py`, verified by SHA-256).
+They are proprietary 3dfx software, included by the maintainer's decision: no other driver runs the card. Five
+instructions of the OpenGL renderer are changed so that it works with the OpenGL of Mac OS 9.2.2
+(`tools/extract-3dfx-driver.py`).
+
 ## Not included
 
-Ptolemy contains no Apple software: no Mac OS, ROMs, kernel extensions, drivers or SDKs. Mac OS X Tiger, its updates
-and Xcode come from the user. The `tests/epicycle/ref/sys*.bin` files are outputs of Ptolemy's own CPU tests.
+Ptolemy contains no Apple software: no Mac OS, ROMs, kernel extensions, drivers, OpenGL or SDKs. Mac OS X and
+Mac OS 9, their updates and Xcode come from the user; for Mac OS 9 Ptolemy also takes Apple's ATA driver from the
+user's CD. The `tests/epicycle/ref/sys*.bin` files are outputs of Ptolemy's own CPU tests.

@@ -52,9 +52,11 @@ typedef struct {
      * (bit j) that are the negated window position shifted right by generatedShift (x 3:0, y 7:4), the polygon stipple's
      * coordinates, component c from select[j][c] (0 x, 1 y, 4 zero, 5 one); discard 0..6: draw.h's source pixel discard.
      * generatedScale: the target's scale (PtR2Target.scale) when it is scaled and generated is set, else 0: the window
-     * position is then taken in guest pixels. pad2 must be zero. */
+     * position is then taken in guest pixels. stipple 1: PtR2Raster.stipple drops fragments (draw.h poly_stipple), the
+     * window position taken as for generated; 2: the last varying's y is the line pattern position, the fragment dropped
+     * where bit (y & 15) of PtR2Raster.stipple[0] is clear (that varying feeds no pixel program input). */
     uint8_t fog, fogSelect, fogOutput, clipPlanes, flat, rop, textureFixed, generated, generatedShift, discard,
-            generatedScale, pad2;
+            generatedScale, stipple;
 } PtR2Route;
 typedef struct {
     uint8_t compare, fail, depthFail, pass;
@@ -88,6 +90,7 @@ typedef struct {
     float lodBias[16], border[16][4], chromaKey[16][4];
     uint32_t textureMode[16];
     uint8_t fill;
+    uint32_t stipple[32]; /* PtR2Route.stipple */
 } PtR2Raster;
 /* A texture upload with mip levels: level k (max(1, size >> k) texels) of face f starts at offset[k] +
  * f * face[k] in the bytes, with rows of row[k] bytes. */
@@ -299,6 +302,9 @@ typedef struct {
 - (PtR2Texture *)snapshot:(PtR2Target *)target resolveControl:(uint32_t)control error:(NSError **)error;
 - (PtR2Frame *)frame:(PtR2Texture *)completedSnapshot error:(NSError **)error;
 - (PtR2Readback *)readback:(PtR2Target *)target resolveControl:(uint32_t)control error:(NSError **)error;
+/* Guest rows [y0, y0 + height) only (a write-back of the rows draws touched). */
+- (PtR2Readback *)readback:(PtR2Target *)target y:(uint32_t)y0 height:(uint32_t)height resolveControl:(uint32_t)control
+                     error:(NSError **)error;
 /* Copy only after its own successful completion; pending/stale/failed returns nil. Tight RGBA8 rows. */
 - (NSData *)copyReadback:(PtR2Readback *)readback error:(NSError **)error;
 /* One commit for many jobs. Admission/backpressure returns an error, never waits for the GPU.

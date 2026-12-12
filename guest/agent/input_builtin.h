@@ -2,14 +2,13 @@
 #ifndef PT_INPUT_BUILTIN_H
 #define PT_INPUT_BUILTIN_H
 #include <CoreFoundation/CoreFoundation.h>
-#include <dlfcn.h>
+#include "image.h"
 /* Tiger KL APIs, public 10.4 ABI. Dynamic lookup keeps an absent service a
  * reported incompatibility instead of an unresolved symbol or guessed layout. */
 typedef struct {
     int16_t v, h;
 } PtGlobalPoint;
 static struct {
-    void *handle;
     int32_t (*count)(CFIndex *);
     int32_t (*at)(CFIndex, void **);
     int32_t (*property)(void *, uint32_t, const void **);
@@ -23,21 +22,19 @@ static struct {
 static void pt_input_guest_begin(unsigned caps) {
     if (!(caps & PTA_CAP_POINTER))
         return;
-    pt_input_api.handle = dlopen("/System/Library/Frameworks/Carbon.framework/Carbon", RTLD_LAZY | RTLD_LOCAL);
-    void *q = dlopen("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices",
-                     RTLD_LAZY | RTLD_LOCAL);
-    if (pt_input_api.handle) {
-        *(void **)&pt_input_api.count = dlsym(pt_input_api.handle, "KLGetKeyboardLayoutCount");
-        *(void **)&pt_input_api.at = dlsym(pt_input_api.handle, "KLGetKeyboardLayoutAtIndex");
-        *(void **)&pt_input_api.property = dlsym(pt_input_api.handle, "KLGetKeyboardLayoutProperty");
-        *(void **)&pt_input_api.select = dlsym(pt_input_api.handle, "KLSetCurrentKeyboardLayout");
-        *(void **)&pt_input_api.mouse = dlsym(pt_input_api.handle, "GetGlobalMouse");
+    /* 10.2 has no CGCursorIsVisible: the cursor is then reported visible */
+    if (pt_image("/System/Library/Frameworks/Carbon.framework/Carbon")) {
+        *(void **)&pt_input_api.count = pt_symbol("_KLGetKeyboardLayoutCount");
+        *(void **)&pt_input_api.at = pt_symbol("_KLGetKeyboardLayoutAtIndex");
+        *(void **)&pt_input_api.property = pt_symbol("_KLGetKeyboardLayoutProperty");
+        *(void **)&pt_input_api.select = pt_symbol("_KLSetCurrentKeyboardLayout");
+        *(void **)&pt_input_api.mouse = pt_symbol("_GetGlobalMouse");
     }
-    if (q) {
-        *(void **)&pt_input_api.main_display = dlsym(q, "CGMainDisplayID");
-        *(void **)&pt_input_api.width = dlsym(q, "CGDisplayPixelsWide");
-        *(void **)&pt_input_api.height = dlsym(q, "CGDisplayPixelsHigh");
-        *(void **)&pt_input_api.visible = dlsym(q, "CGCursorIsVisible");
+    if (pt_image("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")) {
+        *(void **)&pt_input_api.main_display = pt_symbol("_CGMainDisplayID");
+        *(void **)&pt_input_api.width = pt_symbol("_CGDisplayPixelsWide");
+        *(void **)&pt_input_api.height = pt_symbol("_CGDisplayPixelsHigh");
+        *(void **)&pt_input_api.visible = pt_symbol("_CGCursorIsVisible");
     }
 }
 static int pt_input_builtin(uint32_t token, uint32_t job, char **argv, unsigned *status) {
@@ -102,7 +99,7 @@ static int pt_input_builtin(uint32_t token, uint32_t job, char **argv, unsigned 
 static int pt_input_guest_tick(uint32_t token, uint64_t now) {
     static uint64_t last;
     static uint32_t sent[5];
-    if (!pt_input_api.visible || !pt_input_api.mouse || !pt_input_api.width || !pt_input_api.height ||
+    if (!pt_input_api.mouse || !pt_input_api.width || !pt_input_api.height ||
         !pt_input_api.main_display || (last && now >= last && now - last < 50))
         return 0;
     last = now;
@@ -112,7 +109,7 @@ static int pt_input_guest_tick(uint32_t token, uint64_t now) {
     pt_input_api.mouse(&point);
     uint8_t wire[24];
     uint32_t value[6] = {1,
-                         pt_input_api.visible() ? 1u : 2u,
+                         !pt_input_api.visible || pt_input_api.visible() ? 1u : 2u,
                          (uint32_t)(int32_t)point.h,
                          (uint32_t)(int32_t)point.v,
                          width,

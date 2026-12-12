@@ -404,55 +404,74 @@ static inline int is_leap(int year)
     return ((year % 4 == 0) && (year % 100 != 0)) || (year % 400 == 0);
 }
 
+/* Seconds since 1904-01-01 <-> second minute hour day month year (day and month from 1), exact over leap years
+ * (Ptolemy: the year was estimated as days * 100 / 36525, a day off in and around leap years). */
+static void mac_secs_to_date(uint32_t now, ucell *t)
+{
+    uint32_t days = now / 86400, rest = now % 86400;
+    int year = 1904, month = 0;
+    const int *dm;
+
+    while (days >= (uint32_t)(is_leap(year) ? 366 : 365))
+        days -= is_leap(year++) ? 366 : 365;
+    dm = is_leap(year) ? days_month_leap : days_month;
+    while (month < 11 && days >= (uint32_t)dm[month])
+        days -= dm[month++];
+    t[0] = rest % 60;
+    t[1] = rest / 60 % 60;
+    t[2] = rest / 3600;
+    t[3] = days + 1;
+    t[4] = month + 1;
+    t[5] = year;
+}
+
+/* Seconds from 1 January 1904, the Mac's epoch, to this date. */
+static uint32_t mac_date_to_secs(ucell second, ucell minute, ucell hour, ucell day, ucell month, ucell year)
+{
+    const int *dm = is_leap(year) ? days_month_leap : days_month;
+    uint32_t days = day - 1;
+    ucell i;
+
+    for (i = 1904; i < year; i++)
+        days += is_leap(i) ? 366 : 365;
+    for (i = 1; i < month && i <= 12; i++)
+        days += dm[i - 1];
+    return ((days * 24 + hour) * 60 + minute) * 60 + second;
+}
+
+/* mac-secs->ansi ( seconds -- second minute hour day month year ) and ansi->mac-secs ( second minute hour day month
+ * year -- seconds ): Apple Open Firmware's date words; Apple Service Diagnostic's SecsToDate and DateToSecs interpret
+ * them, with the array year, month, day, hour, minute, second - year on top, as get-time leaves it (Ptolemy). */
+void of_mac_secs_to_ansi(void)
+{
+    ucell t[6];
+    int i;
+
+    mac_secs_to_date(POP(), t);
+    for (i = 0; i < 6; i++)
+        PUSH(t[i]);
+}
+
+void of_ansi_to_mac_secs(void)
+{
+    ucell year = POP(), month = POP(), day = POP(), hour = POP(), minute = POP(), second = POP();
+
+    PUSH(mac_date_to_secs(second, minute, hour, day, month, year));
+}
+
 static void rtc_get_time(int *idx)
 {
     uint8_t obuf[4], olen;
-    ucell second, minute, hour, day, month, year;
-    uint32_t now;
-    int current;
-    const int *days;
+    ucell t[6];
+    int i;
 
     olen = 4;
     pmu_request(main_pmu, PMU_READ_RTC, 0, NULL, &olen, obuf);
 
     /* seconds since 01/01/1904 */
-    now = (obuf[0] << 24) + (obuf[1] << 16) + (obuf[2] << 8) + obuf[3];
-
-    second =  now % 60;
-    now /= 60;
-
-    minute = now % 60;
-    now /= 60;
-
-    hour = now % 24;
-    now /= 24;
-
-    year = now * 100 / 36525;
-    now -= year * 36525 / 100;
-    year += 1904;
-
-    days = is_leap(year) ?  days_month_leap : days_month;
-
-    current = 0;
-    month = 0;
-    while (month < 12) {
-        if (now <= current + days[month]) {
-            break;
-        }
-
-        current += days[month];
-        month++;
-    }
-    month++;
-
-    day = now - current;
-
-    PUSH(second);
-    PUSH(minute);
-    PUSH(hour);
-    PUSH(day);
-    PUSH(month);
-    PUSH(year);
+    mac_secs_to_date(((uint32_t)obuf[0] << 24) | (obuf[1] << 16) | (obuf[2] << 8) | obuf[3], t);
+    for (i = 0; i < 6; i++)
+        PUSH(t[i]);
 }
 
 /*
@@ -460,14 +479,26 @@ static void rtc_get_time(int *idx)
  *
  */
 
+/* get-rtc ( -- seconds ): Apple Open Firmware's word for the PMU clock, seconds since 1904-01-01; Apple's Field
+ * Diagnostics (ASD's "diags") interprets it for its clock (Ptolemy). Bound as a global word in arch_of_init: bound here,
+ * inside the PMU node's creation, it would belong to that node's vocabulary. */
+void pmu_get_rtc(void)
+{
+    uint8_t obuf[4], olen = 4;
+
+    if (!main_pmu) {
+        PUSH(0);
+        return;
+    }
+    pmu_request(main_pmu, PMU_READ_RTC, 0, NULL, &olen, obuf);
+    PUSH(((ucell)obuf[0] << 24) | (obuf[1] << 16) | (obuf[2] << 8) | obuf[3]);
+}
+
 static  void rtc_set_time(int *idx)
 {
     uint8_t ibuf[4];
     ucell second, minute, hour, day, month, year;
-    const int *days;
     uint32_t now;
-    unsigned int nb_days;
-    int i;
 
     year = POP();
     month = POP();
@@ -475,20 +506,36 @@ static  void rtc_set_time(int *idx)
     hour = POP();
     minute = POP();
     second = POP();
-
-    days = is_leap(year) ?  days_month_leap : days_month;
-    nb_days = (year - 1904) * 36525 / 100 + day;
-    for (i = 0; i < month - 1; i++) {
-        nb_days += days[i];
-    }
-
-    now = (((nb_days * 24) + hour) * 60 + minute) * 60 + second;
+    now = mac_date_to_secs(second, minute, hour, day, month, year);
 
     ibuf[0] = now >> 24;
     ibuf[1] = now >> 16;
     ibuf[2] = now >> 8;
     ibuf[3] = now;
     pmu_request(main_pmu, PMU_SET_RTC, 4, ibuf, NULL, NULL);
+}
+
+/* get-time ( -- second minute hour day month year ) and set-time ( second minute hour day month year -- ) as global
+ * words, with the rtc node's stack effects: Apple Hardware Test's diags interprets both (Ptolemy). */
+void pmu_get_time(void)
+{
+    if (!main_pmu) {
+        PUSH(0); PUSH(0); PUSH(0); PUSH(1); PUSH(1); PUSH(1904);
+        return;
+    }
+    rtc_get_time(NULL);
+}
+
+/* set-time ( second minute hour day month year -- ), bound for every package: the PMU's clock; without a PMU the
+ * arguments are dropped. */
+void pmu_set_time(void)
+{
+    if (!main_pmu) {
+        for (int i = 0; i < 6; i++)
+            POP();
+        return;
+    }
+    rtc_set_time(NULL);
 }
 
 NODE_METHODS(rtc) = {

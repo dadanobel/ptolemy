@@ -585,9 +585,10 @@ ofmem_init(void)
 {
     ofmem_t *ofmem = ofmem_arch_get_private();
 
-    /* Mark the first 4 pages as non-free */
-    ofmem_claim_phys(0, 4 * PAGE_SIZE, 0);
-    ofmem_claim_virt(0, 4 * PAGE_SIZE, 0);
+    /* Mark the exception vectors (0x0 - 0x2530) as non-free: the first 3 pages. Apple's Field Diagnostics (INDY,
+     * Apple Service Diagnostic CD) claims 0x3000 - 0x10000 for its scratch, as Apple's firmware leaves it free. */
+    ofmem_claim_phys(0, 3 * PAGE_SIZE, 0);
+    ofmem_claim_virt(0, 3 * PAGE_SIZE, 0);
 
     /* Map everything at the top of physical RAM 1:1, minus the OpenBIOS ROM in RAM copy */
     ofmem_claim_phys(get_ram_top(), get_hash_base() + HASH_SIZE - get_ram_top(), 0);

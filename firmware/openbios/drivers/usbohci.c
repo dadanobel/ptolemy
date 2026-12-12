@@ -42,6 +42,7 @@
 #include <drivers/usb.h>
 #include "usbohci_private.h"
 #include "usbohci.h"
+#include "libc/byteorder.h"
 
 static void ohci_start (hci_t *controller);
 static void ohci_stop (hci_t *controller);
@@ -919,6 +920,14 @@ int ob_usb_ohci_init (const char *path, uint32_t addr)
 	}
 	if ( i < 128 )
 		ob_usb_hid_add_keyboard(path);
+	for (i = 0; i < 128; i++) { /* the machine's absolute pointer: the "mouse" of Open Firmware */
+		device_descriptor_t *dd = ctrl->devices[i] ? (device_descriptor_t *)ctrl->devices[i]->descriptor : NULL;
+
+		if (dd && __le16_to_cpu(dd->idVendor) == 0x1209 && __le16_to_cpu(dd->idProduct) == 0x0001) {
+			ob_usb_hid_add_mouse(path);
+			break;
+		}
+	}
 
 	return 1;
 }

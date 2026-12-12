@@ -105,9 +105,10 @@ static int vec_float(CPU *c, unsigned xo, unsigned va, const uint8_t *a, const u
             }
             integer = 1;
         } else if (low == 46 || low == 47) {
-            f = fmaf(af, kf, low == 46 ? bf : -bf);
-            if (low == 47)
-                f = -f;
+            /* volatile: -(a * c - b) keeps the sign of an exact zero (-0); an optimizer may otherwise fold the
+             * negation into the fused operation as b - a * c, which is +0 (gcc -O2 does) */
+            volatile float t = fmaf(af, kf, low == 46 ? bf : -bf);
+            f = low == 47 ? -t : t;
             if (nan32(au) || nan32(bu) || nan32(ku)) {
                 u = (nan32(au) ? au : nan32(bu) ? bu : ku) | 0x400000;
                 integer = 1;

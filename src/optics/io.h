@@ -73,6 +73,9 @@ PtR2IoResult pt_r2_io_watch(PtR2Io *, uint64_t, size_t, PtR2IoToken *);
 PtR2IoResult pt_r2_io_write_begin(PtR2Io *, uint64_t, size_t, PtR2IoToken *);
 PtR2IoResult pt_r2_io_write_abort(PtR2Io *, PtR2IoToken);
 PtR2IoResult pt_r2_io_write_complete(PtR2Io *, PtR2IoToken, const void *, size_t);
+/* As pt_r2_io_write_complete, but only bytes [lo, lo + n) of the transfer come from data; the rest of its pages keep
+ * the bytes they hold (the GPU did not write there). */
+PtR2IoResult pt_r2_io_write_complete_range(PtR2Io *, PtR2IoToken, const void *data, size_t lo, size_t n);
 void pt_r2_io_stats(const PtR2Io *, PtR2IoStats *);
 const char *pt_r2_io_result(PtR2IoResult);
 #endif

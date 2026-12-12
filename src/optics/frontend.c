@@ -22,6 +22,8 @@
 #include "frontend.h"
 #include <time.h>
 #include "r300_state.h"
+#include "r100.h"
+#include "r200.h"
 #include "ring.h"
 #include "command_stream.h"
 #include "foundation/pm4.h"
@@ -29,6 +31,7 @@
 #include "io.h"
 #include "guard.h"
 #include "timeline.h"
+#include "gui2d.h"
 #include <sys/mman.h>
 #include <errno.h>
 #include <pthread.h>
@@ -54,6 +57,7 @@ enum {
     MC_AGP_LOCATION = 0x014c,
     AGP_BASE = 0x0170,
     AIC_CNTL = 0x01d0,
+    AIC_PT_BASE = 0x01d8, /* the PCI GART's page table on an R100 (radeon_reg.h); the other cards': PCIGART_PT_BASE */
     AIC_LO_ADDR = 0x01dc,
     AIC_HI_ADDR = 0x01e0,
     CRTC_H_TOTAL_DISP = 0x0200,
@@ -69,6 +73,8 @@ enum {
     CP_RB_RPTR_ADDR = 0x070c,
     CP_RB_RPTR = 0x0710,
     CP_RB_WPTR = 0x0714,
+    CP_CSQ_CNTL = 0x0740,
+    PM4_FIFO_DATA = 0x1000, /* to 0x13ff: the command queue's data port in the PIO modes */
     CP_IB_BASE = 0x0738,
     CP_IB_BUFSZ = 0x073c,
     SCRATCH_UMSK = 0x0770,
@@ -97,6 +103,7 @@ enum {
     REG_BYTES = 0x10000,
     FRAME_SLOTS = 3,
     RING_BUDGET = 4096,
+    PIO_WORDS = 256, /* the command queue in the PIO modes: a power of two, at most 512 (CP_CSQ_CNTL's count) */
     IB_DEPTH = 4,
     IB_WORDS = 1u << 20,
     LOG_LIMIT = 32,
@@ -156,6 +163,7 @@ struct PtRadeon {
     uint32_t dst_offset, dst_pitch, src_offset, src_pitch;
     unsigned boot_swap;
     int surface_written, in_executor, direction_written;
+    PtGui2d g2d; /* the 2D engine's state as its registers were written, for blit_reference */
     struct {
         uint8_t *row;
         uint32_t offset, pitch, dx, dy, w, h, bytes, at, y, clip, left, top, right, bottom;
@@ -164,8 +172,12 @@ struct PtRadeon {
     int ring_ready, ring_stalled, frame_pending;
     _Atomic int cp_wait;
     uint32_t ring_words; /* cp_wait: read by completion threads */
+    uint32_t pio[PIO_WORDS], pio_wptr; /* cp_pio: the words written to PM4_FIFO_DATA; the ring object reads them */
     OpticsCommandStream *stream;
     OpticsR300State *r300;
+    OpticsR200 *r200; /* PT_RADEON_ID=4966 (--radeon-id): the card is a Radeon 9000, its 3D state is translated (r200.h) */
+    OpticsR100 *r100; /* PT_RADEON_ID=5157 or 5144: a Radeon 7500 or the first Radeon; r200 is set too (r100.h) */
+    uint32_t r100_format; /* the VC_FORMAT of the R100 draw packet being run */
     void *exec; /* executor instance (create/destroy/reset with this device) */
     /* VRAM page ownership (io: GPU-owned destinations, watched GPU copies, versions) and its 16 KiB groups.
      * direct: the CPU view of aperture fb_ap is mapped (fast VRAM, below; OPTICS_DIRECT_VRAM=0 traps every access). */
@@ -196,11 +208,14 @@ struct PtRadeon {
     pthread_mutex_t frame_lock;
     pthread_t owner;
     Slot slot[FRAME_SLOTS];
+    const uint8_t *monitor; /* pt_radeon_monitor */
+    uint32_t monitor_w, monitor_h;
+    int monitor_new;
     uint32_t published_mode[5];
     OpticsFrontendStats stats;
     unsigned logged;
     /* OPTICS_RATE=1 (development): per host second, CP time, draw build and executor, GPU work; CP thread: lock hand-overs */
-    uint64_t rate_last, rate_cp, rate_build, rate_exec, rate_prev[4], rate_yields, rate_io[2];
+    uint64_t rate_last, rate_cp, rate_build, rate_exec, rate_prev[4], rate_yields, rate_io[2], rate_swap[9];
     int rate_depth;
     uint64_t rate_slow, rate_slow_lock, rate_slow_own;
     uint32_t rate_slow_at; /* OPTICS_RATE: CPU VRAM accesses over 20 us: lock wait, materialize */
@@ -406,9 +421,10 @@ int optics_trace(void) {
 }
 /* OPTICS_REG_LOG=FILE (development): while FILE.on exists (polled every 50 ms), one line per write to the SURFACE and 2D
  * registers (0x0b00..0x0b8c, 0x1400..0x1707 without scratch), per blit with its resolved operands and per 3D draw with
- * RB3D_COLOROFFSET0/PITCH0 and TX_OFFSET/FORMAT0..2 of each enabled unit, per 3D register write and CPU read (0x2000..0x4fff),
- * and per refused packet3 with its words;
- * host monotonic seconds; at most 400000 lines.
+ * RB3D_COLOROFFSET0/PITCH0 and TX_OFFSET/FORMAT0..2 of each enabled unit, per 3D register write (0x1c00..0x4fff: from
+ * 0x1c00 the R200's colour target, depth and PP registers) and CPU read (0x2000..0x4fff), per refused packet3 with its
+ * words, and for the first 64 refused and 64 executed R200 draws the state they saw ("r200" line);
+ * host monotonic seconds; at most 2000000 lines.
  * SURFACE and memory-controller/GART writes (MC_FB/AGP_LOCATION, AGP_BASE, AIC, PCIGART_PT_BASE; rare) are logged from the start. Returns the stream with the time stamp written, or NULL. */
 static FILE *reg_log(int always) {
     static FILE *f;
@@ -432,8 +448,8 @@ static FILE *reg_log(int always) {
         if (was && !on)
             fflush(f);
     }
-    if ((!on && !always) || lines >= 400000) {
-        if (lines == 400000) {
+    if ((!on && !always) || lines >= 2000000) {
+        if (lines == 2000000) {
             lines++;
             fflush(f);
         }
@@ -453,7 +469,7 @@ enum {
     GRANULE = 16384
 };
 static unsigned aperture_xor(const PtRadeon *d, int ap1);
-static unsigned cpu_xor(const PtRadeon *d, int ap1, uint32_t off);
+static unsigned cpu_xor(const PtRadeon *d, int ap1, uint32_t off, int wr);
 static int region_in(const PtRadeon *d, uint64_t lo, uint64_t hi) { /* a SURFACE region meets [lo,hi) */
     for (int i = 0; i < 8; i++) {
         uint32_t a = d->reg[(0x0b04 + 16 * i) / 4], b = d->reg[(0x0b08 + 16 * i) / 4];
@@ -478,15 +494,15 @@ static void lanes(uint8_t *view, uint8_t *vram, size_t n, unsigned x, int to_vie
     }
 }
 /* Copies one granule between VRAM and the CPU's view of it (to_view: VRAM to view), with the byte lanes of its
- * aperture or SURFACE region. */
-static void view_copy(PtRadeon *d, size_t g, int to_view) {
+ * aperture or SURFACE region - a region's for CPU writes when wr (a Radeon 9000's differ from its reads: cpu_xor). */
+static void view_copy(PtRadeon *d, size_t g, int to_view, int wr) {
     uint64_t lo = (uint64_t)g * GRANULE;
     if (!region_in(d, lo, lo + GRANULE)) {
         lanes(d->view + lo, d->vram + lo, GRANULE, aperture_xor(d, (int)d->fb_ap), to_view);
         return;
     }
     for (uint64_t a = lo; a < lo + GRANULE; a += 4)
-        lanes(d->view + a, d->vram + a, 4, cpu_xor(d, (int)d->fb_ap, (uint32_t)a), to_view);
+        lanes(d->view + a, d->vram + a, 4, cpu_xor(d, (int)d->fb_ap, (uint32_t)a, wr), to_view);
 }
 /* Before a device use of VRAM [off,off+n): each granule the CPU holds comes back - its view protected first, then the
  * CPU's bytes converted to VRAM order with the bookkeeping of a CPU write (versions of GPU copies, republication). */
@@ -507,7 +523,7 @@ static int view_sync(PtRadeon *d, uint64_t off, uint64_t n) {
         d->view_count--;
         if (st != 2)
             continue;
-        view_copy(d, g, 0);
+        view_copy(d, g, 0, 1);
         d->vram_writes++;
         d->stats.guard_groups++;
         if (pt_r2_io_before_physical(d->io, 0, (uint64_t)g * GRANULE, GRANULE, 1) != PT_R2_IO_OK) {
@@ -557,7 +573,7 @@ static int guard_apply(void *ctx, int ram, uint64_t group, size_t granule, PtR2I
         if (d->config.vram_protect(d->config.map_opaque, (uint64_t)g * GRANULE, GRANULE, 0))
             return 0;
         if (d->view_state[g] == 2) {
-            view_copy(d, g, 0);
+            view_copy(d, g, 0, 1);
             d->vram_writes++;
         }
         d->view_state[g] = 0;
@@ -571,7 +587,8 @@ int optics_frontend_cpu_sync(PtRadeon *d, uint64_t off, uint64_t n) {
     return d ? view_sync(d, off, n) : -1;
 }
 /* The CPU's stage-2 fault on the view (cpu_guard.c): GPU results exported (a write also drops GPU copies), the granule
- * converted to CPU order and opened - read-only for a read - and the access runs again. 1 = re-run, -1 = fatal. */
+ * converted to CPU order and opened - read-only for a read - and the access runs again. 1 = opened, re-run; 2 = it
+ * was open for this access already, nothing to grant (re-run: cpu_guard.c counts these); -1 = fatal. */
 int optics_frontend_cpu_grant(PtRadeon *d, uint64_t off, int write) {
     if (!d || off >= d->vram_bytes)
         return -1;
@@ -579,14 +596,15 @@ int optics_frontend_cpu_grant(PtRadeon *d, uint64_t off, int write) {
     size_t g = off / GRANULE;
     uint64_t lo = (uint64_t)g * GRANULE;
     uint8_t st = d->direct ? d->view_state[g] : 0;
-    int r = 1;
+    int r = 2;
     if (!d->direct)
         r = -1;
     else if (st != 2 && (st != 1 || write)) {
+        r = 1;
         if (own_check(d, lo, GRANULE, write))
             r = -1; /* also takes a read copy back first (1 -> 0) */
         else {
-            view_copy(d, g, 1);
+            view_copy(d, g, 1, write); /* a granule opened for writing round-trips with the write lanes */
             if (d->config.vram_protect(d->config.map_opaque, lo, GRANULE, write ? 3u : 1u))
                 r = -1;
             else {
@@ -717,7 +735,11 @@ static int translate(PtRadeon *d, uint64_t gpu, Span *s) {
     }
     uint32_t lo = d->reg[AIC_LO_ADDR / 4], hi = d->reg[AIC_HI_ADDR / 4];
     if ((d->reg[AIC_CNTL / 4] & 1) && gpu >= lo && gpu <= hi) {
-        const uint8_t *e = ram_at(d, (uint64_t)d->reg[PCIGART_PT_BASE / 4] + ((gpu - lo) >> 12) * 4, 4);
+        /* Mac OS X 10.1's ATIRadeon keeps its sequence numbers' page there: AIC_PT_BASE 0x003eb000, a window of one
+         * page at 0x06000000 (b6-013a D). With the table taken from 0x0ab0 - 0 on that card - the numbers went to
+         * the page that physical address 0 named, and every wait for one ran out its 20 million turns. */
+        const uint8_t *e =
+                ram_at(d, (uint64_t)d->reg[(d->r100 ? AIC_PT_BASE : PCIGART_PT_BASE) / 4] + ((gpu - lo) >> 12) * 4, 4);
         if (!e)
             return 0;
         uint64_t pa = (rd32le(e) & ~0xfffu) | (gpu & 0xfff);
@@ -851,12 +873,22 @@ static int cpu_region(const PtRadeon *d, uint32_t off) {
     }
     return -1;
 }
-/* The byte-lane XOR for a CPU access at VRAM offset off: its SURFACE region's swap, else the aperture's. */
-static unsigned cpu_xor(const PtRadeon *d, int ap1, uint32_t off) {
+/* The byte-lane XOR for a CPU access (wr: a write) at VRAM offset off: its SURFACE region's swap, else the aperture's. */
+static unsigned cpu_xor(const PtRadeon *d, int ap1, uint32_t off, int wr) {
     int i = cpu_region(d, off);
     if (i < 0)
         return aperture_xor(d, ap1);
-    uint32_t s = d->reg[(0x0b0c + 16 * i) / 4] >> (ap1 ? 22 : 20) & 3;
+    /* A Radeon 9000's CPU reads take aperture 0's swap from INFO bits 23:22 and aperture 1's from 21:20, the other way
+     * round from SURFACE_CNTL: Tiger's RV250 driver reads its colour targets back (glReadPixels) through aperture 0
+     * inside a region with INFO 0x00800000 and expects big-endian ARGB words (u398, u399; u758zzt2: 0 of 96 gl-features
+     * cases with SURFACE_CNTL's order). Its CPU writes keep SURFACE_CNTL's order: Mac OS 9's ATI QuickTime path writes
+     * 2vuy frames through aperture 0 into a region with INFO 0x00410020 and needs them raw (u758zzt0: luma and chroma
+     * exchanged with 23:22). Measured on aperture 0 only. The R300 keeps the SURFACE_CNTL order both ways. A Radeon
+     * 7500's (R100) take aperture 0's from 23:22 both ways: Mac OS X 10.1's ATIRadeon draws into a region after the
+     * screen (INFO 0x00830000) through aperture 0 and blits it onto the screen; in SURFACE_CNTL's order or the 9000's,
+     * the desktop came out violet - R and G exchanged, blue full (b6-029b R0/R2; 23:22 both ways, R1: Aqua's colours). */
+    unsigned shift = d->r100 ? (ap1 ? 20 : 22) : (ap1 != 0) != (d->r200 != NULL && !wr) ? 22 : 20;
+    uint32_t s = d->reg[(0x0b0c + 16 * i) / 4] >> shift & 3;
     return s & 2 ? 3 : s & 1 ? 1 : 0;
 }
 
@@ -876,7 +908,22 @@ static unsigned crtc_bpp(uint32_t gen) {
         return 0;
     }
 }
-/* Boot display mode: linear at VRAM 0 (pitch_pixels 0 = tight). The host sets it for Ptolemy's Open Firmware display
+/* Where the screen starts in VRAM, in the boot mode and every mode the display NDRV sets: 0x8000, where Ptolemy's Open
+ * Firmware display (ptolemy-radeon.fs, pmd-fb-offset) puts "address" and frame-buffer-adr, so Open Firmware's console,
+ * BootX, the kernel's boot and shutdown screens, the installers and Mac OS 9 draw there too (b6-c178: until then the
+ * fork's vga_config_cb never loaded that FCode, u559). Not 0: Mac OS X 10.2's ATIRadeon8500 (set_display_mode_and_vram,
+ * disassembled in u495) takes a CRTC_OFFSET equal to the one it last programmed itself (0 at start) for its own buffer,
+ * keeps a screen of 0 bytes and puts window surfaces over the picture. PT_SCREEN_AT (development) moves it. */
+static uint32_t screen_at(void) {
+    static long at = -1;
+    if (at < 0) {
+        const char *v = getenv("PT_SCREEN_AT");
+        at = v ? (long)(strtoul(v, NULL, 0) & 0xfffff000u) : 0x8000;
+    }
+    return (uint32_t)at;
+}
+#define SCREEN_AT screen_at()
+/* Boot display mode: linear at SCREEN_AT (pitch_pixels 0 = tight). The host sets it for Ptolemy's Open Firmware display
  * (ptolemy-radeon.fs ABI 1: XRGB32, CPU view big-endian through aperture 0, GPU storage native ARGB8888) at create and
  * reset; Bochs VBE register writes set it again through vbe_mode. */
 static void boot_mode(PtRadeon *d, unsigned w, unsigned h, unsigned bpp, unsigned pitch_pixels) {
@@ -888,11 +935,16 @@ static void boot_mode(PtRadeon *d, unsigned w, unsigned h, unsigned bpp, unsigne
     if (!pitch_pixels)
         pitch_pixels = w;
     d->reg[CRTC_PITCH / 4] = (pitch_pixels + 7) / 8;
-    d->reg[CRTC_OFFSET / 4] = 0;
+    d->reg[CRTC_OFFSET / 4] = SCREEN_AT;
     /* Boot console programs the aperture swap for its depth, as Apple's ATI FCode does before drawing; the driver later
      * writes the same setting. Without it, boot pixels would be in the wrong byte order for the native scanout. */
     d->boot_swap = bpp == 32 ? 3 : bpp == 16 || bpp == 15 ? 1 : 0;
     d->surface_written = 0; /* in effect until the driver writes SURFACE_CNTL */
+    /* The register holds the same setting, as it does after the card's own firmware: a driver that reads it, changes
+     * another bit and writes it back keeps the swap. Panther's ATIRadeon9700 does that (setup_R300_internal_space
+     * clears SURF_TRANSLATION_DIS); reading 0 here, it wrote 0, and the scanout turned big-endian under little-endian
+     * pixels: grey as yellow. */
+    d->reg[SURFACE_CNTL / 4] = (d->reg[SURFACE_CNTL / 4] & ~(3u << 20)) | (bpp == 32 ? 2u : d->boot_swap) << 20;
     if (d->direct && d->fb_ap)
         view_unmap(d);
     d->fb_ap = 0;
@@ -906,17 +958,22 @@ static void vbe_mode(PtRadeon *d) {
 /* The display NDRV's mode switch and colour table (guest/ndrv/display.c, hypercall ops 3 and 4). The CRTC
  * gets what a driver programs for the mode: geometry, pixel width (8 indexed, 16 = 1555 as Mac OS uses it, 32), rows
  * of whole 256 bytes (Tiger's ATI driver draws with that pitch: 16 bits at 1472 wide is 1536 pixels; with 64-pixel rows
- * Age of Empires' intro was sheared 64 pixels a row), scanout at VRAM 0. The framebuffer's aperture gets the
+ * Age of Empires' intro was sheared 64 pixels a row), scanout at SCREEN_AT. The framebuffer's aperture gets the
  * byte swap of the depth, so CPU pixels land in the order the scanout reads: aperture 0 for 32 bits, aperture 1 for 8 and
- * 16, which Tiger's driver leaves linear (fb_ap); *fb_offset is its offset in the BAR, the base the NDRV reports. */
+ * 16, which Tiger's driver leaves linear (fb_ap); *fb_offset is its offset in the BAR, the base the NDRV reports.
+ * depth | 0x100: every depth in aperture 0, with that depth's swap - for the NDRV under Mac OS X 10.0/10.1, whose
+ * IONDRVFramebuffer takes the reported base as a kernel address (pmap_extract) and found aperture 1's physical address
+ * mapped onto aperture 0: 16-bit pixels went through the 32-bit swap, every two exchanged (u758zzqz). */
 int pt_radeon_display_mode(PtRadeon *d, unsigned w, unsigned h, unsigned depth, uint32_t *fb_offset) {
+    unsigned one = depth >> 8 & 1;
+    depth &= 0xff;
     if (!d)
         return EINVAL;
     unsigned pitch = depth == 32 && w == d->config.width && h == d->config.height
                              ? w
                              : (w * (depth / 8) + 255) / 256 * 256 / (depth / 8); /* the boot mode keeps its pitch */
     if ((depth != 8 && depth != 16 && depth != 32) || w < 320 || w > 4096 || w % 8 || h < 200 || h > 4096 ||
-        (uint64_t)pitch * (depth / 8) * h > d->vram_bytes)
+        SCREEN_AT + (uint64_t)pitch * (depth / 8) * h > d->vram_bytes)
         return EINVAL;
     enter(d);
     if (view_sync(d, 0, d->vram_bytes)) {
@@ -931,8 +988,8 @@ int pt_radeon_display_mode(PtRadeon *d, unsigned w, unsigned h, unsigned depth, 
     d->reg[CRTC_H_TOTAL_DISP / 4] = ((w / 8) - 1) << 16;
     d->reg[CRTC_V_TOTAL_DISP / 4] = (h - 1) << 16;
     d->reg[CRTC_PITCH / 4] = pitch / 8;
-    d->reg[CRTC_OFFSET / 4] = 0;
-    unsigned ap = depth != 32, at = ap ? 22 : 20; /* 8 and 16 bits through aperture 1 (fb_ap) */
+    d->reg[CRTC_OFFSET / 4] = SCREEN_AT;
+    unsigned ap = depth != 32 && !one, at = ap ? 22 : 20; /* 8 and 16 bits through aperture 1 (fb_ap), unless one */
     d->reg[SURFACE_CNTL / 4] = (d->reg[SURFACE_CNTL / 4] & ~(3u << at)) | (depth == 32   ? 2u
                                                                            : depth == 16 ? 1u
                                                                                          : 0u)
@@ -944,7 +1001,7 @@ int pt_radeon_display_mode(PtRadeon *d, unsigned w, unsigned h, unsigned depth, 
     direct_update(d);
     leave(d);
     if (fb_offset)
-        *fb_offset = ap ? (uint32_t)d->vram_bytes : 0;
+        *fb_offset = (ap ? (uint32_t)d->vram_bytes : 0) + SCREEN_AT;
     static unsigned shown;
     if (shown++ < 32)
         fprintf(stderr, "optics-frontend: display mode %ux%u, %u bits, pitch %u\n", w, h, depth, pitch);
@@ -1090,6 +1147,79 @@ static void diag_write(PtRadeon *d, uint32_t a, uint32_t v) { /* a register writ
                 diag_page[p] = (uint8_t)(DIAG_CPU << 2 | (v >> 16 & 3));
     }
 }
+/* The register-driven 2D operations blit() does not implement itself - the other raster operations, pattern brushes,
+ * clipping, colour compare, write masks - run in the reference engine (gui2d.c) on a private copy of the two
+ * rectangles moved to the origin, with the clip rectangles and the brush phase moved with them. Returns 0 when the
+ * reference engine refuses too (nothing is written then).
+ * ponytail: the source is a snapshot, so an overlapping copy behaves as a move whatever DP_CNTL says; host-data
+ * sources and byte swaps stay with blit(). CP rectangles (9Bh, 92h: QuickDraw's CopyBits modes other than srcCopy on
+ * Mac OS 9, c241) come here already cut to their clip, their corner the top left. Track DP_CNTL per pixel if a guest relies on a smear. */
+static int blit_reference(PtRadeon *d, uint32_t gmc, unsigned bpp, uint32_t w, uint32_t h, uint32_t dx, uint32_t dy,
+                          uint32_t sx, uint32_t sy, uint32_t doff, uint32_t dpitch, uint32_t soff, uint32_t spitch,
+                          uint32_t def, int cp_rectangle) {
+    PtGui2d g = d->g2d;
+    PtGui2dRect dirty;
+    /* The source is read only when the operation uses it, as gui2d.c decides: Mac OS 9's ATI Accelerator fills
+     * (PATCOPY, solid brush) under a write mask with DP_SRC_SOURCE left at memory and SRC_OFFSET outside every
+     * aperture (0x12220020, pitch 0) - 84 such fills refused in MacBench's Publishing Graphics, u758zzk6. */
+    uint32_t rop = gmc >> 16 & 0xff, select = g.cmp >> 24 & 3;
+    int from_memory = (gmc >> 24 & 7) == 2 && (((rop ^ (rop >> 2)) & 0x33) || ((select == 1 || select == 2) && (g.cmp & 7)));
+    size_t row = (size_t)w * bpp, size = row * h;
+    if (w > 0x1fff || h > 0x1fff || size > (32u << 20))
+        return 0;
+    if (!cp_rectangle && exact_2d() && d->direction_written) { /* DP_CNTL names the corner: move to the top left */
+        if (!(g.direction & 1)) {
+            if (dx + 1 < w || (from_memory && sx + 1 < w))
+                return 0;
+            dx -= w - 1;
+            sx -= from_memory ? w - 1 : 0;
+        }
+        if (!(g.direction & 2)) {
+            if (dy + 1 < h || (from_memory && sy + 1 < h))
+                return 0;
+            dy -= h - 1;
+            sy -= from_memory ? h - 1 : 0;
+        }
+    }
+    uint8_t *m = calloc(2, size);
+    if (!m)
+        return 0;
+    int left = (int)(g.clip_tl & 0x3fff) - (int)dx, top = (int)(g.clip_tl >> 16 & 0x3fff) - (int)dy,
+        right = (int)(g.clip_br & 0x3fff) - (int)dx, bottom = (int)(g.clip_br >> 16 & 0x3fff) - (int)dy,
+        src_right = (int)(g.src_br & 0x3fff) - (int)sx, src_bottom = (int)(g.src_br >> 16 & 0x3fff) - (int)sy;
+#define INSIDE(v, limit) ((uint32_t)((v) < 0 ? 0 : (v) > (int)(limit) ? (int)(limit) : (v)))
+    g.clip_tl = INSIDE(top, h) << 16 | INSIDE(left, w);
+    g.clip_br = INSIDE(bottom, h) << 16 | INSIDE(right, w);
+    g.src_br = INSIDE(src_bottom, h) << 16 | INSIDE(src_right, w);
+#undef INSIDE
+    g.brush_xy = ((g.brush_xy + dx) & 7) | (((g.brush_xy >> 8) + dy) & 7) << 8;
+    g.dst = (PtGui2dSurface){0, (uint32_t)row, 0};
+    g.src = (PtGui2dSurface){(uint32_t)size, (uint32_t)row, 0};
+    g.direction = 3;
+    g.dst_xy = g.src_xy = 0;
+    g.extent = 0;
+    if (from_memory)
+        surface_gpu(d, soff, (gmc & 1) ? diag_src : def >> 30, 0, "a 2D source");
+    surface_gpu(d, doff, (gmc & 2) ? diag_dst : def >> 30, DIAG_2D, "2D destination");
+    int ok = 1;
+    for (uint32_t y = 0; ok && y < h; y++) {
+        ok = gpu_copy(d, (uint64_t)doff + (uint64_t)(dy + y) * dpitch + (uint64_t)dx * bpp, m + y * row, row, 0);
+        if (ok && from_memory)
+            ok = gpu_copy(d, (uint64_t)soff + (uint64_t)(sy + y) * spitch + (uint64_t)sx * bpp, m + size + y * row,
+                          row, 0);
+    }
+    ok = ok && !pt_gui2d_write(&g, (PtGui2dMemory){m, 2 * size, !exact_2d()}, DST_HEIGHT_WIDTH, h << 16 | w, &dirty);
+    for (int y = 0; ok && y < dirty.height; y++) {
+        size_t at = (size_t)(dirty.y + y) * row + (size_t)dirty.x * bpp, n = (size_t)dirty.width * bpp;
+        ok = gpu_copy(d, (uint64_t)doff + (uint64_t)(dy + dirty.y + y) * dpitch + (uint64_t)(dx + dirty.x) * bpp,
+                      m + at, n, 1);
+        d->stats.blit_bytes += ok ? n : 0;
+    }
+    free(m);
+    if (ok)
+        d->stats.blits++;
+    return ok;
+}
 /* Executes a 2D engine operation (the registers' or a CP rectangle): solid fills, screen-to-screen copies and host-
  * data uploads with raster op, brush, clipping and byte swapping. */
 static void blit(PtRadeon *d, int cp_rectangle) {
@@ -1117,6 +1247,24 @@ static void blit(PtRadeon *d, int cp_rectangle) {
     /* CP BITBLT rectangles are logical video pixels, independent of the host-upload swap latch. */
     if (cp_rectangle)
         swap = 0;
+    /* DST_ENDIAN 0x15d0 (same codes) swaps at the bus: applied only where the destination is system memory. Apple's
+     * kext reads a window back to the PCI GART with SRC_ENDIAN 0, DST_ENDIAN 2 and sends it up again with SRC_ENDIAN 2;
+     * DST_ENDIAN stays 2 through the uploads into VRAM that follow, which come out right. Unapplied, Leopard's System
+     * Preferences cross-fades came out lavender (u330: big-endian ARGB sampled as BGRA - R and G swapped, blue full). */
+    uint64_t at;
+    unsigned dswap = cp_rectangle || optics_frontend_vram_offset(d, doff, &at) ? 0 : d->reg[0x15d0 / 4] & 3;
+    /* SRC_ENDIAN swaps at the bus as well: a source in VRAM holds what its writer left there in the card's order (the
+     * CPU through the aperture, swapped uploads, 3D targets - whose colour endian is not stored either) and is read as
+     * stored. Tiger's RV250 driver flushes its screen from its 3D target (COLOR_ENDIAN 2) with SRC_ENDIAN 2; swapped,
+     * the desktop came out with red and green exchanged and blue full (R73). */
+    if (src_source == 2 && optics_frontend_vram_offset(d, soff, &at))
+        swap = 0;
+    /* An operation that does not read its source (a fill: PATCOPY and the like, no source colour compare) has no
+     * source byte order either: Mac OS 9's ATI Accelerator fills with SRC_ENDIAN left by an earlier copy and SRC_OFFSET
+     * outside every aperture, and the swap kept them from the reference engine (u758zzk2d: 84 refused with b6-c281). */
+    uint32_t cmp = d->g2d.cmp, select = cmp >> 24 & 3;
+    if (!((rop ^ (rop >> 2)) & 0x33) && !((select == 1 || select == 2) && (cmp & 7)))
+        swap = 0;
     /* Host data (DP_SRC_SOURCE 3), colour source: the CPU sends the pixels after DST_HEIGHT_WIDTH through HOST_DATA0-7
      * and HOST_DATA_LAST (hostdata_word). Leopard's window server uploads its 8-bit glyph masks this way (7-11 pixels a
      * side, into a 320-wide atlas); unexecuted, System Preferences showed its text as black boxes. Observed: one
@@ -1124,7 +1272,7 @@ static void blit(PtRadeon *d, int cp_rectangle) {
      * SRC_ENDIAN does not apply: Leopard's uploads (type-0 packets) never write it and run with whatever the previous
      * copy left, 0 or 2, both in this byte order ("Show All" and the search field were garbled while 2 reversed
      * the bytes). Destination clipping (GMC bit 3): SC_TOP_LEFT/SC_BOTTOM_RIGHT, right and bottom exclusive.
-     * Unverified beyond 8 bpp; mono sources (glyph expansion) stay refused. tu-turu-tutu */
+     * 16 bpp: hostdata_word. Unverified at 32 bpp; mono sources (glyph expansion) stay refused. tu-turu-tutu */
     if (src_source == 3 && rop == 0xcc && (gmc >> 12 & 3) == 3 && !(gmc & 4) && bpp && w && h) {
         free(d->hd.row);
         memset(&d->hd, 0, sizeof d->hd);
@@ -1155,15 +1303,40 @@ static void blit(PtRadeon *d, int cp_rectangle) {
      * refusal: four of them in a Leopard session were its whole count of refused blits. */
     if (!w || !h)
         return;
+    /* Destination clipping (GMC bit 3; Tiger's RV250 driver flushes its screen with it, R72): the rectangle cut to
+     * SC_TOP_LEFT/SC_BOTTOM_RIGHT, right and bottom exclusive, the source moved with it. */
+    if ((gmc & 8) && !cp_rectangle && !(exact_2d() && d->direction_written)) {
+        uint32_t tl = d->reg[SC_TOP_LEFT / 4], br = d->reg[SC_BOTTOM_RIGHT / 4];
+        uint32_t l = tl & 0x3fff, t = tl >> 16 & 0x3fff, r = br & 0x3fff, b = br >> 16 & 0x3fff;
+        uint32_t x0 = dx > l ? dx : l, y0 = dy > t ? dy : t, x1 = dx + w < r ? dx + w : r, y1 = dy + h < b ? dy + h : b;
+        if (x1 <= x0 || y1 <= y0)
+            return;
+        sx += x0 - dx, sy += y0 - dy, dx = x0, dy = y0, w = x1 - x0, h = y1 - y0;
+        gmc &= ~8u;
+    }
     int copy = rop == 0xcc && src_source == 2, fill = (rop == 0xf0 && brush == 13) || rop == 0x00 || rop == 0xff;
     if (!bpp || !w || !h || !(copy || fill) || (gmc & 0xc) || (swap && bpp != 4 && !(swap == 1 && bpp == 2)) ||
         (d->reg[DP_WRITE_MASK / 4] != 0xffffffffu && bpp == 4)) {
+        if (bpp && src_source != 3 && !swap &&
+            blit_reference(d, gmc, bpp, w, h, dx, dy, sx, sy, doff, dpitch, soff, spitch, def, cp_rectangle))
+            return;
         blit_refused(d, "unsupported 2D operation");
         if (d->logged++ < LOG_LIMIT)
             fprintf(stderr,
                     "optics-frontend: 2D refused: GMC %08x HW %08x at %08x from %08x, %#x pitch %u <- %#x pitch %u%s\n",
                     gmc, hw, dyx, syx, doff, dpitch, soff, spitch, cp_rectangle ? " (CP rectangle)" : "");
         return;
+    }
+    uint64_t to;
+    uint32_t sw, sh, sbpp, sline, soffset; /* a frame put on screen by the 2D engine (frontend.h: screen_copies) */
+    if (copy && (uint64_t)w * h >= 64 * 64 && optics_frontend_vram_offset(d, doff, &to) &&
+        scanout_mode(d, &sw, &sh, &sbpp, &sline, &soffset) && to + (uint64_t)dy * dpitch >= soffset &&
+        to + (uint64_t)dy * dpitch < soffset + (uint64_t)sline * sh) {
+        d->stats.screen_copies++;
+        if ((uint64_t)w * h > (uint64_t)d->stats.screen_copy_width * d->stats.screen_copy_height) {
+            d->stats.screen_copy_width = w;
+            d->stats.screen_copy_height = h;
+        }
     }
     uint32_t direction = d->reg[0x16c0 / 4];
     int down = direction & 2, explicit_direction = exact_2d() && d->direction_written && !cp_rectangle;
@@ -1266,7 +1439,9 @@ static void blit(PtRadeon *d, int cp_rectangle) {
                 }
         } else
             for (uint32_t j = 0; j < w; j++) { /* brush colour is a register value; VRAM pixels are big-endian */
-                if (exact_2d())
+                /* A Radeon 9000's fills land little-endian, as its 3D results do: Tiger's RV250 driver clears its colour
+                 * targets with them and reads them back through a swapped region (u399: gl-features' clear colour). */
+                if (exact_2d() || d->r200)
                     for (unsigned byte = 0; byte < bpp; byte++)
                         tmp[bpp * j + byte] = (uint8_t)(color >> (8 * byte));
                 else if (bpp == 4) {
@@ -1280,6 +1455,8 @@ static void blit(PtRadeon *d, int cp_rectangle) {
                 } else
                     tmp[j] = (uint8_t)color;
             }
+        if (dswap)
+            optics_unswap(dswap, tmp, row);
         if (!gpu_copy(d, dst, tmp + (cp_rectangle ? i * row : 0), row, 1)) {
             free(tmp);
             blit_refused(d, "2D destination mapping failed");
@@ -1291,10 +1468,13 @@ static void blit(PtRadeon *d, int cp_rectangle) {
     d->stats.blits++;
 }
 
+/* At 16 bpp the word's low half is the first pixel (each pixel's bytes as at 8 bpp, high first): Mac OS 9's ATI RAVE
+ * uploads UT's and Terminus's ARGB1555 textures through HOST_DATA (u758zzk3: 128 CPU writes past 8 MiB in a UT run, no
+ * 2D packet), and their texel pairs came out exchanged in VRAM (u753) - the menu text torn, "(" and ")" swapped. */
 static void hostdata_word(PtRadeon *d, uint32_t v) { /* the next 4 bytes of a host-data blit's pixel stream (blit) */
     size_t n = (size_t)d->hd.w * d->hd.bytes;
     for (int k = 0; k < 4 && d->hd.row; k++) {
-        d->hd.row[d->hd.at++] = (uint8_t)(v >> (24 - 8 * k));
+        d->hd.row[d->hd.at++] = (uint8_t)(v >> (24 - 8 * (d->hd.bytes == 2 ? k ^ 2 : k)));
         if (d->hd.at < n)
             continue;
         uint32_t y = d->hd.dy + d->hd.y, x0 = d->hd.dx, x1 = d->hd.dx + d->hd.w;
@@ -1330,9 +1510,37 @@ static void hostdata_word(PtRadeon *d, uint32_t v) { /* the next 4 bytes of a ho
 static int cp_launch_ib(PtRadeon *d);
 static int optics_ring_read(void *, uint32_t, uint32_t, void *);
 static int cp_execute(void *, const PtR2Pm4Packet *);
-/* The driver programmed CP_RB_CNTL: (re)creates the command ring with its new size and base. */
+/* CP_CSQ_CNTL 31:28 selects where the command processor takes its primary stream: odd values are the PIO modes
+ * (radeon_reg.h: 1 PRIPIO_INDDIS, 3 PRIPIO_INDBM, 15 PRIPIO_INDPIO), in which the driver writes the packet words to
+ * PM4_FIFO_DATA and reads the queue's free entries from CP_CSQ_CNTL's low bits. Apple's ATIRadeon8500 (R200, RV250;
+ * 10.2 to 10.4) works only this way: start_promo4_engine writes mode << 28, submit_buffer waits for six free entries
+ * ((CP_CSQ_CNTL & 0x1ff) >= 6) and writes six words to 0x1000..0x1014 - CP_IB_BASE and CP_IB_BUFSZ, SCRATCH_REG0 (its
+ * sequence number) and a type-2 filler. The queue is the ring object over a private buffer, so the packets and the
+ * indirect buffers they launch run in the order written, as from the ring. Unverified: the real queue's depth (the
+ * driver asks only for six entries) and how far the data port's decode reaches (it writes up to 0x1014; the 2D
+ * registers begin at 0x1400). */
+static int cp_pio(const PtRadeon *d) {
+    return d->reg[CP_CSQ_CNTL / 4] >> 28 & 1;
+}
+static void cp_kick(PtRadeon *d);
+/* A word for the PIO command queue (CP_CSQ_CNTL in a PIO mode) into its private ring for the CP thread. A write the
+ * driver did not wait room for stops the queue. */
+static void pio_write(PtRadeon *d, uint32_t v) {
+    if (!d->ring_ready || d->ring_stalled)
+        return;
+    if (((d->pio_wptr + 1 - d->ring.rptr) & (PIO_WORDS - 1)) == 0) { /* the driver did not wait for a free entry */
+        d->ring_stalled = 1;
+        note(d, "PIO command queue overrun (wptr %u, rptr %u)", d->pio_wptr, d->ring.rptr);
+        return;
+    }
+    d->pio[d->pio_wptr] = v;
+    d->pio_wptr = (d->pio_wptr + 1) & (PIO_WORDS - 1);
+    cp_kick(d);
+}
+/* The driver programmed CP_RB_CNTL, or changed between the ring and the PIO queue: (re)creates the command ring with
+ * its new size and base. */
 static void rb_setup(PtRadeon *d) {
-    unsigned exponent = d->reg[CP_RB_CNTL / 4] & 0x3f;
+    unsigned exponent = cp_pio(d) ? (unsigned)__builtin_ctz(PIO_WORDS) - 1 : d->reg[CP_RB_CNTL / 4] & 0x3f;
     if (d->ring_ready)
         pt_r2_ring_destroy(&d->ring);
     d->ring_ready = 0;
@@ -1340,6 +1548,7 @@ static void rb_setup(PtRadeon *d) {
     d->ring_words = 0;
     d->draw_wait = 0;
     d->reg[CP_RB_RPTR / 4] = 0;
+    d->pio_wptr = 0;
     if (exponent > 19)
         return;
     uint32_t words = 1u << (exponent + 1);
@@ -1350,8 +1559,29 @@ static void rb_setup(PtRadeon *d) {
 }
 /* Writes the ring's read pointer to its write-back address, unless the driver turned that off. */
 static void cp_writeback_rptr(PtRadeon *d) {
-    if (!(d->reg[CP_RB_CNTL / 4] & RB_NO_UPDATE) && d->reg[CP_RB_RPTR_ADDR / 4])
-        writeback(d, d->reg[CP_RB_RPTR_ADDR / 4] & ~3u, d->reg[CP_RB_RPTR / 4]);
+    if (!cp_pio(d) && !(d->reg[CP_RB_CNTL / 4] & RB_NO_UPDATE) && d->reg[CP_RB_RPTR_ADDR / 4]) {
+        /* The address's low two bits are RB_RPTR_SWAP: how the read pointer's bytes land in memory. Panther's
+         * ATIRadeon9700 asks for the 32-bit swap (start_promo4_engine: address | 2) and reads the word big-endian in
+         * submit_buffer; unswapped, it saw no ring space and timed out on every buffer. 1 and 3 by the encoding ATI
+         * uses for its other swap fields (16-bit, half-word). */
+        uint32_t v = d->reg[CP_RB_RPTR / 4], swap = d->reg[CP_RB_RPTR_ADDR / 4] & 3;
+        if (swap & 1)
+            v = swap == 1 ? (v & 0x00ff00ffu) << 8 | (v >> 8 & 0x00ff00ffu) : v << 16 | v >> 16;
+        else if (swap)
+            v = v << 24 | (v & 0xff00u) << 8 | (v >> 8 & 0xff00u) | v >> 24;
+        writeback(d, d->reg[CP_RB_RPTR_ADDR / 4] & ~3u, v);
+    }
+}
+static void cp_run(PtRadeon *d, int kicked);
+/* New words for the command processor (a WPTR write, a word in the PIO queue): runs it, or wakes its thread. */
+static void cp_kick(PtRadeon *d) {
+    if (!d->cp_async) {
+        cp_run(d, 1);
+        return;
+    }
+    d->cp_kicked = 1; /* a running CP sees cp_kicked before it sleeps */
+    if (d->cp_sleeping)
+        pt_event_signal(&d->cp_event);
 }
 /* Raises or lowers the interrupt line from the pending and enabled sources (VBLANK, VBLANK2, software). */
 static void irq_update(PtRadeon *d) {
@@ -1560,6 +1790,20 @@ static void reg_write(PtRadeon *d, uint32_t a, uint32_t v, int from_cp) {
     }
     if (a >= PCI_MIRROR && a < PCI_MIRROR + 256)
         return; /* read-only mirror */
+    if (a >= PM4_FIFO_DATA && a < PM4_FIFO_DATA + 0x400) {
+        if (cp_pio(d) && !from_cp)
+            pio_write(d, v);
+        return;
+    }
+    if (a == CP_CSQ_CNTL && !from_cp && (v >> 28 & 1) != (unsigned)cp_pio(d)) { /* between the ring and the PIO queue */
+        d->reg[a / 4] = v;
+        rb_setup(d);
+        return;
+    }
+    if (a >= 0x1400 && a < 0x17c0) { /* state only: without memory the reference engine draws nothing */
+        PtGui2dRect unused;
+        (void)pt_gui2d_write(&d->g2d, (PtGui2dMemory){0}, a, v, &unused);
+    }
     if (optics_trace() &&
         (a < 0x2000 || a >= 0x5000)) { /* development trace: first write of each non-3D register (value, MMIO or CP) */
         static uint8_t seen[0x10000 / 4 / 8];
@@ -1571,7 +1815,8 @@ static void reg_write(PtRadeon *d, uint32_t a, uint32_t v, int from_cp) {
     }
     if (diag_on())
         diag_write(d, a, v);
-    if ((a >= 0x0b00 && a < 0x0b90) || (a >= 0x1400 && a < 0x1708 && (a < SCRATCH_REG0 || a >= SCRATCH_REG0 + 32)) ||
+    if (a == 0x50 || a == 0x54 || (a >= 0x0200 && a < 0x0400 && (a & 0xf0) != 0x60) /* CRTC, CRTC2, panel */ ||
+        (a >= 0x0b00 && a < 0x0b90) || (a >= 0x1400 && a < 0x1708 && (a < SCRATCH_REG0 || a >= SCRATCH_REG0 + 32)) ||
         a == MC_FB_LOCATION || a == MC_AGP_LOCATION || a == AGP_BASE || (a >= AIC_CNTL && a < AIC_CNTL + 0x18) ||
         a == PCIGART_PT_BASE) {
         FILE *f = reg_log(a < 0x1400);
@@ -1610,6 +1855,18 @@ static void reg_write(PtRadeon *d, uint32_t a, uint32_t v, int from_cp) {
                 view_sync(d, nlo, (uint64_t)nhi - nlo + 1);
         }
     }
+    if (a == CRTC_OFFSET && d->reg[a / 4] != v) /* frontend.h: how the guest ends its frames */
+        d->stats.flips++;
+    else if ((a == 0x4e28 || a == 0x1c40) && d->reg[a / 4] != v) /* RB3D_COLOROFFSET0 (R300), RB3D_COLOROFFSET */
+        d->stats.target_changes++;
+    else if (a == WAIT_UNTIL) {
+        d->stats.wait_untils++;
+        d->stats.wait_until_bits |= v;
+    } else if (a == GEN_INT_STATUS && (v & (INT_VBLANK | INT_VBLANK2)))
+        d->stats.vblank_acks++;
+    if (d->r200 && a >= 0x1c00 && a < 0x5000 && d->reg[a / 4] != v && a != 0x2084 && !(a >= 0x2300 && a <= 0x24ac) &&
+        !(a >= 0x20c8 && a < 0x2124 && (a - 0x20c4) % 12)) /* not VF_CNTL (the draw's key), vertex data, array addresses */
+        optics_r200_changed(d->r200);
     d->reg[a / 4] = v;
     switch (a) {
     case MM_DATA:
@@ -1622,7 +1879,7 @@ static void reg_write(PtRadeon *d, uint32_t a, uint32_t v, int from_cp) {
         break;
     case CP_RB_BASE:
     case CP_RB_CNTL:
-        if (!from_cp) /* the command processor does not re-create the ring it is reading a packet from */
+        if (!from_cp && !cp_pio(d)) /* the command processor does not re-create the ring it is reading a packet from */
             rb_setup(d);
         break;
     case CP_RB_RPTR_ADDR:
@@ -1641,16 +1898,9 @@ static void reg_write(PtRadeon *d, uint32_t a, uint32_t v, int from_cp) {
         d->crtc_status &= ~(v & CRTC_VBLANK_SAVE);
         break;
     case CP_RB_WPTR:
-        if (from_cp)
-            break;
-        if (!d->cp_async) {
-            cp_run(d, 1);
-            break;
-        }
-        d->cp_kicked = 1;
-        if (d->cp_sleeping)
-            pt_event_signal(&d->cp_event);
-        break; /* a running CP sees cp_kicked before it sleeps */
+        if (!from_cp && !cp_pio(d)) /* the PIO queue has its own write pointer */
+            cp_kick(d);
+        break;
     case CP_IB_BUFSZ:
         cp_launch_ib(d);
         break;
@@ -1677,11 +1927,18 @@ static void reg_write(PtRadeon *d, uint32_t a, uint32_t v, int from_cp) {
     case DST_HEIGHT_WIDTH:
         blit(d, 0);
         break;
+    case 0x1590: /* SRC_X_Y, DST_X_Y and DST_WIDTH_HEIGHT: the X_Y forms of SRC_Y_X, DST_Y_X and DST_HEIGHT_WIDTH (the */
+    case 0x1594: /* same registers; DST_WIDTH_HEIGHT starts the rectangle). Tiger's RV250 driver flushes its screen this */
+    case 0x1598: /* way (R71: 64 x 67 at 752,687 from its composited surface); unexecuted, the boot picture stayed. */
+        d->reg[(a == 0x1590 ? SRC_Y_X : a == 0x1594 ? DST_Y_X : DST_HEIGHT_WIDTH) / 4] = v << 16 | v >> 16;
+        if (a == 0x1598)
+            blit(d, 0);
+        break;
     case 0x140c: /* DST_WIDTH starts a rectangle of DST_X/Y, SRC_X/Y and DST_HEIGHT (0x141c, 0x1420, 0x1414, 0x1418,
                   * 0x1410): Apple's kext copies between a surface and its backing store this way
                   * (ATIR300Surface::write_2dblit_cmds_for_copy_buffer_using_DMA: X and DST_HEIGHT once, then SRC_Y,
                   * DST_Y and DST_WIDTH per rectangle - so nothing advances by itself). Executed as the same rectangle
-                  * through DST_Y_X, SRC_Y_X and DST_HEIGHT_WIDTH. Unverified: DST endian 0x15d0 (not applied). */
+                  * through DST_Y_X, SRC_Y_X and DST_HEIGHT_WIDTH (DST endian 0x15d0: blit). */
         if (optics_trace() && d->logged++ < LOG_LIMIT)
             fprintf(stderr,
                     "optics-frontend: 2D DST_WIDTH %u x %u at %u,%u from %u,%u, GMC %08x, %#x pitch %u <- %#x pitch "
@@ -1712,8 +1969,22 @@ static void reg_write(PtRadeon *d, uint32_t a, uint32_t v, int from_cp) {
             direct_update(d);
         if (a >= SCRATCH_REG0 && a < SCRATCH_REG0 + 32) {
             unsigned i = (a - SCRATCH_REG0) / 4;
+            FILE *f = d->r100 ? reg_log(0) : NULL; /* OPTICS_REG_LOG: an R100 driver's sequence numbers */
+            if (f)
+                fprintf(f, "scratch %u %08x%s\n", i, v, d->reg[SCRATCH_UMSK / 4] >> i & 1 ? " written back" : "");
             if (d->reg[SCRATCH_UMSK / 4] >> i & 1)
                 writeback(d, d->reg[SCRATCH_ADDR / 4] + 4 * i, v);
+        } else if (a >= 0x1c00 && a < 0x2000) {
+            FILE *f = reg_log(0);
+            if (f)
+                fprintf(f, "3d %04x %08x%s\n", a, v, from_cp ? "" : " mmio"); /* OPTICS_REG_LOG: R200 target, depth, PP */
+            if (d->r200 && (a == 0x1cc8 || a == 0x1ccc))
+                optics_r200_write(d->r200, a, v); /* RE_STIPPLE_ADDR/DATA */
+            if (d->r200 && a == 0x1c20) { /* RB3D_BLENDCNTL, the R100's: sets both R200 halves, RB3D_CBLENDCNTL and */
+                if (d->reg[0x3220 / 4] != v || d->reg[0x321c / 4] != v)
+                    optics_r200_changed(d->r200);
+                d->reg[0x3220 / 4] = d->reg[0x321c / 4] = v; /* ABLENDCNTL (ATI RAVE and OpenGL in Mac OS 9 write only it, u730) */
+            }
         } else if (a >= 0x2000 && a < 0x5000) {
             {
                 FILE *f = reg_log(0);
@@ -1732,6 +2003,10 @@ static void reg_write(PtRadeon *d, uint32_t a, uint32_t v, int from_cp) {
                 zpass_end(d, v);
             if (d->r300)
                 (void)optics_r300_write(d->r300, a, v);
+            if (d->r100)
+                optics_r100_write(d->r100, a, v); /* the TCL ports under the R200's indices */
+            else if (d->r200)
+                optics_r200_write(d->r200, a, v);
         }
     }
 }
@@ -1776,9 +2051,28 @@ static uint32_t reg_read_value(PtRadeon *d, uint32_t a) {
     case CONFIG_MEMSIZE:
         return (uint32_t)(d->vram_bytes -
                           (4u << 20)); /* Unverified: 4 MiB less than the VRAM, an observed value the driver accepts */
+    case 0x0100: /* CONFIG_APER_0_BASE, CONFIG_APER_1_BASE: where the two CPU apertures are in the GPU's space. A Mac's
+                  * firmware puts the VRAM there at its PCI address, so the card's PCI address and this agree; here
+                  * MC_FB_LOCATION starts at 0 until a driver moves it (Mac OS 9's classic NDRV does, to the PCI address),
+                  * and this follows it: Mac OS 9's OpenGLRendererATI places its colour targets at this base plus their
+                  * offset (u719: refused "outside GPU memory" while this read 0 and the VRAM sat at a0000000), and ATI's
+                  * Resource Manager puts the AGP window after the second aperture. */
+    case 0x0104:
+        return (d->reg[MC_FB_LOCATION / 4] << 16) + ((a & 4) ? (uint32_t)d->vram_bytes : 0);
     case CONFIG_APER_SIZE: /* each of the two CPU apertures holds all of the VRAM. Linux's radeon takes its visible VRAM
                             * from this (r100_get_accessible_vram); 0 left it none: "Fatal error during GPU init", -12 */
         return (uint32_t)d->vram_bytes;
+    case CP_CSQ_CNTL: /* PIO modes: the queue's free entries in the low bits (cp_pio) */
+        if (cp_pio(d) && d->ring_ready) {
+            uint32_t free = PIO_WORDS - 1 - ((d->pio_wptr - d->ring.rptr) & (PIO_WORDS - 1));
+            /* An R100's three counts are a byte each (radeon_reg.h CSQ_CNT_PRIMARY 7:0, INDIRECT 15:8, INDIRECT2
+             * 23:16). Mac OS X 10.1's submit_buffer waits for six in the first, 10.0.3's in the second - it read
+             * CP_CSQ_CNTL nine million times there, nine waits run out (b6-013a E). All three report the queue. */
+            if (d->r100)
+                return (d->reg[a / 4] & 0xff000000u) | (free > 255 ? 255 : free) * 0x010101u;
+            return (d->reg[a / 4] & ~0x1ffu) | free;
+        }
+        return d->reg[a / 4];
     case RBBM_STATUS: /* GUI_ACTIVE (bit 31, radeon_reg.h RBBM_ACTIVE) until the CP and every earlier GPU command are done */
         if (!d->cp_async && cp_pending(d))
             cp_run(d, 0); /* a CP thread reports its progress instead */
@@ -1786,13 +2080,19 @@ static uint32_t reg_read_value(PtRadeon *d, uint32_t a) {
         return cp_busy(d) || (exec_ops.fence && exec_ops.fence(d->exec, d) != OPTICS_FENCE_DONE)
                        ? 0x80000040u
                        : 0x40u; /* 64 FIFO entries */
-    case WAIT_UNTIL:
-        return 0;
+    case WAIT_UNTIL: /* a read: 2D_IDLECLEAN and 3D_IDLECLEAN (bits 16, 17) are status - the engines idle and their
+                      * caches clean - once RBBM_STATUS is idle. ATI's drivers wait for both (disassembled: Leopard's
+                      * ATIRadeon9700 spins up to 1001 polls; Mac OS 9's OpenGL renderer polls 100 times 1 ms apart, so
+                      * a 0 here cost each glReadPixels 120 ms - Terminus' sun glare, 5 fps; b6-072a). */
+        return reg_read_value(d, RBBM_STATUS) >> 31 ? 0 : 0x00030000u;
     case CRTC_VLINE_CRNT_VLINE:
+        d->stats.vblank_reads++;
         return (uint32_t)vline(d) << 16;
     case GEN_INT_STATUS:
+        d->stats.vblank_reads++;
         return d->int_status;
     case CRTC_STATUS:
+        d->stats.vblank_reads++;
         return d->crtc_status | (vline(d) >= (d->reg[CRTC_V_TOTAL_DISP / 4] >> 16 & 0xfff) + 1
                                          ? CRTC_VBLANK_NOW
                                          : 0); /* in blank while the CRTC_VLINE model is past the visible lines */
@@ -1806,6 +2106,12 @@ static uint32_t reg_read_value(PtRadeon *d, uint32_t a) {
 /* ---- Command processor ---- */
 static int optics_ring_read(void *o, uint32_t first, uint32_t words, void *le) {
     PtRadeon *d = o;
+    if (cp_pio(d)) { /* the words as the driver wrote them to the data port */
+        for (uint32_t k = 0; k < words; k++)
+            for (unsigned b = 0; b < 4; b++)
+                ((uint8_t *)le)[4 * k + b] = (uint8_t)(d->pio[(first + k) & (PIO_WORDS - 1)] >> (8 * b));
+        return 0;
+    }
     if (!gpu_copy(d, (uint64_t)d->reg[CP_RB_BASE / 4] + 4ull * first, le, 4ull * words, 0))
         return -1;
     cp_swap(d, le, 4ull * words);
@@ -1881,16 +2187,285 @@ static int clip_copy(uint32_t g, uint32_t tl, uint32_t br, unsigned *sx, unsigne
     }
     return 1;
 }
+/* Source clipping (GMC bit 2, CNTL packets only): the rectangle cut to SRC_SC_BOTTOM_RIGHT (right and bottom exclusive,
+ * as the destination's), the destination cut with it; 0 when nothing is left. Mac OS 9's OpenGLRendererATI presents its
+ * back buffer with it on the Radeon 9000 (u715: 9 words, GMC 52cc36ff). */
+static int clip_source(uint32_t g, uint32_t sbr, unsigned sx, unsigned sy, unsigned *w, unsigned *h) {
+    unsigned r = sbr & 0x3fff, b = sbr >> 16 & 0x3fff;
+    if (!(g & 4))
+        return 1;
+    if (sx >= r || sy >= b)
+        return 0;
+    if (sx + *w > r)
+        *w = r - sx;
+    if (sy + *h > b)
+        *h = b - sy;
+    return 1;
+}
+/* CNTL_PAINT_MULTI (packet3 0x9A): the Radeon 9000 driver clears a GL colour buffer with it (u378: GMC 02f036da,
+ * DST_PITCH_OFFSET, SC_TOP_LEFT and SC_BOTTOM_RIGHT, the brush colour, then x << 16 | y and w << 16 | h a rectangle).
+ * Solid-colour PATCOPY only; each rectangle, clipped, is one 2D fill. Without GMC bit 1 the destination is
+ * DEFAULT_PITCH_OFFSET: Jaguar's window server fills its desktop and what a moved window uncovers so (u497, GMC
+ * 52f036d0); refused, the boot console stayed behind the installer and windows left trails. Bit 30 (WR_MSK_DIS)
+ * writes DP_WRITE_MASK as in bitblt_multi. 0: not taken (the caller refuses the packet). */
+static int paint_multi(PtRadeon *d, const PtR2Pm4Packet *p) {
+    uint32_t g, dst = d->reg[DEFAULT_PITCH_OFFSET / 4], tl = d->reg[SC_TOP_LEFT / 4], br = d->reg[SC_BOTTOM_RIGHT / 4], col;
+    unsigned k = 1;
+    if (!pt_r2_pm4_word(p, 0, &g) || (g & 0x88000005u) || (g >> 4 & 15) != 13 || (g >> 16 & 255) != 0xf0 ||
+        !dst_bytes(g >> 8 & 15))
+        return 0;
+    if ((g & 2) && !pt_r2_pm4_word(p, k++, &dst))
+        return 0;
+    if ((g & 8) && (!pt_r2_pm4_word(p, k++, &tl) || !pt_r2_pm4_word(p, k++, &br)))
+        return 0;
+    if (!pt_r2_pm4_word(p, k++, &col) || k >= p->words || (p->words - k) % 2 || dst & 0x80000000u || !(dst >> 22 & 255))
+        return 0;
+    for (unsigned j = k; j < p->words; j += 2) {
+        uint32_t xy, wh;
+        pt_r2_pm4_word(p, j, &xy);
+        pt_r2_pm4_word(p, j + 1, &wh);
+        if (!(wh >> 16) || !(wh & 65535) || xy >> 16 > 8191 || (xy & 65535) > 8191 || wh >> 16 > 16383 ||
+            (wh & 65535) > 16383)
+            return 0;
+    }
+    uint32_t held = d->reg[DST_PITCH_OFFSET / 4]; /* the destination goes in as if GMC bit 1 named it */
+    reg_write(d, DP_GUI_MASTER_CNTL, (g | 2) & ~8u, 1);
+    reg_write(d, DST_PITCH_OFFSET, dst, 1);
+    reg_write(d, DP_BRUSH_FRGD_CLR, col, 1);
+    if (g & (1u << 30))
+        reg_write(d, DP_WRITE_MASK, 0xffffffffu, 1);
+    if (g & 8) {
+        reg_write(d, SC_TOP_LEFT, tl, 1);
+        reg_write(d, SC_BOTTOM_RIGHT, br, 1);
+    }
+    int ok = 1;
+    for (unsigned j = k; j < p->words && ok; j += 2) {
+        uint32_t xy, wh;
+        pt_r2_pm4_word(p, j, &xy);
+        pt_r2_pm4_word(p, j + 1, &wh);
+        unsigned x = xy >> 16, y = xy & 65535, w = wh >> 16, h = wh & 65535, sx = x, sy = y;
+        if (!clip_copy(g, tl, br, &sx, &sy, &x, &y, &w, &h))
+            continue;
+        d->reg[DST_Y_X / 4] = y << 16 | x;
+        d->reg[DST_HEIGHT_WIDTH / 4] = h << 16 | w;
+        uint64_t refused = d->stats.blits_refused;
+        blit(d, 0); /* a fill: blit's CP rectangle mode reads its rows from a copy's source */
+        ok = d->stats.blits_refused == refused;
+    }
+    d->reg[DP_GUI_MASTER_CNTL / 4] = g; /* the state in force is the packet's GMC */
+    if (!(g & 2))
+        reg_write(d, DST_PITCH_OFFSET, held, 1); /* not the packet's to change */
+    return ok;
+}
+/* Mac OS 9's ATI Graphics Accelerator (Radeon 9000, u718) draws QuickDraw with three more CNTL packets, executed here
+ * on the CPU, 32 bits per pixel only, a row at a time through gpu_copy:
+ * - 91h CNTL_PAINT: GMC, [DST_PITCH_OFFSET], [SC_TOP_LEFT, SC_BOTTOM_RIGHT], the brush, then the corners y << 16 | x,
+ *   the bottom-right one exclusive (its low half reaches 1024: it is x). The brush is a colour (datatype 13) or an
+ *   8x8 pattern of one bit: the background and the foreground (datatype 0) or the foreground alone, the destination
+ *   left where the pattern is 0 (datatype 1), then two words of rows and, with GMC bit 31, BRUSH_Y_X. The
+ *   Accelerator (disassembled: its two pattern fills) stores QuickDraw's eight pattern bytes in their order, the
+ *   bits of each reversed: row 0 is the low byte of the first word, bit 0 the left pixel. Its BRUSH_Y_X is
+ *   portBits.bounds.left & 7 (accl 4 at 45e1ch: lha 0x6e, the value it subtracts from the local corners), y 0:
+ *   QuickDraw lays a pattern from the local origin, so the card's column is (x + BRUSH_X) & 7 and its row
+ *   (y + BRUSH_Y) & 7 (MacBench's arcs: 22.8M packets refused before c241). Any ROP3 of brush and destination: PATCOPY f0h fills; 50h with a grey pattern and white inverts every other pixel -
+ *   QuickDraw's outline of a window being dragged (u718, 142 packets a session);
+ * - 94h CNTL_HOSTDATA_BLT: GMC, [DST_PITCH_OFFSET], [SC_TOP_LEFT, SC_BOTTOM_RIGHT], foreground, background, DST_Y_X,
+ *   DST_HEIGHT_WIDTH, the count of data words, the data. Colour: a pixel a word, in hostdata_word's byte order. Mono:
+ *   one stream of bits across the rows (a 16x16 mask is 8 words), each word swapped, bit 31 first (an icon mask's rows
+ *   come out round only so), foreground and background (datatype 0) or the foreground over the destination (1). ATI's
+ *   scissor words carry left and right only (top and bottom 0): a scissor without rows clips no rows;
+ * - 9Ch CNTL_TRANS_BITBLT: GMC, SRC_PITCH_OFFSET, DST_PITCH_OFFSET, CLR_CMP_CNTL, CLR_CMP_CLR_SRC, CLR_CMP_MASK, then as
+ *   in 9Bh x << 16 | y source and destination and w << 16 | h (the startup screen's extension icons land in a row at
+ *   y 728, 40 apart). CLR_CMP_CNTL 01000004 (source, equal): a source pixel equal to the colour under the mask is
+ *   skipped. At 16 bits as well: Combat Mission's text over its 3D view (GMC 42cc33f3, key 0, 8x1 rows; 34 packets refused
+ *   in a session of the owner's, 7.12).
+ * 94h and 9Ch take any ROP3 of source and destination (QuickDraw's srcOr, srcXor, srcBic, notSrc... in MacBench's
+ * CopyBits tests; before c241 only CCh, the rest dropped unseen). DP_WRITE_MASK applies unless GMC bit 30 (an icon's colour goes in under 00ffffff, its mask kept in the alpha). Anything
+ * else (other depths, ROPs, brushes, source clipping, tiled surfaces) is refused as before. 0: not taken. */
+static int cntl_word(const PtR2Pm4Packet *p, unsigned *k, uint32_t *v) {
+    return pt_r2_pm4_word(p, (*k)++, v);
+}
+/* A ROP3 without a source: its bit P << 2 | D (and the twin for S = 1), for each bit of brush P and destination D. */
+static uint32_t cntl_rop(unsigned rop, uint32_t p, uint32_t d) {
+    return (rop & 1 ? ~p & ~d : 0) | (rop & 2 ? ~p & d : 0) | (rop & 16 ? p & ~d : 0) | (rop & 32 ? p & d : 0);
+}
+/* A ROP3 without a brush (P = 0): its bit S << 1 | D. */
+static uint32_t cntl_rop_sd(unsigned rop, uint32_t s, uint32_t d) {
+    return (rop & 1 ? ~s & ~d : 0) | (rop & 2 ? ~s & d : 0) | (rop & 4 ? s & ~d : 0) | (rop & 8 ? s & d : 0);
+}
+static uint32_t px_rd(const uint8_t *q, unsigned bpp) { /* a pixel of 4 or 2 bytes, little-endian in VRAM */
+    return bpp == 4 ? rd32le(q) : (uint32_t)(q[0] | q[1] << 8);
+}
+/* A pixel of 4 or 2 bytes, little-endian in VRAM (px_rd's other half). */
+static void px_wr(uint8_t *q, unsigned bpp, uint32_t v) {
+    if (bpp == 4)
+        wr32le(q, v);
+    else
+        q[0] = (uint8_t)v, q[1] = (uint8_t)(v >> 8);
+}
+/* CNTL_PAINT (91h), CNTL_HOSTDATA_BLT (94h) and CNTL_TRANS_BITBLT (9Ch) - the 2D packets of Mac OS 9's ATI Graphics
+ * Accelerator - in the forms that driver sends, at 32 or 16 bits a pixel. 0: another form; the caller handles the
+ * packet as before. */
+static int cntl_2d(PtRadeon *d, const PtR2Pm4Packet *p) {
+    uint32_t g, src = d->reg[DEFAULT_PITCH_OFFSET / 4], dst = src, tl = 0, br = 0, a, b, c;
+    unsigned k = 1, op = p->opcode, dt, bpp = 4; /* 91h, 94h also at 16 bits (ARGB1555, RGB565: UT on ATI RAVE) */
+    if (!pt_r2_pm4_word(p, 0, &g) || (g & 0x08004004u) || (g >> 31 && op != 0x91))
+        return 0;
+    if ((g >> 8 & 15) != 6 && (g >> 8 & 15) != 3 && (g >> 8 & 15) != 4)
+        return 0;
+    if ((g >> 8 & 15) != 6)
+        bpp = 2;
+    dt = g >> 12 & 3;
+    if (op == 0x91 ? (((g >> 4 & 15) != 13 && (g >> 4 & 15) > 1) || (g >> 18 & 0x33) != (g >> 16 & 0x33) || (g & 1))
+        : op == 0x94 ? ((g >> 4 & 15) != 15 || ((g >> 16 ^ g >> 20) & 15) || (g >> 24 & 7) != 3 || dt == 2 || (g & 1))
+                     : ((g >> 4 & 15) != 15 || ((g >> 16 ^ g >> 20) & 15) || (g >> 24 & 7) != 2 || dt != 3 || (g & (1u << 28))))
+        return 0;
+    if (((g & 1) && !cntl_word(p, &k, &src)) || ((g & 2) && !cntl_word(p, &k, &dst)) ||
+        ((g & 8) && (!cntl_word(p, &k, &tl) || !cntl_word(p, &k, &br))) || ((src | dst) & 0xc0000000u))
+        return 0;
+    uint64_t soff = (uint64_t)(src & 0x3fffffu) << 10, doff = (uint64_t)(dst & 0x3fffffu) << 10;
+    unsigned sp = (src >> 22 & 255) * 64, dp = (dst >> 22 & 255) * 64;
+    unsigned cl = 0, ct = 0, cr = 16384, cb = 16384; /* the scissor: x left/right, y top/bottom (exclusive) */
+    if (g & 8) {
+        cl = tl & 0x3fff, cr = br & 0x3fff;
+        if ((br >> 16 & 0x3fff) > (tl >> 16 & 0x3fff))
+            ct = tl >> 16 & 0x3fff, cb = br >> 16 & 0x3fff;
+    }
+    uint32_t full = bpp == 4 ? 0xffffffffu : 0xffffu, mask = (g & (1u << 30)) ? full : d->reg[DP_WRITE_MASK / 4] & full;
+    uint8_t *row = NULL, *srcbuf = NULL;
+    int ok = 0;
+    if (!dp)
+        return 0;
+    if (op == 0x91) { /* the brush, then the corners */
+        uint32_t col, back = 0, pat[2] = {0xffffffffu, 0xffffffffu}, origin = 0;
+        unsigned rop = g >> 16 & 255, brush = g >> 4 & 15;
+        int read = mask != full || brush == 1 || (rop >> 1 & 0x55) != (rop & 0x55); /* the destination counts */
+        if ((!brush && !cntl_word(p, &k, &back)) || !cntl_word(p, &k, &col) ||
+            (brush != 13 && (!cntl_word(p, &k, &pat[0]) || !cntl_word(p, &k, &pat[1]))) ||
+            (g >> 31 && !cntl_word(p, &k, &origin)) || !cntl_word(p, &k, &a) || !cntl_word(p, &k, &b) ||
+            k != p->words)
+            return 0;
+        unsigned x0 = a & 0x3fff, y0 = a >> 16 & 0x3fff, x1 = b & 0x3fff, y1 = b >> 16 & 0x3fff;
+        x0 = x0 > cl ? x0 : cl, y0 = y0 > ct ? y0 : ct, x1 = x1 < cr ? x1 : cr, y1 = y1 < cb ? y1 : cb;
+        if (x1 <= x0 || y1 <= y0)
+            return 1;
+        if ((uint64_t)x1 * bpp > dp || !(row = malloc((size_t)(x1 - x0) * bpp)))
+            return 0;
+        for (unsigned y = y0; y < y1; y++) {
+            uint64_t at = doff + (uint64_t)y * dp + (uint64_t)x0 * bpp;
+            unsigned py = (y + (origin >> 8)) & 7, bits = pat[py >> 2] >> (py & 3) * 8 & 255; /* the pattern's row */
+            if (read && !gpu_copy(d, at, row, (size_t)(x1 - x0) * bpp, 0))
+                goto out;
+            for (unsigned x = x0; x < x1; x++) {
+                uint8_t *q = row + bpp * (x - x0);
+                uint32_t old = read ? px_rd(q, bpp) : 0, on = bits >> ((x + origin) & 7) & 1;
+                if (on || !brush)
+                    px_wr(q, bpp, (old & ~mask) | (cntl_rop(rop, on ? col : back, old) & mask));
+            }
+            if (!gpu_copy(d, at, row, (size_t)(x1 - x0) * bpp, 1))
+                goto out;
+        }
+        d->stats.blit_bytes += (uint64_t)(x1 - x0) * (y1 - y0) * bpp;
+        ok = 1;
+    } else if (op == 0x94) { /* foreground, background, DST_Y_X, DST_HEIGHT_WIDTH, count, data */
+        uint32_t fg, bg, n, m = mask, rop = g >> 16 & 15;
+        if (!cntl_word(p, &k, &fg) || !cntl_word(p, &k, &bg) || !cntl_word(p, &k, &a) || !cntl_word(p, &k, &b) ||
+            !cntl_word(p, &k, &n))
+            return 0;
+        unsigned dx = a & 0x3fff, dy = a >> 16 & 0x3fff, w = b & 0x3fff, h = b >> 16 & 0x3fff;
+        /* colour data: a pixel a word at 32 bits, two at 16 (the first in the high half), as one stream */
+        uint64_t need = dt == 3 ? ((uint64_t)w * h * bpp + 3) / 4 : ((uint64_t)w * h + 31) / 32;
+        if (!w || !h || n != need || k + n != p->words)
+            return 0;
+        unsigned x0 = dx > cl ? dx : cl, x1 = dx + w < cr ? dx + w : cr;
+        if (x1 <= x0)
+            return 1;
+        if ((uint64_t)x1 * bpp > dp || !(row = malloc((size_t)(x1 - x0) * bpp)))
+            return 0;
+        for (unsigned y = 0; y < h; y++) {
+            if (dy + y < ct || dy + y >= cb)
+                continue;
+            uint64_t at = doff + (uint64_t)(dy + y) * dp + (uint64_t)x0 * bpp;
+            if ((m != full || dt == 1 || rop != 12) && !gpu_copy(d, at, row, (size_t)(x1 - x0) * bpp, 0))
+                goto out;
+            for (unsigned x = x0; x < x1; x++) {
+                uint64_t i = (uint64_t)y * w + (x - dx);
+                uint8_t *q = row + bpp * (x - x0);
+                uint32_t v, px, old = m != full || dt == 1 || rop != 12 ? px_rd(q, bpp) : 0;
+                pt_r2_pm4_word(p, k + (unsigned)(dt == 3 ? i * bpp / 4 : i / 32), &v);
+                if (dt == 3)
+                    px = bpp == 4 ? __builtin_bswap32(v) : __builtin_bswap32(v) >> (i & 1 ? 0 : 16) & 0xffff;
+                else if (__builtin_bswap32(v) >> (31 - i % 32) & 1)
+                    px = fg;
+                else if (dt == 0)
+                    px = bg;
+                else
+                    continue;
+                px_wr(q, bpp, (old & ~m) | (cntl_rop_sd(rop, px, old) & m));
+            }
+            if (!gpu_copy(d, at, row, (size_t)(x1 - x0) * bpp, 1))
+                goto out;
+        }
+        d->stats.blit_bytes += (uint64_t)(x1 - x0) * h * bpp;
+        ok = 1;
+    } else { /* CLR_CMP_CNTL, its colour and mask, then rectangles */
+        uint32_t cmp, ref, cm;
+        if (!sp || !cntl_word(p, &k, &cmp) || !cntl_word(p, &k, &ref) || !cntl_word(p, &k, &cm) || cmp != 0x01000004u ||
+            k >= p->words || (p->words - k) % 3)
+            return 0;
+        for (ok = 1; ok && k < p->words;) {
+            cntl_word(p, &k, &a), cntl_word(p, &k, &b), cntl_word(p, &k, &c);
+            unsigned sx = a >> 16, sy = a & 0xffff, dx = b >> 16, dy = b & 0xffff, w = c >> 16, h = c & 0xffff;
+            if (!w || !h || w > 4096 || h > 4096 || (uint64_t)(sx + w) * bpp > sp || (uint64_t)(dx + w) * bpp > dp) {
+                ok = 0;
+                break;
+            }
+            free(srcbuf);
+            free(row);
+            row = NULL;
+            if (!(srcbuf = malloc((size_t)w * h * bpp)) || !(row = malloc((size_t)w * bpp))) {
+                ok = 0;
+                break;
+            }
+            for (unsigned y = 0; y < h && ok; y++) /* the whole source first: the two may share a surface */
+                ok = gpu_copy(d, soff + (uint64_t)(sy + y) * sp + (uint64_t)sx * bpp, srcbuf + (size_t)y * w * bpp, (size_t)w * bpp, 0);
+            for (unsigned y = 0; y < h && ok; y++) {
+                if (dy + y < ct || dy + y >= cb)
+                    continue;
+                unsigned x0 = dx > cl ? dx : cl, x1 = dx + w < cr ? dx + w : cr;
+                if (x1 <= x0)
+                    break;
+                uint64_t at = doff + (uint64_t)(dy + y) * dp + (uint64_t)x0 * bpp;
+                if (!(ok = gpu_copy(d, at, row, (size_t)(x1 - x0) * bpp, 0)))
+                    break;
+                for (unsigned x = x0; x < x1; x++) {
+                    uint32_t s = px_rd(srcbuf + ((size_t)y * w + (x - dx)) * bpp, bpp), old = px_rd(row + bpp * (x - x0), bpp);
+                    if ((s & cm) != (ref & cm))
+                        px_wr(row + bpp * (x - x0), bpp, (old & ~mask) | (cntl_rop_sd(g >> 16 & 15, s, old) & mask));
+                }
+                ok = gpu_copy(d, at, row, (size_t)(x1 - x0) * bpp, 1);
+                d->stats.blit_bytes += (uint64_t)(x1 - x0) * bpp;
+            }
+        }
+    }
+    if (ok)
+        d->stats.blits++;
+out:
+    free(row);
+    free(srcbuf);
+    return ok;
+}
 /* PM4 BITBLT_MULTI: several screen-to-screen rectangles in one packet, clipped to the scissor. */
 static int bitblt_multi(PtRadeon *d, const PtR2Pm4Packet *p) {
     int cntl = p->opcode & 0x80;
-    uint32_t g, src, dst, tl = d->reg[SC_TOP_LEFT / 4], br = d->reg[SC_BOTTOM_RIGHT / 4];
+    uint32_t g, src, dst, tl = d->reg[SC_TOP_LEFT / 4], br = d->reg[SC_BOTTOM_RIGHT / 4], sbr = 0;
     unsigned k = cntl ? 1 : 0;
     if (!cntl)
         g = d->reg[DP_GUI_MASTER_CNTL / 4];
     else if (!pt_r2_pm4_word(p, 0, &g))
         return 0;
-    if ((g >> 12 & 3) != 3 || (g >> 4 & 15) != 15 || (g & 0x88000004u) || (g >> 16 & 255) != 0xcc || (g >> 24 & 7) != 2)
+    if ((g >> 12 & 3) != 3 || (g >> 4 & 15) != 15 || (g & 0x88000000u) || ((g & 4) && !cntl) ||
+        ((g >> 16 ^ g >> 20) & 15) || (g >> 24 & 7) != 2) /* any ROP3 of source and destination (c241) */
         return 0;
     src = dst = d->reg[DEFAULT_PITCH_OFFSET / 4];
     if (g & 1) {
@@ -1905,6 +2480,8 @@ static int bitblt_multi(PtRadeon *d, const PtR2Pm4Packet *p) {
         else if (!pt_r2_pm4_word(p, k++, &dst))
             return 0;
     }
+    if ((g & 4) && !pt_r2_pm4_word(p, k++, &sbr))
+        return 0;
     if ((g & 8) && cntl && (!pt_r2_pm4_word(p, k++, &tl) || !pt_r2_pm4_word(p, k++, &br)))
         return 0;
     unsigned bytes = dst_bytes(g >> 8 & 15);
@@ -1922,7 +2499,7 @@ static int bitblt_multi(PtRadeon *d, const PtR2Pm4Packet *p) {
         unsigned sx = s >> 16, sy = s & 65535, dx = t >> 16, dy = t & 65535, w = wh >> 16, h = wh & 65535;
         if (!w || !h || sx > 8191 || sy > 8191 || dx > 8191 || dy > 8191 || w > 16383 || h > 16383)
             return 0;
-        if (!clip_copy(g, tl, br, &sx, &sy, &dx, &dy, &w, &h))
+        if (!clip_source(g, sbr, sx, sy, &w, &h) || !clip_copy(g, tl, br, &sx, &sy, &dx, &dy, &w, &h))
             continue;
         if ((uint64_t)(sx + w) * bytes > sp || (uint64_t)(dx + w) * bytes > dp || (uint64_t)w * h * bytes > (64u << 20))
             return 0;
@@ -1936,7 +2513,7 @@ static int bitblt_multi(PtRadeon *d, const PtR2Pm4Packet *p) {
     }
     /* blit() itself refuses clipping: the rectangles arrive cut, and GMC bit 3 is dropped for them. */
     if (cntl) {
-        reg_write(d, DP_GUI_MASTER_CNTL, g & ~8u, 1);
+        reg_write(d, DP_GUI_MASTER_CNTL, g & ~0xcu, 1);
         if (g & 1)
             reg_write(d, SRC_PITCH_OFFSET, src, 1);
         if (g & 2)
@@ -1956,7 +2533,7 @@ static int bitblt_multi(PtRadeon *d, const PtR2Pm4Packet *p) {
         pt_r2_pm4_word(p, j + 1, &t);
         pt_r2_pm4_word(p, j + 2, &wh);
         unsigned sx = s >> 16, sy = s & 65535, dx = t >> 16, dy = t & 65535, w = wh >> 16, h = wh & 65535;
-        if (!clip_copy(g, tl, br, &sx, &sy, &dx, &dy, &w, &h))
+        if (!clip_source(g, sbr, sx, sy, &w, &h) || !clip_copy(g, tl, br, &sx, &sy, &dx, &dy, &w, &h))
             continue;
         d->reg[SRC_Y_X / 4] = sy << 16 | sx;
         d->reg[DST_Y_X / 4] = dy << 16 | dx;
@@ -2222,7 +2799,54 @@ static int run_draw(PtRadeon *d, uint8_t opcode, const uint32_t *payload, uint32
     aos.edge = edge;
     aos.faces = split ? 1 : 0;
     uint64_t t0 = rate_on() ? mono_ns() : 0;
-    int built = payload && optics_draw_build(&draw, d->reg, d->r300, opcode, payload, words, &aos, fetch_gpu, d, &why);
+    /* A Radeon 9000: its R200 state as an R300 image (r200.h). The R300 colour target, depth buffer and texture unit 0
+     * registers, which the R200 driver never writes, are mirrored into the register file for what reads them after the build. */
+    const uint32_t *reg3 = d->reg;
+    const struct OpticsR300State *st3 = d->r300;
+    int built = 0;
+    if (payload && d->r200) {
+        const uint32_t *rv = d->reg; /* what the translator reads: the register file, or a Radeon 7500's as an R200's */
+        d->reg[0x2084 / 4] = payload[0]; /* SE_VF_CNTL: the packet's VF_CNTL, as the CP writes it (the colour order) */
+        if (d->r100)
+            rv = optics_r100_image(d->r100, d->reg, d->r100_format, payload[0], &why);
+        if (rv && optics_r200_translate(d->r200, rv, opcode, &reg3, &st3, &why)) {
+            static const uint16_t mirror[] = {0x4e28, 0x4e38, 0x4104, 0x4480, 0x44c0, 0x4500, 0x4540,
+                                              0x4f10, 0x4f20, 0x4f24, 0x4f28}; /* the depth buffer's format, place, pitch, clear value */
+            for (unsigned i = 0; i < sizeof mirror / sizeof mirror[0]; i++)
+                d->reg[mirror[i] / 4] = reg3[mirror[i] / 4];
+            for (unsigned n = 1; n < 6; n++) /* texture units 1-5 (phase 2), as unit 0 */
+                for (uint32_t ra = 0x4480; ra <= 0x4540; ra += 0x40)
+                    d->reg[(ra + 4 * n) / 4] = reg3[(ra + 4 * n) / 4];
+            built = optics_draw_build(&draw, reg3, st3, opcode, payload, words, &aos, fetch_gpu, d, &why);
+            if (built) {
+                optics_draw_r200_sampler(&draw, rv[0x1c54 / 4]);
+                optics_draw_r200_rect(&draw, payload[0]);
+            }
+            if (built && (rv[0x1c50 / 4] & 1) && !draw.lines && !draw.sprite) { /* RE_CNTL STIPPLE_ENABLE */
+                draw.poly_stipple = 1;
+                memcpy(draw.stipple_rows, optics_r200_stipple(d->r200), sizeof draw.stipple_rows);
+            }
+            /* RE_CNTL PATTERN_ENABLE (bit 2), RE_LINE_PATTERN (0x1cd0): the pattern 15:0 from bit 0 (BIG_BIT_ORDER 28 not
+             * seen), REPEAT_COUNT 23:16 = GL's factor, AUTO_RESET 29 (u423: e0020f35 for glLineStipple(2, 0x0F35)). As the
+             * R300's line stuffing: one more varying whose t is the major-axis length / factor, restarted each line of a
+             * list and each strip (the strip's packet). */
+            if (built && (rv[0x1c50 / 4] & 4) && draw.lines && !draw.stuff && draw.varyings < 8) {
+                uint32_t lp = rv[0x1cd0 / 4], k = draw.varyings++, repeat = lp >> 16 & 0xff;
+                draw.pvs_output[k] = (uint8_t)draw.position_output;
+                draw.us_input[k] = 0;
+                draw.component[k][0] = 4, draw.component[k][1] = 1, draw.component[k][2] = 4, draw.component[k][3] = 5;
+                draw.stuff = 1;
+                draw.stuffed[k] = 1;
+                draw.line_s[0] = draw.line_s[1] = 0;
+                draw.stipple_reset = (payload[0] & 15) == 3 ? 2 : 1;
+                draw.stipple_scale = 1.0f / (12.0f * (float)(repeat ? repeat : 1));
+                draw.poly_stipple = 2;
+                draw.stipple_rows[0] = lp & 0xffff;
+            }
+        } else
+            memset(&draw, 0, sizeof draw); /* freed below with the payload, as a failed build is (u371: abort) */
+    } else
+        built = payload && optics_draw_build(&draw, d->reg, d->r300, opcode, payload, words, &aos, fetch_gpu, d, &why);
     uint64_t t1 = t0 ? mono_ns() : 0;
     d->rate_build += t1 - t0;
     draw.query = d->zpass_open ? d->zpass_query : 0;
@@ -2235,7 +2859,9 @@ static int run_draw(PtRadeon *d, uint8_t opcode, const uint32_t *payload, uint32
         if (result == OPTICS_EXEC_DONE) {
             OpticsDraw back;
             aos.faces = 2;
-            if (optics_draw_build(&back, d->reg, d->r300, opcode, payload, words, &aos, fetch_gpu, d, &why)) {
+            if (optics_draw_build(&back, reg3, st3, opcode, payload, words, &aos, fetch_gpu, d, &why)) {
+                if (d->r200)
+                    optics_draw_r200_sampler(&back, d->reg[0x1c54 / 4]);
                 back.query = draw.query;
                 macro_tiled(d, &back);
                 result = exec_ops.draw(d->exec, d, &back, &why);
@@ -2311,7 +2937,7 @@ static int run_draw(PtRadeon *d, uint8_t opcode, const uint32_t *payload, uint32
     if (done)
         d->stats.draws++;
     else {
-        static unsigned shown;
+        static unsigned shown; /* the first LOG_LIMIT; counts per reason: OPTICS_DRAW_LOG */
         if (shown++ < LOG_LIMIT)
             fprintf(stderr, "optics-frontend: draw refused (opcode %02x): %s\n", opcode, why);
         d->stats.draws_refused++;
@@ -2329,6 +2955,39 @@ static int run_draw(PtRadeon *d, uint8_t opcode, const uint32_t *payload, uint32
                     fprintf(f, " | t%u off %08x f0 %08x f1 %08x f2 %08x", u, d->reg[(0x4540 + 4 * u) / 4],
                             d->reg[(0x4480 + 4 * u) / 4], d->reg[(0x44c0 + 4 * u) / 4], d->reg[(0x4500 + 4 * u) / 4]);
             fputc('\n', f);
+            static unsigned dumped[2]; /* the R200 state of the first 64 refused and 64 executed draws, non-zero registers */
+            static const uint32_t span[][2] = {{0x1c00, 0x1e00}, {0x2000, 0x2400}, {0x2c00, 0x2e00}, {0x2f00, 0x3000}, {0x3200, 0x3300}};
+            static long match[3] = {-1, 0, 0}; /* OPTICS_REG_LOG_MATCH=ADDR:MASK:VALUE (development): only such draws */
+            if (match[0] < 0) {
+                const char *m = getenv("OPTICS_REG_LOG_MATCH");
+                match[0] = 0;
+                if (m && sscanf(m, "%lx:%lx:%lx", &match[0], &match[1], &match[2]) != 3)
+                    match[0] = 0;
+            }
+            if (d->r200 && dumped[done] < 64 &&
+                (!match[0] || (long)(d->reg[(match[0] / 4) & 0x3fff] & (uint32_t)match[1]) == match[2]) &&
+                (f = reg_log(0))) {
+                dumped[done]++;
+                fputs("r200", f);
+                for (unsigned k = 0; k < sizeof span / sizeof span[0]; k++)
+                    for (uint32_t a = span[k][0]; a < span[k][1]; a += 4)
+                        if (d->reg[a / 4])
+                            fprintf(f, " %04x=%08x", a, d->reg[a / 4]);
+                fprintf(f, "\npayload %02x %u:", opcode, words); /* the packet's first words (decoding 0x29, u384) */
+                for (uint32_t k = 0; payload && k < words && k < 24; k++)
+                    fprintf(f, " %08x", payload[k]);
+                fputc('\n', f);
+                for (unsigned k = 0; k < aos.count && k < 8; k++) { /* the arrays' first two vertices, as fetched (u451) */
+                    uint32_t v[16];
+                    unsigned n = 2 * aos.array[k].stride < 16 ? 2 * aos.array[k].stride : 16;
+                    if (n && fetch_gpu(d, aos.array[k].offset, v, 4 * n)) {
+                        fprintf(f, "array %u %08x:", k, (uint32_t)aos.array[k].offset);
+                        for (unsigned i = 0; i < n; i++)
+                            fprintf(f, " %08x", v[i]);
+                        fputc('\n', f);
+                    }
+                }
+            }
         }
     }
     static FILE *log;
@@ -2368,6 +3027,67 @@ static int run_draw(PtRadeon *d, uint8_t opcode, const uint32_t *payload, uint32
         return 2; /* OPTICS_STRICT=1: an unexecuted draw stops the CP instead of the DEGRADED default */
     d->stats.last_refused_opcode = opcode;
     return 0;
+}
+/* A Radeon 7500's draw packet (R100 family; r100.h) run as the R200's. 3D_RNDR_GEN_PRIM (0x25: every draw of Mac OS
+ * X 10.1's driver but two) and 3D_DRAW_IMMD (0x29): VC_FORMAT, VC_CNTL, the vertices -> IMMD_2. 3D_DRAW_VBUF (0x28)
+ * and 3D_DRAW_INDX (0x2a): VC_FORMAT, VC_CNTL and the indices, over the arrays of 3D_LOAD_VBPNTR -> VBUF_2, INDX_2.
+ * 3D_RNDR_GEN_INDX_PRIM (0x23): the address of a buffer of whole vertices, their number, VC_FORMAT, VC_CNTL and, with
+ * PRIM_WALK_IND (VC_CNTL 5:4 = 1), 16-bit indices two a dword - fetched (in system memory under SE_CNTL_STATUS's
+ * VC_SWAP, as index buffers are) and run as IMMD_2. VC_CNTL has VF_CNTL's fields. Unverified: 0x28, 0x2a and 0x23 are
+ * from the public register lists alone; the first index of a pair in the low half. -1: not such a packet, or one
+ * that the caller refuses with its words. */
+static int r100_draw(PtRadeon *d, const PtR2Pm4Packet *p) {
+    unsigned head = p->opcode == 0x23 ? 4 : 2;
+    if ((p->opcode != 0x23 && p->opcode != 0x25 && p->opcode != 0x28 && p->opcode != 0x29 && p->opcode != 0x2a) ||
+        p->words < head)
+        return -1;
+    uint32_t *w = malloc((p->words + p->words / 3 + 2) * 4u); /* room for optics_r200_primitive */
+    if (!w)
+        return -1;
+    for (uint32_t i = 0; i < p->words; i++)
+        pt_r2_pm4_word(p, i, &w[i]);
+    uint32_t format = w[head - 2], cntl = w[head - 1], count = cntl >> 16;
+    unsigned size = optics_r100_vertex_dwords(format), walk = cntl >> 4 & 3;
+    int r = -1;
+    d->r100_format = format;
+    if (p->opcode == 0x28)
+        r = run_draw(d, 0x34, &w[1], 1, NULL, 1);
+    else if (p->opcode == 0x2a)
+        r = run_draw(d, 0x36, &w[1], p->words - 1, NULL, 1);
+    else if (p->opcode != 0x23) {
+        if (size && walk == 3 && p->words - 2 >= (uint64_t)count * size) {
+            optics_r100_vertices(format, w + 2, count);
+            r = run_draw(d, 0x35, &w[1], optics_r200_primitive(&w[1], p->words - 1), NULL, 1);
+        }
+    } else if (size && (walk == 1 || walk == 2) && count && w[1] && w[1] <= 65536 && /* 16-bit indices */
+               (walk == 2 || p->words - 4 >= (count + 1) / 2)) {
+        size_t bytes = (size_t)w[1] * size * 4;
+        uint8_t *b = malloc(bytes);
+        uint32_t *v = malloc((1 + (size_t)count * size + count * size / 3 + 2) * 4);
+        if (b && v && fetch_gpu(d, w[0], b, bytes)) {
+            uint64_t local;
+            if (!optics_frontend_vram_offset(d, w[0], &local))
+                optics_unswap(d->reg[0x2140 / 4] & 3, b, bytes);
+            int ok = walk == 1 || count <= w[1];
+            for (uint32_t i = 0; ok && i < count; i++) {
+                uint32_t k = walk == 2 ? i : w[4 + i / 2] >> (16 * (i & 1)) & 0xffff;
+                if (k >= w[1])
+                    ok = 0;
+                else
+                    for (unsigned c = 0; c < size; c++)
+                        v[1 + i * size + c] = rd32le(b + ((size_t)k * size + c) * 4);
+            }
+            if (ok) {
+                v[0] = cntl | 0x30; /* PRIM_WALK_RING: the vertices follow */
+                optics_r100_vertices(format, v + 1, count);
+                r = run_draw(d, 0x35, v, optics_r200_primitive(v, 1 + count * size), NULL, 1);
+            }
+        }
+        free(b);
+        free(v);
+    }
+    free(w);
+    return r;
 }
 /* Executes one PM4 packet from the ring or an indirect buffer: register writes (type 0) and the 2D/3D packets (type
  * 3). */
@@ -2418,9 +3138,25 @@ static int execute(PtRadeon *d, const PtR2Pm4Packet *p) {
         if (on && bitblt_multi(d, p))
             return 0;
     }
+    if (p->type == 3 && (p->opcode == 0x91 || p->opcode == 0x94 || p->opcode == 0x9c) && cntl_2d(d, p))
+        return 0; /* CNTL_PAINT, CNTL_HOSTDATA_BLT, CNTL_TRANS_BITBLT (Mac OS 9's ATI Graphics Accelerator) */
+    if (p->type == 3 && p->opcode == 0x9a) { /* CNTL_PAINT_MULTI, under the same diagnostic switch */
+        const char *v = getenv("OPTICS_BITBLT_MULTI");
+        if ((!v || atoi(v) != 0) && paint_multi(d, p))
+            return 0;
+    }
+    if (p->type == 3 && p->opcode == 0x26)
+        return 0; /* WAIT_FOR_IDLE (R100/R200; the Radeon 9000 driver after a clear): packets run in order here */
     OpticsStateEffect effect = OPTICS_EFFECT_NONE;
     if (d->r300)
         (void)optics_r300_packet(d->r300, p, &effect);
+    if (d->r100 && p->type == 3) {
+        int r = r100_draw(d, p);
+        if (r >= 0)
+            return r;
+        if (effect == OPTICS_EFFECT_DRAW)
+            effect = OPTICS_EFFECT_NONE; /* refused below with its words, not run as the R200's packet of this number */
+    }
     /* HyperZ / colour-compression fast clears (r300_reg.h: 3D_CLEAR_ZMASK 0x32, 3D_CLEAR_HIZ 0x37, 3D_CLEAR_CMASK 0x38;
      * payload: first dword, dword count, value). This GPU model keeps no compression masks, so a mask cleared to 0 is
      * executed as what it stands for: every tile of the depth buffer at ZB_DEPTHOFFSET (colour buffer RB3D_COLOROFFSET0)
@@ -2436,8 +3172,12 @@ static int execute(PtRadeon *d, const PtR2Pm4Packet *p) {
             pt_r2_pm4_word(p, i, &w[i]);
         if (p->opcode == 0x37)
             return 0;
-        if (!w[2] && exec_ops.clear &&
-            !exec_ops.clear(d->exec, d, (p->opcode == 0x32 ? d->reg[0x4f20 / 4] : d->reg[0x4e28 / 4]) & ~31u,
+        /* An R100's mask words are not 0 for a cleared tile (Tiger's driver on a Radeon 7500 clears a 128 x 128
+         * buffer with first 0, count 0x80, value 0x3f803f80: two tiles a dword, b6-013a F - 306 refused). Taken as
+         * the same clear of the whole depth buffer; unverified: the value's fields. */
+        if ((!w[2] || (d->r100 && p->opcode == 0x32)) && exec_ops.clear &&
+            !exec_ops.clear(d->exec, d, /* a Radeon 9000's depth buffer is at its own RB3D_DEPTHOFFSET */
+                            (p->opcode == 0x32 ? d->reg[(d->r200 ? 0x1c24 : 0x4f20) / 4] : d->reg[0x4e28 / 4]) & ~31u,
                             p->opcode == 0x32 ? 2 : 1))
             return 0;
     }
@@ -2494,25 +3234,41 @@ static int execute(PtRadeon *d, const PtR2Pm4Packet *p) {
         free(b);
     }
     if (effect == OPTICS_EFFECT_DRAW) {
-        uint32_t *payload = malloc((p->words ? p->words : 1) * 4u);
+        uint32_t *payload = malloc((p->words + p->words / 3 + 1) * 4u); /* room for optics_r200_primitive */
         if (payload)
             for (uint32_t i = 0; i < p->words; i++)
                 pt_r2_pm4_word(p, i, &payload[i]);
-        int r = run_draw(d, p->opcode, payload, p->words, NULL, 1);
+        /* 3D_DRAW_IMMD (0x29) of the Radeon 9000 driver: a word the card does not use (it was 0, 1 or SE_VTX_FMT_0),
+         * then IMMD_2's VF_CNTL and the vertices laid out by the SE_VTX_FMT registers (u387: 7, 8 and 11 dwords a vertex
+         * for formats 1801, 1803 and 5803). Run as IMMD_2. */
+        unsigned skip = d->r200 && p->opcode == 0x29 && p->words > 2 && payload ? 1 : 0;
+        unsigned words = p->words - skip;
+        if (d->r200 && payload && (skip || p->opcode == 0x35) && words > 1)
+            words = optics_r200_primitive(payload + skip, words); /* three-vertex lines as a line list */
+        int r = run_draw(d, skip ? 0x35 : p->opcode, payload ? payload + skip : NULL, words, NULL, 1);
         free(payload);
         return r;
     }
     d->stats.packets_refused++;
     d->stats.last_refused_opcode = p->opcode;
     {
+        static uint32_t seen[48][2]; /* the first of each opcode and first word (a CNTL packet's GMC), all its words */
         static unsigned shown;
-        uint32_t w[3] = {0, 0, 0};
-        for (uint32_t i = 0; i < 3 && i < p->words; i++)
-            pt_r2_pm4_word(p, i, &w[i]);
-        if (shown++ < 48)
-            fprintf(stderr,
-                    "optics-frontend: packet3 %02x refused (%u words: %08x %08x %08x): not executed by the own frontend\n",
-                    p->opcode, p->words, w[0], w[1], w[2]);
+        uint32_t w0 = 0;
+        unsigned i = 0;
+        pt_r2_pm4_word(p, 0, &w0);
+        while (i < shown && (seen[i][0] != p->opcode || seen[i][1] != w0))
+            i++;
+        if (i == shown && shown < 48) {
+            seen[shown][0] = p->opcode, seen[shown++][1] = w0;
+            fprintf(stderr, "optics-frontend: packet3 %02x refused (%u words:", p->opcode, p->words);
+            for (uint32_t j = 0; j < p->words && j < 12; j++) {
+                uint32_t v = 0;
+                pt_r2_pm4_word(p, j, &v);
+                fprintf(stderr, " %08x", v);
+            }
+            fprintf(stderr, "): not executed by the own frontend\n");
+        }
         {
             FILE *f = reg_log(0);
             if (f) {
@@ -2640,6 +3396,24 @@ static void rate_tick(PtRadeon *d) {
             (unsigned long long)(io.cpu_reads - d->rate_io[0]), (unsigned long long)(io.cpu_writes - d->rate_io[1]),
             (unsigned long long)d->rate_slow, d->rate_slow_lock / 1e6, d->rate_slow_own / 1e6, d->rate_slow_at,
             (unsigned long long)d->rate_yields);
+    /* the frame limiter's design data: what ends a frame in this guest, how often, and what the driver waits for */
+    uint64_t swap[9] = {d->stats.frames,      d->stats.flips,       d->stats.screen_copies,
+                        d->stats.target_changes, d->stats.wait_untils, d->stats.writebacks,
+                        d->stats.vblank_acks,  d->stats.vblank_reads, d->stats.ib_launches},
+             ds[9];
+    for (int i = 0; i < 9; i++) {
+        ds[i] = swap[i] - d->rate_swap[i];
+        d->rate_swap[i] = swap[i];
+    }
+    fprintf(stderr,
+            "optics-swap: %.2f s: published %llu; flips %llu, screen copies %llu (largest %ux%u), colour target "
+            "changes %llu; WAIT_UNTIL %llu (bits %08x), write-backs %llu, vblank acknowledged %llu read %llu "
+            "(GEN_INT_CNTL %08x); IBs %llu\n",
+            s, (unsigned long long)ds[0], (unsigned long long)ds[1], (unsigned long long)ds[2],
+            d->stats.screen_copy_width, d->stats.screen_copy_height, (unsigned long long)ds[3],
+            (unsigned long long)ds[4], d->stats.wait_until_bits, (unsigned long long)ds[5], (unsigned long long)ds[6],
+            (unsigned long long)ds[7], d->reg[GEN_INT_CNTL / 4], (unsigned long long)ds[8]);
+    d->stats.screen_copy_width = d->stats.screen_copy_height = d->stats.wait_until_bits = 0;
     d->rate_last = now;
     d->rate_cp = d->rate_build = d->rate_exec = d->rate_yields = 0;
     d->rate_slow = d->rate_slow_lock = d->rate_slow_own = 0;
@@ -2653,7 +3427,7 @@ static void cp_run_body(PtRadeon *d, int kicked) {
     publish_completions(d);
     if (!d->ring_ready || d->ring_stalled || d->stats.failed)
         return;
-    if (pt_r2_ring_wptr(&d->ring, d->reg[CP_RB_WPTR / 4] & (d->ring_words - 1))) {
+    if (pt_r2_ring_wptr(&d->ring, cp_pio(d) ? d->pio_wptr : d->reg[CP_RB_WPTR / 4] & (d->ring_words - 1))) {
         d->ring_stalled = 1;
         note(d, "WPTR %u beyond free ring space (rptr %u)", d->reg[CP_RB_WPTR / 4], d->ring.rptr);
         return;
@@ -2738,11 +3512,12 @@ int pt_radeon_create(PtRadeon **out, const PtRadeonConfig *c) {
     if (!out || !c || !c->ram.bytes)
         return EINVAL;
     unsigned mb = c->vram_mb ? c->vram_mb : 128;
-    if (mb != 128 && mb != 256)
+    if (mb != 64 && mb != 128 && mb != 256)
         return EINVAL;
     PtRadeon *d = calloc(1, sizeof *d);
     if (!d)
         return ENOMEM;
+    pt_gui2d_init(&d->g2d, NULL, 0);
     d->config = *c;
     d->vram_bytes = (size_t)mb << 20;
     d->vram = mmap(NULL, d->vram_bytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1,
@@ -2750,6 +3525,14 @@ int pt_radeon_create(PtRadeon **out, const PtRadeonConfig *c) {
     if (d->vram == MAP_FAILED)
         d->vram = NULL;
     d->r300 = optics_r300_state_create(1); /* explicit virtual zero reset of 3D state, not a physical claim */
+    {
+        const char *id = getenv("PT_RADEON_ID");
+        int r100 = id && (!strcmp(id, "5157") || !strcmp(id, "5144"));
+        if (id && (r100 || !strcmp(id, "4966")))
+            d->r200 = optics_r200_create();
+        if (r100 && d->r200)
+            d->r100 = optics_r100_create(d->r200);
+    }
     d->guards = pt_r2_guard_create(16384, 1u << 16, guard_apply, d);
     PtR2IoConfig ic = {
             .address = {.fb_length = d->vram_bytes, .generation = 1, .vram = d->vram, .vram_bytes = d->vram_bytes},
@@ -2890,7 +3673,7 @@ int pt_radeon_vram(PtRadeon *d, uint32_t off, uint8_t *b, unsigned n, int wr) {
         }
     }
     /* The checked copy: no GPU writer may remain, a write invalidates watched GPU copies (versions), lanes per aperture. */
-    unsigned x = cpu_xor(d, ap1, off);
+    unsigned x = cpu_xor(d, ap1, off, wr);
     PtR2IoResult r = wr ? pt_r2_io_cpu_write(d->io, off, b, n, x) : pt_r2_io_cpu_read(d->io, off, b, n, x);
     d->stats.cpu_vram_accesses++;
     d->stats.cpu_vram_bytes += n;
@@ -3025,15 +3808,19 @@ static Slot *slot_take(PtRadeon *d) {
 /* force: a pixel copy now (CPU-owner screenshots), materializing GPU-owned scanout bytes if needed. Returns 1 when a
  * frame was published, -1 while a native frame is in flight (retry at the next service tick). */
 static int publish_scanout(PtRadeon *d, int force) {
-    uint32_t w, h, bpp, line, offset;
-    if (!scanout_mode(d, &w, &h, &bpp, &line, &offset))
+    uint32_t w = d->monitor_w, h = d->monitor_h, bpp = 32, line = w * 4, offset = 0;
+    const uint8_t *monitor = d->monitor; /* another card's picture (pt_radeon_monitor), published once as it comes */
+    if (monitor && !d->monitor_new)
         return 0;
-    if (view_sync(d, offset, (uint64_t)line * h))
+    d->monitor_new = 0;
+    if (!monitor && !scanout_mode(d, &w, &h, &bpp, &line, &offset))
+        return 0;
+    if (!monitor && view_sync(d, offset, (uint64_t)line * h))
         return 0; /* CPU pixels of the view, also for a native frame */
     uint32_t mode[5] = {offset, w, h, bpp, line};
     void *native = NULL, *texture = NULL;
     int kind = OPTICS_FRAME_NONE;
-    if (!force && exec_ops.frame && bpp == 32)
+    if (!monitor && !force && exec_ops.frame && bpp == 32)
         kind = exec_ops.frame(d->exec, d, offset, w, h, line, &native, &texture);
     if (kind == OPTICS_FRAME_PENDING)
         return -1;
@@ -3043,7 +3830,8 @@ static int publish_scanout(PtRadeon *d, int force) {
         failed(d, "native scanout frame");
         return 0;
     }
-    if (kind == OPTICS_FRAME_NONE) { /* CPU-drawn scanout: copy VRAM rows, only when something wrote VRAM since */
+    if (kind == OPTICS_FRAME_NONE && !monitor) {
+        /* CPU-drawn scanout: copy VRAM rows, only when something wrote VRAM since */
         /* (direct VRAM: CPU writes are not seen, copy at every display period) */
         if (!force && !d->direct && d->frame_seq && d->published_writes == d->vram_writes &&
             !memcmp(mode, d->published_mode, sizeof mode))
@@ -3078,7 +3866,7 @@ static int publish_scanout(PtRadeon *d, int force) {
             }
             s->capacity = need;
         }
-        memcpy(s->bytes, d->vram + offset, (size_t)line * h);
+        memcpy(s->bytes, monitor ? monitor : d->vram + offset, (size_t)line * h);
         r.metal_buffer = s->handle;
         r.pixels = s->bytes;
         d->published_writes = d->vram_writes;
@@ -3086,11 +3874,11 @@ static int publish_scanout(PtRadeon *d, int force) {
     }
     r.width = w;
     r.height = h;
-    r.bpp = bpp == 16 && (d->reg[CRTC_GEN_CNTL / 4] >> 8 & 7) == 3 ? 15 : bpp;
+    r.bpp = bpp == 16 && !monitor && (d->reg[CRTC_GEN_CNTL / 4] >> 8 & 7) == 3 ? 15 : bpp;
     r.line = line; /* 15: 1555 */
     memcpy(r.palette, d->dac, sizeof r.palette);
     unsigned x = aperture_xor(d, (int)d->fb_ap);
-    r.big_endian = !(bpp == 32 && x == 3) && !(bpp == 16 && x == 1);
+    r.big_endian = !monitor && !(bpp == 32 && x == 3) && !(bpp == 16 && x == 1);
     memcpy(d->published_mode, mode, sizeof mode);
     pthread_mutex_lock(&d->frame_lock);
     r.ticket = (PtGpuTicket){d->epoch, ++d->frame_seq};
@@ -3396,6 +4184,7 @@ static int reset(PtRadeon *d) {
     d->macros = 0;
     d->reg[DP_WRITE_MASK / 4] = 0xffffffffu;
     d->direction_written = 0;
+    pt_gui2d_init(&d->g2d, NULL, 0);
     d->epoch++;
     PtR2IoStats is;
     pt_r2_io_stats(d->io, &is);
@@ -3427,6 +4216,18 @@ int pt_radeon_frame_acquire(PtRadeon *d, PtRadeonFrame *f) {
     }
     pthread_mutex_unlock(&d->frame_lock);
     return best != NULL;
+}
+/* CPU owner (radeon.h): the frames published are this picture's until NULL gives the monitor back. */
+void pt_radeon_monitor(PtRadeon *d, const uint32_t *pixels, unsigned width, unsigned height) {
+    if (!d)
+        return;
+    enter(d);
+    d->monitor = (const uint8_t *)pixels;
+    d->monitor_w = width;
+    d->monitor_h = height;
+    d->monitor_new = 1;
+    (void)publish_scanout(d, !pixels); /* back to the card's own scanout: a pixel copy now, whatever was published last */
+    leave(d);
 }
 void pt_radeon_frame_release(PtRadeon *d, const PtRadeonFrame *f) {
     if (!d || !f || f->slot >= FRAME_SLOTS)
@@ -3479,6 +4280,8 @@ void pt_radeon_close(PtRadeon *d) {
     pthread_mutex_destroy(&d->frame_lock);
     optics_stream_destroy(d->stream);
     optics_r300_state_destroy(d->r300);
+    optics_r100_destroy(d->r100);
+    optics_r200_destroy(d->r200);
     munmap(d->vram, d->vram_bytes);
     free(d->imm_data);
     free(d->imm_edge);
@@ -3495,6 +4298,9 @@ void optics_frontend_cpu_vram(const PtRadeon *d, uint64_t *accesses, uint64_t *b
 }
 uint32_t optics_frontend_register(const PtRadeon *d, uint32_t a) {
     return d && a < REG_BYTES ? d->reg[a / 4] : 0;
+}
+int optics_frontend_r200(const PtRadeon *d) {
+    return d && d->r200;
 }
 size_t optics_frontend_scanout(PtRadeon *d, uint8_t *out, size_t cap, uint32_t *w, uint32_t *h, uint32_t *bpp,
                                uint32_t *line) {

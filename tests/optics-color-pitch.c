@@ -27,6 +27,16 @@ int main(void) {
             assert((uint64_t)y * d.width * 4 == (uint64_t)y * pitch * 4);
         optics_draw_free(&d);
     }
+    /* PVS uploads through either data port: 0x2208 (Tiger, Leopard) and 0x2204 (Panther, u515) */
+    for (unsigned port = 0x2204; port <= 0x2208; port += 4) {
+        wr(s, 0x2200, 0x200);
+        for (unsigned c = 0; c < 4; c++)
+            wr(s, port, 0x3f800000u + port + c);
+        uint32_t v[4];
+        assert(optics_r300_pvs_vector(s, 0x200, v) == OPTICS_STATE_OK);
+        for (unsigned c = 0; c < 4; c++)
+            assert(v[c] == 0x3f800000u + port + c);
+    }
     optics_r300_state_destroy(s);
-    puts("PASS: COLORPITCH 13:1, two-pixel units, exact row addresses");
+    puts("PASS: COLORPITCH 13:1, two-pixel units, exact row addresses; PVS uploads through 0x2204 and 0x2208");
 }

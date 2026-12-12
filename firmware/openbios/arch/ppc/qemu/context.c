@@ -266,6 +266,12 @@ arch_init_program(void)
     return 0;
 }
 
+/* r2 for the client program (XCOFF: the TOC from its entry descriptor). */
+void arch_set_toc(uint32_t toc)
+{
+    __context->regs[2] = toc;
+}
+
 /* Switch to another context. */
 struct context *switch_to(struct context *ctx)
 {

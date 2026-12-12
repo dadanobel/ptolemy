@@ -32,6 +32,7 @@ typedef struct {
     unsigned ipi_pending[PT_NCPU], ipi_servicing[PT_NCPU]; /* one bit per IPI channel */
     uint64_t level_mask, asserted, eligible[PT_NCPU];
     int line_output; /* bit n: CPU n's interrupt output */
+    uint64_t taken[PT_NSRC]; /* acknowledged interrupts per source, for the stop report */
     void (*notify[PT_NCPU])(void *);
     void *notify_opaque[PT_NCPU];
 } PtPic;

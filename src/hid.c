@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "hid.h"
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 /* USB 2.0 chapter 9 and HID 1.11 boot keyboard/relative mouse/absolute pointer.
@@ -9,7 +10,7 @@
  * The relative pointer is an Apple Mighty Mouse (05ac:0304) with its wheel and AC Pan: Tiger's and Leopard's AppleUSBHIDMouse
  * give it 43 scroll counts per inch and its own acceleration, so the host's fine trackpad deltas scroll smoothly (u237);
  * every scroll goes through it, also while the tablet points. */
-static unsigned nd_hid_report(unsigned kind, uint8_t *out) {
+static unsigned nd_hid_report(unsigned kind, int as_mouse, uint8_t *out) {
     static const uint8_t keys[] = {0x05, 1,    0x09, 6,    0xa1, 1,    0x05, 7,    0x19, 0xe0, 0x29, 0xe7, 0x15,
                                    0,    0x25, 1,    0x75, 1,    0x95, 8,    0x81, 2,    0x75, 8,    0x95, 1,
                                    0x81, 1,    0x05, 8,    0x19, 1,    0x29, 5,    0x75, 1,    0x95, 5,    0x91,
@@ -25,9 +26,20 @@ static unsigned nd_hid_report(unsigned kind, uint8_t *out) {
                                      0x75, 5,    0x95, 1,    0x81, 1,    0x05, 1,    0x09, 0x30, 0x09, 0x31, 0x15,
                                      0,    0x26, 0xff, 0x7f, 0x75, 16,   0x95, 2,    0x81, 2,    0x09, 0x38, 0x15,
                                      0x81, 0x25, 0x7f, 0x75, 8,    0x95, 1,    0x81, 6,    0xc0, 0xc0};
-    const uint8_t *p = kind == PT_HID_KEYBOARD ? keys : kind == PT_HID_MOUSE ? mouse : tablet;
+    /* The tablet as Mac OS X 10.2's mouse (as_mouse): one padding bit becomes the Digitizer page's In Range, always 1.
+     * 10.2's IOHIDPointing calls every absolute pointer out of range unless its report has In Range set (it takes a
+     * found-nothing answer of HIDGetSpecificButtonCapabilities for one), and IOHIDSystem moves the cursor of a pointer
+     * out of range but drops its buttons (u348: the cursor followed, no click). */
+    static const uint8_t jaguar[] = {0x05, 1,    0x09, 2,    0xa1, 1,    0x09, 1,    0xa1, 0,    0x05, 9,    0x19,
+                                     1,    0x29, 3,    0x15, 0,    0x25, 1,    0x75, 1,    0x95, 3,    0x81, 2,
+                                     0x05, 0x0d, 0x09, 0x32, 0x95, 1,    0x81, 2,    0x75, 4,    0x81, 1,
+                                     0x05, 1,    0x09, 0x30, 0x09, 0x31, 0x15, 0,    0x26, 0xff, 0x7f, 0x75, 16,
+                                     0x95, 2,    0x81, 2,    0x09, 0x38, 0x15, 0x81, 0x25, 0x7f, 0x75, 8,    0x95,
+                                     1,    0x81, 6,    0xc0, 0xc0};
+    const uint8_t *p = kind == PT_HID_KEYBOARD ? keys : kind == PT_HID_MOUSE ? mouse : as_mouse ? jaguar : tablet;
     unsigned n = (unsigned)(kind == PT_HID_KEYBOARD ? sizeof keys
                             : kind == PT_HID_MOUSE  ? sizeof mouse
+                            : as_mouse              ? sizeof jaguar
                                                     : sizeof tablet);
     memcpy(out, p, n);
     return n;
@@ -37,12 +49,19 @@ static unsigned nd_hid_report(unsigned kind, uint8_t *out) {
 static int nd_hid_descriptor(PtHid *h, unsigned type, unsigned value, unsigned index, uint8_t *b) {
     unsigned descriptor = value >> 8, number = value & 255;
     uint8_t report_bytes[128];
-    unsigned report_size = nd_hid_report(h->kind, report_bytes);
+    unsigned report_size = nd_hid_report(h->kind, h->as_mouse, report_bytes);
     if (type == 0x80 && descriptor == 1 && !number && !index) {
         uint8_t device[] = {18, 1, 0x10, 1, 0, 0, 0, 8, 0, 0, 0, 0, 0, 1, 1, 2, 0, 1};
         /* The tablet's VID/PID is private-test-only, not globally unique; replace before distribution. */
         unsigned vendor = h->kind == PT_HID_TABLET ? 0x1209 : 0x05ac,
                  product = h->kind == PT_HID_KEYBOARD ? 0x020b : h->kind == PT_HID_MOUSE ? 0x0304 : 0x0001;
+        unsigned v, p; /* PT_HID_KEYBOARD_ID=vvvv:pppp (development): the keyboard as another device, for the drivers of
+                        * 10.2 and 10.3 */
+        const char *id = h->kind == PT_HID_KEYBOARD ? getenv("PT_HID_KEYBOARD_ID") : NULL;
+        if (id && sscanf(id, "%x:%x", &v, &p) == 2) {
+            vendor = v & 0xffff;
+            product = p & 0xffff;
+        }
         pt_write_le(device + 8, 2, vendor);
         pt_write_le(device + 10, 2, product);
         memcpy(b, device, sizeof device);
@@ -53,8 +72,8 @@ static int nd_hid_descriptor(PtHid *h, unsigned type, unsigned value, unsigned i
                             0, 9, 0x21, 0x11, 1, 0, 1, 0x22, 0,  0, 7, 5, 0x81, 3, 8, 0, 10};
         if (pt_env_flag("PT_POINTER_V2") && h->kind != PT_HID_KEYBOARD)
             config[33] = 1;
-        config[15] = h->kind == PT_HID_TABLET ? 0 : 1;
-        config[16] = h->kind == PT_HID_KEYBOARD ? 1 : h->kind == PT_HID_MOUSE ? 2 : 0;
+        config[15] = h->kind == PT_HID_TABLET && !h->as_mouse ? 0 : 1;
+        config[16] = h->kind == PT_HID_KEYBOARD ? 1 : h->kind == PT_HID_MOUSE || h->as_mouse ? 2 : 0;
         config[22] = h->kind == PT_HID_KEYBOARD ? 33 : 0;
         pt_write_le(config + 25, 2, report_size);
         memcpy(b, config, sizeof config);
@@ -198,6 +217,18 @@ void pt_hid_pointer(PtHid *h, uint8_t buttons, int32_t x, int32_t y, int32_t whe
         push(h, (PtHidEvent){.buttons = h->buttons, .x = x, .y = y, .wheel = wheel});
     pthread_mutex_unlock(&h->lock);
 }
+int pt_hid_retarget(PtHid *h, uint8_t buttons, int32_t old_x, int32_t old_y, int32_t x, int32_t y) {
+    pthread_mutex_lock(&h->lock);
+    PtHidEvent *e = &h->events[h->head];
+    int found = h->kind == PT_HID_MOUSE && h->count == 1 && e->buttons == buttons &&
+                (old_x || old_y) && e->x == old_x && e->y == old_y;
+    if (found) {
+        e->x = x;
+        e->y = y;
+    }
+    pthread_mutex_unlock(&h->lock);
+    return found;
+}
 /* Queues wheel and AC Pan counts for the mouse, merged into the newest report while the buttons stay the same. */
 void pt_hid_scroll(PtHid *h, int32_t wheel, int32_t pan) {
     if (h->kind != PT_HID_MOUSE || (!wheel && !pan))
@@ -245,7 +276,7 @@ static unsigned report(PtHid *h, uint8_t *b, int consume, int force) {
         e.pan -= clamp(e.pan);
         n = h->protocol ? 5 : 3;
     } else {
-        b[0] = e.buttons;
+        b[0] = (uint8_t)(e.buttons | (h->as_mouse ? 8 : 0)); /* In Range for 10.2 (nd_hid_report) */
         pt_write_le(b + 1, 2, e.x);
         pt_write_le(b + 3, 2, e.y);
         b[5] = clamp(e.wheel);
@@ -263,8 +294,22 @@ static unsigned report(PtHid *h, uint8_t *b, int consume, int force) {
     return n;
 }
 /* Handles a control SETUP packet: standard requests (address, configuration, descriptors) and the HID class
- * requests (reports, idle, protocol). */
+ * requests (reports, idle, protocol). -1: a request the device does not take (the caller stalls it). */
+static int setup_checked(PtHid *h, const uint8_t *s);
+/* PT_HID_LOG=1 (development): each SETUP packet a device refuses, and the configuration and protocol it is given. */
 static int setup(PtHid *h, const uint8_t *s) {
+    static int log = -1;
+    if (log < 0)
+        log = pt_env_flag("PT_HID_LOG");
+    int r = setup_checked(h, s);
+    if (log && (r < 0 || (s[0] == 0 && s[1] == 9) || (s[0] == 0x21 && (s[1] == 10 || s[1] == 11))))
+        fprintf(stderr, "hid %s: setup %02x %02x %04x %04x %04x -> %s\n",
+                h->kind == PT_HID_KEYBOARD ? "keyboard" : h->kind == PT_HID_MOUSE ? "mouse" : "tablet", s[0], s[1],
+                (unsigned)pt_read_le(s + 2, 2), (unsigned)pt_read_le(s + 4, 2), (unsigned)pt_read_le(s + 6, 2),
+                r < 0 ? "STALL" : "ok");
+    return r;
+}
+static int setup_checked(PtHid *h, const uint8_t *s) {
     memcpy(h->setup, s, 8);
     h->length = h->position = 0;
     unsigned type = s[0], req = s[1], value = pt_read_le(s + 2, 2), index = pt_read_le(s + 4, 2),
@@ -300,7 +345,8 @@ static int setup(PtHid *h, const uint8_t *s) {
         h->length = 1;
     } else if (type == 0x21 && req == 9 && !index && value == 0x200 && length == 1 && h->kind == PT_HID_KEYBOARD) {
     } else if (type == 0x21 && req == 10 && !index && !(value & 255) && !length) {
-    } else if (type == 0x21 && req == 11 && !index && value <= 1 && !length && h->kind != PT_HID_TABLET) {
+    } else if (type == 0x21 && req == 11 && !index && value <= 1 && !length &&
+               (h->kind != PT_HID_TABLET || (h->as_mouse && value == 1))) {
     } else
         return -1;
     if (h->length > length)
@@ -330,6 +376,13 @@ static void commit(PtHid *h) {
  * 1. */
 int pt_hid_packet(PtHid *h, unsigned ep, unsigned pid, uint8_t *b, unsigned n, uint16_t frame) {
     if (ep == 1 && pid == PT_USB_IN && h->configuration) {
+        static unsigned polled; /* PT_HID_LOG: the first interrupt-IN poll of each kind */
+        if (!(polled & 1u << h->kind) && pt_env_flag("PT_HID_LOG")) {
+            polled |= 1u << h->kind;
+            fprintf(stderr, "hid %s: first interrupt IN, %u bytes, protocol %u, idle %u\n",
+                    h->kind == PT_HID_KEYBOARD ? "keyboard" : h->kind == PT_HID_MOUSE ? "mouse" : "tablet", n, h->protocol,
+                    h->idle);
+        }
         if (h->halt)
             return PT_USB_STALL;
         unsigned required = h->kind == PT_HID_KEYBOARD ? 8 : h->kind == PT_HID_TABLET ? 6 : h->protocol ? 4 : 3;
@@ -338,6 +391,11 @@ int pt_hid_packet(PtHid *h, unsigned ep, unsigned pid, uint8_t *b, unsigned n, u
         unsigned got = report(h, b, 1, h->idle && (uint16_t)(frame - h->last_frame) >= h->idle * 4);
         if (!got)
             return PT_USB_NAK;
+        static unsigned shown; /* PT_HID_LOG: the first 24 keyboard reports with a key or modifier in them */
+        if (h->kind == PT_HID_KEYBOARD && shown < 24 && (b[0] || b[2]) && pt_env_flag("PT_HID_LOG")) {
+            shown++;
+            fprintf(stderr, "hid keyboard: report %02x %02x %02x %02x (protocol %u)\n", b[0], b[2], b[3], b[4], h->protocol);
+        }
         h->last_frame = frame;
         return got;
     }

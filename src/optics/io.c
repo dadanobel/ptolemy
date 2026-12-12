@@ -520,6 +520,27 @@ PtR2IoResult pt_r2_io_write_complete(PtR2Io *io, PtR2IoToken token, const void *
     }
     return drop(io, t);
 }
+PtR2IoResult pt_r2_io_write_complete_range(PtR2Io *io, PtR2IoToken token, const void *data, size_t lo, size_t n) {
+    Transfer *t = lookup(io, token, 2);
+    if (!t)
+        return PT_R2_IO_STALE;
+    if (io->stats.fatal)
+        return PT_R2_IO_COHERENCE;
+    if (!data || lo > t->bytes || n > t->bytes - lo)
+        return PT_R2_IO_ARGUMENT;
+    for (size_t i = 0, at = 0; i < t->count; i++) {
+        Ref *r = &t->refs[i];
+        size_t a = at > lo ? at : lo, b = at + r->bytes < lo + n ? at + r->bytes : lo + n;
+        if (a < b) {
+            memcpy(r->pointer + (a - at), (const uint8_t *)data + (a - lo), b - a);
+            io->config.written(io->config.context, io->pages[r->page].ram, r->physical + (a - at), b - a);
+            if (io->config.address.dirty)
+                io->config.address.dirty(io->config.address.context, r->gpu + (a - at), b - a, io->pages[r->page].ram);
+        }
+        at += r->bytes;
+    }
+    return drop(io, t);
+}
 void pt_r2_io_stats(const PtR2Io *io, PtR2IoStats *out) {
     if (io && out)
         *out = io->stats;

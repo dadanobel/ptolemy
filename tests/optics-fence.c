@@ -23,6 +23,7 @@ enum {
     SCRATCH_UMSK = 0x770,
     SCRATCH_ADDR = 0x774,
     RBBM_STATUS = 0xe40,
+    WAIT_UNTIL = 0x1720, /* read: 2D/3D IDLECLEAN status (16, 17) while RBBM_STATUS is idle */
     DST_HEIGHT_WIDTH = 0x143c,
     SCRATCH_REG0 = 0x15e0
 };
@@ -194,13 +195,13 @@ int main(int argc, char **argv) {
     optics_frontend_stats(d, &s);
     assert(vram32(d, SCRATCH) == 0 && rd(d, SCRATCH_REG0) == 0 && rd(d, CP_RB_RPTR) == wptr && s.blits_refused == 1 &&
            s.completions_deferred == 1 && !s.failed);
-    assert(rd(d, RBBM_STATUS) >> 31);
+    assert(rd(d, RBBM_STATUS) >> 31 && !(rd(d, WAIT_UNTIL) & 0x30000));
     /* 2. Completion: the scratch value is published, nothing of the packet runs again, the device is idle. */
     mode = OPTICS_FENCE_DONE;
     pt_radeon_service(d, 5000000);
     optics_frontend_stats(d, &s);
     assert(vram32(d, SCRATCH) == 0x1234 && rd(d, SCRATCH_REG0) == 0x1234 && s.blits_refused == 1 && !s.failed);
-    assert(!(rd(d, RBBM_STATUS) >> 31));
+    assert(!(rd(d, RBBM_STATUS) >> 31) && (rd(d, WAIT_UNTIL) & 0x30000) == 0x30000);
     /* 3. A full completion queue holds the next packet whole (no prefix runs, RPTR stays before it). */
     mode = OPTICS_FENCE_PENDING;
     assert(optics_frontend_job(d));

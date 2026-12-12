@@ -40,6 +40,19 @@ int pt_block_set_save(PtBlock *, const char *path);
  * request offsets describe the virtual disc; the source file is never edited.
  * Open on the host/media worker, before publishing the backend to the CPU. */
 PtBlock *pt_block_open_optical(const char *path, PtEvent *completion);
+/* How the window's Media commands give the file at path to the guest. A disc image - .iso, .cdr or .toast in whole
+ * 2048-byte sectors - goes into the CD/DVD drive, and a raw disk image - one that starts with an Apple partition map,
+ * HFS, HFS+ or ISO 9660 - becomes a read-only disk: both as they are, opened for reading only. Anything else (UDIF,
+ * a sparse image or bundle, a format only hdiutil knows) has to be attached by hdiutil first. */
+enum {
+    PT_MEDIA_OPTICAL,
+    PT_MEDIA_DISK,
+    PT_MEDIA_ATTACH
+};
+int pt_block_media(const char *path);
+/* Runs a tool that is given a socket as its standard output and passes an open file back over it, as
+ * /usr/libexec/authopen -stdoutpipe does once the user has allowed it: the descriptor, or -1. */
+int pt_block_descriptor(const char *const argv[]);
 uint64_t pt_block_size(const PtBlock *);
 /* Install before the first submit. Cell must outlive close(). */
 void pt_block_set_kick(PtBlock *, _Atomic uint32_t *);

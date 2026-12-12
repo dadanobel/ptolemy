@@ -192,12 +192,14 @@ static void clean_incoming(void) {
     }
     closedir(d);
 }
+#include "pt_forks.h"
 /* Receives a host file chunk by chunk into a .part file, checks its SHA-256 and publishes it in the incoming
- * folder; clipboard text goes to pbcopy instead. */
+ * folder; clipboard text goes to pbcopy instead. A file with its forks (PTA_XFORKS) gets its resource fork and
+ * Finder information on the way (pt_forks.h). */
 static unsigned receive(uint32_t token, uint32_t id, const uint8_t *head, const char *home) {
     static uint8_t space[PTA_CHUNK + 8192];
     static char path[PTA_PATH_MAX];
-    uint8_t *buf = space + 4093, want[32],
+    uint8_t *buf = space + 4093, want[32], forks[PTA_FORKS_HEAD],
             got[32]; /* deliberately unaligned: every chunk exercises the host's page walk */
     uint64_t size = (uint64_t)u32(head) << 32 | u32(head + 4), off = 0, t0 = ms();
     uint32_t kind = u32(head + 40), nn = u32(head + 44), r[3];
@@ -207,8 +209,10 @@ static unsigned receive(uint32_t token, uint32_t id, const uint8_t *head, const 
     PtSha256 h;
     memcpy(want, head + 8, 32);
     memset(path, 0, sizeof path);
-    if (kind > PTA_XCLIPBOARD || !nn || nn > PTA_NAME_MAX || memchr(head + 48, '/', nn) || memchr(head + 48, 0, nn) ||
-        head[48] == '.' || size > PTA_XLIMIT || (kind && size > PTA_CLIP_MAX))
+    memset(forks, 0, sizeof forks);
+    if (kind > PTA_XFORKS || !nn || nn > PTA_NAME_MAX || memchr(head + 48, '/', nn) || memchr(head + 48, 0, nn) ||
+        head[48] == '.' || size > PTA_XLIMIT || (kind == PTA_XCLIPBOARD && size > PTA_CLIP_MAX) ||
+        (kind == PTA_XFORKS && size < PTA_FORKS_HEAD))
         status = 2;
     else {
         memcpy(name, head + 48, nn);
@@ -240,6 +244,11 @@ static unsigned receive(uint32_t token, uint32_t id, const uint8_t *head, const 
             status = 4;
             break;
         }
+        if (kind == PTA_XFORKS) {
+            if (pt_forks_chunk(tmp, fd, forks, (uint32_t)off, buf, n))
+                status = errno == ENOSPC ? 5 : 6;
+            done = n;
+        }
         while (done < n) {
             ssize_t k = write(fd, buf + done, n - done);
             if (k < 0 && errno == EINTR)
@@ -254,6 +263,8 @@ static unsigned receive(uint32_t token, uint32_t id, const uint8_t *head, const 
         off += n;
     }
     if (fd >= 0) {
+        if (!status && kind == PTA_XFORKS && pt_forks_finish(tmp, forks))
+            status = 6;
         if (!status && fsync(fd))
             status = errno == ENOSPC ? 5 : 6;
         close(fd);
@@ -348,7 +359,7 @@ int main(void) {
     mkdir(incoming, 0700);
     clean_incoming(); /* temps of an earlier run that was stopped or lost its host session */
     uint32_t r[3] = {0}, token = 0;
-    int rc = ptagent_call(PTA_HELLO, 0, PTA_VERSION, PTA_CAP_EXPORT | PTA_CAP_POINTER, 0, r);
+    int rc = ptagent_call(PTA_HELLO, 0, PTA_VERSION, PTA_CAP_EXPORT | PTA_CAP_POINTER | PTA_CAP_FORKS, 0, r);
     if (rc == PTA_INVALID)
         rc = ptagent_call(PTA_HELLO, 0, PTA_TRANSFER_VERSION, 0, 0, r);
     if (rc) {

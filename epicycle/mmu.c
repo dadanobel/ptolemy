@@ -7,7 +7,8 @@
 // Otherwise the reason: for data, DSISR (0x40000000 no translation, 0x08000000 protection, 0x04000000 T segment, | 0x02000000 store),
 // for a fetch, SRR1 bits (0x40000000 no translation, 0x10000000 N or T segment or a G4 guarded page, 0x08000000 protection).
 // On a 7447A with HID0[STEN] (software table search): PT_TLB_MISS, | PT_TLB_CHANGED for a store to a TLB entry with C clear.
-uint32_t pt_xlate(CPU *c, uint32_t ea, int acc, int pr, uint32_t *ra, int *wr) {
+static inline __attribute__((always_inline)) uint32_t xlate(CPU *c, uint32_t ea, int acc, int pr,
+                                                            uint32_t *ra, int *wr, int touch) {
 #ifdef PT_ENABLE_970
     if (c->is970) {
         uint64_t physical;
@@ -53,7 +54,8 @@ uint32_t pt_xlate(CPU *c, uint32_t ea, int acc, int pr, uint32_t *ra, int *wr) {
                 return 0x10000000u;
             unsigned pp = t->lo & 3;
             int read = !(key && !pp), write = key ? pp == 2 : pp != 3;
-            c->tlb_lru[fetch][set] = way ^ 1;
+            if (touch)
+                c->tlb_lru[fetch][set] = way ^ 1;
             if (!read || (st && !write))
                 return prot;
             if (st && !(t->lo & 0x80)) {
@@ -85,7 +87,7 @@ uint32_t pt_xlate(CPU *c, uint32_t ea, int acc, int pr, uint32_t *ra, int *wr) {
             if (!r_ok || (st && !w_ok))
                 return prot; // a fetch is checked as a read
             uint32_t n1 = w1 | 0x100 | (st ? 0x80 : 0); // R, C
-            if (n1 != w1) { /* only these bits: another CPU's kernel may be changing the word's other bits */
+            if (touch && n1 != w1) { /* only these bits: another CPU's kernel may be changing the word's other bits */
                 uint8_t *write_pte = pmem_write(c, pteg + 8 * k + 4, 4);
                 if (write_pte)
                     __atomic_fetch_or((uint32_t *)write_pte, __builtin_bswap32(n1 ^ w1), __ATOMIC_SEQ_CST);
@@ -96,6 +98,11 @@ uint32_t pt_xlate(CPU *c, uint32_t ea, int acc, int pr, uint32_t *ra, int *wr) {
         }
     }
     return 0x40000000u | (st ? 0x02000000u : 0);
+}
+
+// xlate for the rest of the engine: the PTE's R/C bits are set.
+uint32_t pt_xlate(CPU *c, uint32_t ea, int acc, int pr, uint32_t *ra, int *wr) {
+    return xlate(c, ea, acc, pr, ra, wr, 1);
 }
 
 static int xl(CPU *c, uint32_t ea, int st, uint32_t *ra) { // EA -> RA for data; 1 = DSI delivered
@@ -205,6 +212,21 @@ int ppc_st(CPU *c, uint32_t ea, int n, uint64_t v) {
         b[i] = (uint8_t)v;
     return acc(c, ea, b, n, 1);
 }
+static uint8_t *ifetch_word(CPU *c, uint32_t ra) {
+    return pmem(c, ra ^ (c->msr & MSR_LE ? 4 : 0), 4); /* LE word lane */
+}
+/* An optional OS 9 signature read must not fault, touch a PTE/LRU or access a device. */
+int ppc_peek_insn32(CPU *c, uint32_t ea, uint32_t *word) {
+    uint32_t ra = ea;
+    int wr;
+    if (c->is970 || ((c->msr & MSR_IR) && xlate(c, ea, 2, !!(c->msr & MSR_PR), &ra, &wr, 0)))
+        return 1;
+    const uint8_t *p = ifetch_word(c, ra);
+    if (!p)
+        return 1;
+    *word = be32(p);
+    return 0;
+}
 /* Instruction fetch through the MMU (the 970 has its own path); an address that does not translate or is not
  * executable raises ISI. */
 int ppc_ifetch(CPU *c, uint32_t pc, uint32_t *in) {
@@ -223,7 +245,7 @@ int ppc_ifetch(CPU *c, uint32_t pc, uint32_t *in) {
             return 1;
         }
     }
-    uint8_t *p = pmem(c, ra ^ (c->msr & MSR_LE ? 4 : 0), 4); /* little-endian mode: munged as a word load */
+    uint8_t *p = ifetch_word(c, ra);
     if (!p) {
         ppc_exception(c, 0x200, pc, 0);
         return 1;

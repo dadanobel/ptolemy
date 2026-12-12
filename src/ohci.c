@@ -304,8 +304,8 @@ static int nd_ohci_td(PtOhci *o, uint8_t *ed, unsigned *budget) {
     }
     return 1;
 }
-/* Walks one endpoint-descriptor list (control or bulk) within the frame's budget. */
-static void nd_ohci_list(PtOhci *o, uint32_t address, unsigned *budget) {
+/* Walks one endpoint-descriptor list within the frame's budget. */
+static void nd_ohci_list(PtOhci *o, uint32_t address, unsigned *budget, int stop_at_iso) {
     unsigned endpoints = 0;
     while (address && *budget && endpoints++ < 256) {
         int busy = 0;
@@ -318,6 +318,8 @@ static void nd_ohci_list(PtOhci *o, uint32_t address, unsigned *budget) {
             nd_ohci_fault(o);
             return;
         }
+        if (stop_at_iso && (pt_read_le(ed, 4) & 0x8000))
+            return; /* HcControl.IE is clear: the periodic list ends at the first isochronous ED. */
         uint32_t next = (uint32_t)pt_read_le(ed + 12, 4);
         if (next & 15) {
             nd_ohci_fault(o);
@@ -374,12 +376,12 @@ void pt_ohci_frame(PtOhci *o) {
     pt_write_le(hcca + 0x80, 4, o->reg[15]);
     unsigned budget = 2048;
     if (o->reg[1] & 4)
-        nd_ohci_list(o, (uint32_t)pt_read_le(hcca + (o->reg[15] & 31) * 4, 4), &budget);
+        nd_ohci_list(o, (uint32_t)pt_read_le(hcca + (o->reg[15] & 31) * 4, 4), &budget, !(o->reg[1] & 8));
     o->waiting = 0; /* from here: the control and bulk lists */
     if (o->reg[1] & 16)
-        nd_ohci_list(o, o->reg[8], &budget);
+        nd_ohci_list(o, o->reg[8], &budget, 0);
     if (o->reg[1] & 32)
-        nd_ohci_list(o, o->reg[10], &budget);
+        nd_ohci_list(o, o->reg[10], &budget, 0);
     if (o->done && o->done_delay == 0 && !(o->reg[3] & 2)) {
         pt_write_le(hcca + 0x84, 4, o->done | !!(o->reg[3] & o->reg[4] & ~2u));
         o->done = o->reg[12] = 0;

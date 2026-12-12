@@ -177,5 +177,16 @@ int main(void) {
     now += 1u << 30;
     write_reg(&t, 0x62, 2, 0x1200);
     assert(!line && pt_net_rtl_deadline(&t) == UINT64_MAX);
+    /* Software reset retains the programmed station address and multicast filter. */
+    write_reg(&n, 0, 4, 0x98765402);
+    write_reg(&n, 4, 2, 0x3210);
+    write_reg(&n, 8, 4, 0xa50120f0);
+    write_reg(&n, 12, 4, 0x0842b008);
+    write_reg(&n, 0x37, 1, 16);
+    assert(read_reg(&n, 0, 4) == 0x98765402 && read_reg(&n, 4, 2) == 0x3210);
+    assert(read_reg(&n, 8, 4) == 0xa50120f0 && read_reg(&n, 12, 4) == 0x0842b008);
+    assert(!(read_reg(&n, 0x37, 1) & 0x1c) && read_reg(&n, 0x3c, 2) == 0);
+    assert(read_reg(&n, 0x38, 2) == 0xfff0 && read_reg(&n, 0x3a, 2) == 0);
+    assert(eeprom(&n, 7, 6) == (unsigned)(mac[0] | mac[1] << 8));
     puts("PASS: RTL PCI identity, DMA gating, RX/CRC layout, IRQ ack, TX backpressure, invalid DMA, RX ring wrap and TimerInt");
 }
