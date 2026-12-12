@@ -2,7 +2,7 @@
 
 # Ptolemy
 
-[docs/open_letter.md](An Open Letter on the Use of AI in the Project)
+[docs/open_letter.md](docs/open_letter.md): An Open Letter on the Use of AI in the Project
 
 Ptolemy is a PowerPC Mac emulator for Apple silicon. It runs Mac OS 9.2.2 and Mac OS X from 10.0 to Leopard
 10.5 for PowerPC, unmodified (their own kernel or nanokernel, drivers, Finder and applications), in a window or full
