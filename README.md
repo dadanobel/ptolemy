@@ -198,8 +198,8 @@ has no programmable shaders: its fixed-function transform, lighting and texture 
 Metal shaders as the Radeon 9700's programs (`src/optics/r200.c`). Each draw the driver sends becomes one Metal draw:
 
 - the card's vertex and fragment programs become Metal shaders, with fog, clip planes, logic ops and the other
-  fixed-function stages built in; while frames stream, a draw whose shader is still compiling waits up to 10 ms,
-  then is skipped for that frame; the programs are kept for the next start;
+  fixed-function stages built in; a draw whose shader is still compiling waits for it, and the programs are kept
+  for the next start, so that the wait comes once;
 - compute kernels decode textures on the GPU, DXT and YUV included;
 - render targets are Metal textures that own the guest's video memory, and Hypervisor.framework's page protection
   tells Optics when the guest's CPU touches them; with FSAA they are multisampled and resolved on the GPU; 3D targets
@@ -487,7 +487,7 @@ The firmware ROM, Ptolemy Tools and the app have their own steps: see [docs/buil
 - [docs/architecture.md](docs/architecture.md): how the pieces fit together
 - [docs/building.md](docs/building.md): building the engine, the ROM, Ptolemy Tools and Ptolemy.app
 - [docs/metal.md](docs/metal.md): how Ptolemy uses Metal
-- [docs/graphics.md](docs/graphics.md): what the Radeon model covers and what it does not cover yet
+- [docs/graphics.md](docs/graphics.md): what the Radeon and Voodoo models cover and what they do not cover yet
 - [epicycle/README.md](epicycle/README.md): the CPU engine and its tests
 
 ## License
