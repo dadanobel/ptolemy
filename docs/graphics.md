@@ -163,5 +163,10 @@ packets refused. What has been run in which system, and how fast, is in the READ
 
 ## Classic (Mac OS 9 inside Tiger)
 
-Classic has no hardware 3D on real Macs either, so only 2D games run there; they switch the display through Tiger.
-For 3D games of that era, a Mac OS 9 machine has the Radeon 9000 and the Voodoo 5.
+Classic reaches the graphics card only through Mac OS X, as it does on a real Mac. The OpenGL library that Mac OS X puts
+into Classic's System Folder passes its contexts and drawing to Mac OS X's OpenGL, through Classic's Blue Abstraction
+Layer (`BAL_AGL_Dispatch` in `TruBlueEnvironment`, which links `OpenGL.framework`). RAVE goes through Apple's Classic
+RAVE engine, which draws with that OpenGL, and full-screen games capture the display through Mac OS X as well. So in
+Tiger, 3D in Classic should be drawn by the Radeon model, as Tiger's own OpenGL is; that has not been checked with a
+game yet. Classic RAVE implements an older RAVE than some games ask for, and Glide, which talks to the card itself, does
+not run in Classic. For the 3D games of that era a Mac OS 9 machine has the Radeon 9000 and the Voodoo 5.
