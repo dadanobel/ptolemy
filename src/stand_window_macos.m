@@ -1614,18 +1614,14 @@ static void *machine_thread(void *arg) {
 }
 
 /* The engine is its own Dock item, separate from the launcher. Its icon follows the system the launcher boots:
- * PT_GUEST_SYSTEM is "Tiger" or "Leopard", and build-product.sh copies Tiger.icns/Leopard.icns next to this
- * executable. An absent file (e.g. running the build tree directly) leaves the default icon alone. */
+ * PT_GUEST_SYSTEM names it ("Tiger", "Mac OS 9", ...); the emblem is guest-<slug>.png next to this executable
+ * (Contents/Resources in the product bundle), the same file the launcher shows in its sidebar. The slug is the
+ * system name lowercased with spaces turned to hyphens, so a new system needs only its guest-<slug>.png asset -
+ * no engine or build change. An absent file (e.g. running the build tree directly) leaves the default icon alone. */
 static void pt_set_dock_icon(NSApplication *app) {
     const char *system = getenv("PT_GUEST_SYSTEM");
-    NSString *name = nil;
-    if (system && !strcmp(system, "Tiger"))
-        name = @"Tiger";
-    else if (system && !strcmp(system, "Leopard"))
-        name = @"Leopard";
-    if (!name)
+    if (!system)
         return;
-    /* Tiger.icns / Leopard.icns sit next to this executable (Contents/Resources in the product bundle). */
     char path[PATH_MAX];
     uint32_t size = sizeof path;
     if (_NSGetExecutablePath(path, &size) != 0)
@@ -1634,7 +1630,9 @@ static void pt_set_dock_icon(NSApplication *app) {
     if (!slash)
         return;
     slash[1] = '\0';
-    NSString *file = [NSString stringWithFormat:@"%s%@.icns", path, name];
+    NSString *slug = [[NSString stringWithUTF8String:system] lowercaseString];
+    slug = [slug stringByReplacingOccurrencesOfString:@" " withString:@"-"];
+    NSString *file = [NSString stringWithFormat:@"%sguest-%@.png", path, slug];
     NSImage *icon = [[NSImage alloc] initWithContentsOfFile:file];
     if (!icon)
         return;

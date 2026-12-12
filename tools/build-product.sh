@@ -42,15 +42,14 @@ if test -f "$icons/app-icon-macos-1024.png"; then
     iconutil -c icns "$set" -o build/Ptolemy.app/Contents/Resources/PtolemyDocument.icns
     rm -rf "$tmp"
 fi
-# The pane's brushed metal (assets/launcher-art.py) and the systems' emblems (from the Ptolemy design kit).
-for f in launcher-metal.jpg mark-glass.png tile-tiger.png tile-leopard.png guest-tiger.png guest-leopard.png guest-panther.png guest-jaguar.png guest-puma.png guest-cheetah.png guest-mac-os-9.png; do
+# The pane's brushed metal (assets/launcher-art.py).
+for f in launcher-metal.jpg mark-glass.png tile-tiger.png tile-leopard.png; do
     if test -f "$icons/$f"; then cp -X "$icons/$f" build/Ptolemy.app/Contents/Resources/; fi
 done
-# OS icons for the dock: set dynamically based on which machine is running.
-# Kept in Contents/Resources (codesign-safe); loaded from the bundle by pt_set_dock_icon.
-for f in Tiger.icns Leopard.icns; do
-    if test -f "$icons/$f"; then cp -X "$icons/$f" build/Ptolemy.app/Contents/Resources/; fi
-done
+# The systems' emblems (from the Ptolemy design kit): the launcher's sidebar/stage art and, next to
+# ptolemy-engine, its Dock icon (pt_set_dock_icon derives guest-<slug>.png from PT_GUEST_SYSTEM).
+# Globbed, so a new system needs only its guest-<slug>.png asset.
+for f in "$icons"/guest-*.png; do cp -X "$f" build/Ptolemy.app/Contents/Resources/; done
 # Private build inputs only; release packets contain no firmware, guest binary or image.
 if [ -n "${PT_PRODUCT_ENGINE:-}" ]; then cp -X "$PT_PRODUCT_ENGINE" build/Ptolemy.app/Contents/Resources/ptolemy-engine; fi
 if [ -n "${PT_PRODUCT_ROM:-}" ]; then cp -X "$PT_PRODUCT_ROM" build/Ptolemy.app/Contents/Resources/openbios-ppc; fi
