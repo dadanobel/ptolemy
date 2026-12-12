@@ -14,7 +14,7 @@ mkdir -p "$app/MacOS" "$app/Resources"
 "$PT_TIGER_CC" $common -fobjc-exceptions guest/agent/Agent.m -framework Cocoa -framework ApplicationServices \
     -o "$app/MacOS/PtolemyAgent"
 cp guest/agent/Info.plist "$app/Info.plist"
-# Status bar icons: dark green when development access is on, dark red when off.
+# Status bar icons: solid black Ptolemy profile when on, the same with a red X when off.
 cp guest/agent/PtolemyAgentOn.png "$app/Resources/PtolemyAgentOn.png"
 cp guest/agent/PtolemyAgentOff.png "$app/Resources/PtolemyAgentOff.png"
 # The DrawSprocket shim (guest/dsp): one library, which Ptolemy Agent puts into the DrawSprocket games it starts.
