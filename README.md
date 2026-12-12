@@ -449,9 +449,9 @@ Don’t drag Mac OS 9 files onto Ptolemy’s window: that copy loses their resou
   Energy Saver to never put the computer to sleep; in Leopard, Ptolemy Tools keep the system from sleeping on its own.
 - **Classic.** Classic (Mac OS 9 inside Tiger) needs a Mac OS 9.2.2 System Folder that you bring into Tiger yourself,
   in a disk image or a StuffIt archive (files dropped one by one lose their resource forks); Ptolemy does not include
-  one. The first start takes about two minutes. As on real Macs, Classic has no hardware 3D: games that need a 3D card
-  (RAVE, Glide, accelerated OpenGL) do not run there, while software 3D such as QuickDraw 3D's own renderer, which
-  Bugdom uses, runs on the emulated G4. Mac OS 9 itself runs as its own machine.
+  one. The first start takes about two minutes. As on real Macs, Classic hands OpenGL to Mac OS X's OpenGL, and RAVE
+  goes through Apple's Classic RAVE, which draws with it, so 3D games in Classic should draw on the Radeon model; that
+  has not been checked yet. Glide does not run in Classic. Mac OS 9 itself runs as its own machine.
 - **Jaguar and Panther** work, with Ptolemy Tools, the keyboard, the tablet and the network, but are not tuned in detail
   as Tiger and Leopard are.
 - **Machines on an external disk.** Keep that disk connected while its machines run. Duplicate and disk resizing
