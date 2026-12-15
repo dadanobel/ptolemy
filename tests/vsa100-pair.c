@@ -108,6 +108,67 @@ static void bands(unsigned band) {
                    out[i + 2] == (expected & 255) && out[i + 3] == 255);
         }
     }
+    /* The slave's video processor off (vidProcCfg bit 0, as a driver may leave it in SLI): its lines still come over
+     * the wire. */
+    wr(&chips[1], 0x5c, 0x80 | (3u << 18) | (1u << 10));
+    memset(out, 0, sizeof out);
+    assert(pt_vsa100_pair_rgba(&board, out, sizeof out, W * 4) && !memcmp(single, out, sizeof out));
+    /* ... fetched by the master's video registers: the slave's own desktop start elsewhere changes nothing (the
+     * driver page-flips the master's overlay; the slave's desktop stays on one buffer). */
+    wr(&chips[1], 0xe4, 4 * W * H);
+    memset(out, 0, sizeof out);
+    assert(pt_vsa100_pair_rgba(&board, out, sizeof out, W * 4) && !memcmp(single, out, sizeof out));
+    wr(&chips[1], 0xe4, 0);
+    assert(pt_vsa100_pair_rgba(&board, out, sizeof out, W * 4));
+    /* One chip swapped (its desktop elsewhere), the other with its swap still queued: no picture, the last stands;
+     * once both have, a picture. The other idle with none to come: a picture at once. */
+    wr(&chips[0], 0xe4, 4 * W * H);
+    chips[1].raster.swaps = 1;
+    assert(!pt_vsa100_pair_rgba(&board, out, sizeof out, W * 4));
+    chips[1].raster.swaps = 0;
+    wr(&chips[1], 0xe4, 4 * W * H);
+    assert(pt_vsa100_pair_rgba(&board, out, sizeof out, W * 4));
+    wr(&chips[0], 0xe4, 0);
+    assert(pt_vsa100_pair_rgba(&board, out, sizeof out, W * 4));
+    wr(&chips[1], 0xe4, 0);
+    assert(pt_vsa100_pair_rgba(&board, out, sizeof out, W * 4) && !memcmp(single, out, sizeof out));
+    /* The picture through the overlay, page-flipped, its desktop on another buffer: each chip's line decoded a row at
+     * a time (pt_vsa100_line), on the slave's physical rows. */
+    for (unsigned i = 0; i < 3; i++) {
+        PtVsa100 *v = &chips[i];
+        wr(v, 0xe4, 4 * W * H);
+        wr(v, 0xe8, 4 * W | (4 * W) << 16);
+        wr(v, 0xfc, 0);
+        wr(v, 0x9c, 0);
+        wr(v, 0xa0, (W - 1) | (H - 1) << 12);
+        wr(v, 0x5c, (i == 1 ? 0x80 : 0x81) | 256 | (3u << 18) | (3u << 21) | (1u << 10) | (1u << 11));
+    }
+    assert(pt_vsa100_rgba(&chips[2], single, sizeof single, W * 4));
+    memset(out, 0, sizeof out);
+    assert(pt_vsa100_pair_rgba(&board, out, sizeof out, W * 4) && !memcmp(single, out, sizeof out));
+    for (unsigned y = 0; y < H; y++)
+        assert(out[4 * (y * W + 3)] == (shade(3, y) >> 16 & 255));
+    /* The registers frozen, then both chips' overlay moved to another buffer: the picture is still the frozen one's
+     * (pt_vsa100_pair_rgba_frozen, made with the model let go). */
+    assert(pt_vsa100_pair_freeze(&board, sizeof out, W * 4));
+    for (unsigned i = 0; i < 2; i++)
+        chips[i].io[0xfc / 4] = 8 * W * H;
+    memset(out, 0, sizeof out);
+    assert(pt_vsa100_pair_rgba_frozen(&board, out, sizeof out, W * 4) && !memcmp(single, out, sizeof out));
+    for (unsigned i = 0; i < 2; i++)
+        chips[i].io[0xfc / 4] = 0;
+    /* The frame shown before the last swap in the video registers for a picture, and back (pt_vsa100_pair_older):
+     * both chips' overlay starts, the desktop's left as no swap replaced it. */
+    assert(!pt_vsa100_pair_older(&board, 1));
+    for (unsigned i = 0; i < 2; i++)
+        chips[i].raster.before[1] = 0x80000000u | 8 * W * H;
+    uint32_t now = chips[0].io[0xfc / 4], desk = chips[0].io[0xe4 / 4];
+    assert(pt_vsa100_pair_older(&board, 1) && !pt_vsa100_pair_older(&board, 1));
+    assert(chips[0].io[0xfc / 4] == 8 * W * H && chips[1].io[0xfc / 4] == 8 * W * H && chips[0].io[0xe4 / 4] == desk);
+    assert(!pt_vsa100_pair_older(&board, 0) && chips[0].io[0xfc / 4] == now && chips[1].io[0xfc / 4] == now);
+    assert(chips[0].raster.before[1] == (0x80000000u | 8 * W * H) && chips[1].raster.before[1] == chips[0].raster.before[1]);
+    for (unsigned i = 0; i < 2; i++)
+        chips[i].raster.before[1] = 0;
     printf("SLI band %u: row 0 chip 0 RGB %02x%02x%02x; row %u chip %u RGB %02x%02x%02x\n", band, out[0],
            out[1], out[2], H - 1, !!((H - 1) & band), out[(H - 1) * W * 4], out[(H - 1) * W * 4 + 1],
            out[(H - 1) * W * 4 + 2]);
@@ -133,6 +194,22 @@ static void tiled_lfb(unsigned band) {
     bus(0, 1, 0x40, 1, 0x12345678);
     assert(ram[0][0x40] == 0x78 && ram[1][0x40] == 0);
 }
+/* A line of the SLI aperture past 32 MiB whose chip line is inside the memory: Glide's second buffer at 1024x768 with
+ * two chips (its LFB line is the chip's line << 1). It is the owning chip's tiled memory, not the linear wrap. */
+static void tiled_lfb_high(void) {
+    enum { Y = 2100, PITCH = 16384 };
+    fresh();
+    snoop();
+    for (unsigned i = 0; i < 2; i++) {
+        line_mode(i, 32);
+        wr(&chips[i], 0xc, (TILE >> 12) | (127u << 16) | (4u << 13)); /* 127 tiles a row, 16 KiB PCI lines */
+    }
+    unsigned owner = (Y & 32) != 0, local = ((Y >> 1) & ~31u) | (Y & 31), at = TILE + (local / 32) * 127 * 4096 +
+                                                                              (local % 32) * 128;
+    bus(0, 1, TILE + Y * PITCH, 1, 0x5a6b7c8d);
+    assert(ram[owner][at] == 0x8d && ram[owner][at + 3] == 0x5a && ram[!owner][at] == 0);
+    assert(bus(0, 1, TILE + Y * PITCH, 0, 0) == 0x5a6b7c8d);
+}
 static void stash(unsigned chip, unsigned addr, unsigned value) {
     for (unsigned i = 0; i < 4; i++)
         ram[chip][addr + i] = (uint8_t)(value >> (8 * i));
@@ -155,6 +232,19 @@ static void aa_lfb(unsigned format, unsigned word0, unsigned word1, unsigned exp
     cfg(0, 0x90, 1, (TILE >> 12) | ((TILE >> 12) << 16)); /* Depth reads select primary. */
     assert(bus(0, 1, TILE, 0, 0) == word0);
 }
+/* 4x on two chips with the secondary base at the tiled aperture's own page (cfgAALfbCtrl dd6fe000 beside
+ * lfbMemoryTileCtrl 002076fe): each chip's two words are one, read twice; the four make the colour. */
+static void aa_lfb_one_page(void) {
+    fresh();
+    snoop();
+    unsigned ctrl = TILE | (1u << 26) | (1u << 28) | (2u << 29) | (1u << 31);
+    for (unsigned id = 0; id < 2; id++) {
+        wr(&chips[id], 0xc, (TILE >> 12) | (1u << 16));
+        cfg(id, 0x94, 1, ctrl);
+        stash(id, TILE, 0xffff00ff);
+    }
+    assert(bus(0, 1, TILE, 0, 0) == 0xffff00ff);
+}
 static void aa_video(void) {
     uint8_t out[4 * W * H];
     fresh();
@@ -174,6 +264,26 @@ static void aa_video(void) {
         assert(out[4 * j] == 0x18 && out[4 * j + 1] == 0x28 && out[4 * j + 2] == 0x38);
     cfg(1, 0x80, 1, 0);
     assert(!pt_vsa100_pair_rgba(&board, out, sizeof out, W * 4));
+}
+/* The slave whose lines go over the SLI wire retraces with the master, whatever its own pixel clock (left at
+ * power-on, its frames came apart from the master's in bands). */
+static void genlock(void) {
+    fresh();
+    for (unsigned i = 0; i < 2; i++) {
+        desktop(&chips[i]);
+        wr(&chips[i], 0x40, i ? 0x5a03 : 0x2c03);
+    }
+    cfg(0, 0x80, 1, 1 | (2u << 4));
+    cfg(1, 0x80, 1, 3);
+    pt_vsa100_pair_clock(&board, 1000);
+    uint64_t m = chips[0].retraces, s = chips[1].retraces;
+    pt_vsa100_pair_clock(&board, 1000 + 500000000ull);
+    assert(chips[0].retraces - m >= 10 && chips[1].retraces - s == chips[0].retraces - m);
+    cfg(1, 0x80, 1, 0); /* off the wire: its own timing again */
+    m = chips[0].retraces, s = chips[1].retraces;
+    pt_vsa100_pair_clock(&board, 1000 + 1000000000ull);
+    assert(chips[1].retraces - s != chips[0].retraces - m);
+    puts("genlock: the slave retraces with the master");
 }
 static void rendered_aa(void) {
     fresh();
@@ -282,7 +392,53 @@ static void bumped_ring(unsigned id) {
     }
     assert(!chips[0].fifo[id].fault);
 }
+/* A hidden slave placed by the driver: function 0's BAR covers both chips, each decodes 32 MiB of BAR0 (cfgPciDecode
+ * 0x45), the slave's BAR0 right past the master's part. Past its decode the master does not answer; with the slave's
+ * memory off nothing does. */
+static void hidden_slave(void) {
+    fresh();
+    cfg(0, 0x48, 1, 0x45);
+    cfg(1, 0x48, 1, 0x45);
+    cfg(0, 0x40, 1, 0x701); /* base address writes on, as the driver does */
+    cfg(1, 0x40, 1, 0x701);
+    cfg(0, 0x10, 1, 0xd0000000);
+    cfg(1, 0x10, 1, 0xd2000000);
+    bus(0, 0, 0x200144, 1, 0x11111111);
+    bus(0, 0, 0x2000000 + 0x200144, 1, 0x22222222);
+    assert(bus(0, 0, 0x200144, 0, 0) == 0x11111111 && bus(1, 0, 0x200144, 0, 0) == 0x22222222);
+    assert(bus(0, 0, 0x2000000 + 0x200144, 0, 0) == 0x22222222);
+    cfg(1, 4, 1, 0);
+    uint32_t x = 0x33333333;
+    assert(pt_vsa100_pair_mmio(&board, 0, 0, 0x2000000 + 0x200144, 4, 1, &x) == PT_VSA_UNMAPPED);
+    cfg(1, 4, 1, 3);
+    assert(bus(0, 0, 0x200144, 0, 0) == 0x11111111 && bus(1, 0, 0x200144, 0, 0) == 0x22222222);
+}
+/* 3dfx's Mac OS 9 driver (Unreal Tournament 348): the slave's BARs its own, both BARs snooped (cfgInitEnable as the
+ * driver writes it), and nothing written to the slave but its video. With snoop_bar0 the master's command FIFO
+ * set-up and 3D registers reach the slave too; without it only the init registers do. */
+static void mac_bar0_snoop(void) {
+    for (unsigned all = 0; all < 2; all++) {
+        fresh();
+        board.snoop_bar0 = all;
+        cfg(0, 0x10, 1, 0x90000000);
+        cfg(0, 0x14, 1, 0xa0000000);
+        cfg(1, 0x10, 1, 0x92000000);
+        cfg(1, 0x14, 1, 0x98000000);
+        cfg(0, 0x48, 1, 0x15);
+        cfg(1, 0x48, 1, 0x0a005445);
+        cfg(0, 0x40, 1, 0x16000b01);
+        cfg(1, 0x40, 1, 0x43207f01);
+        bus(0, 0, 0x14, 1, 0x02608001); /* miscInit1: an init register, snooped either way */
+        bus(0, 0, 0x80020, 1, 0x18); /* cmdFifoBaseAddr0 */
+        bus(0, 0, 0x200118, 1, 0x00010280); /* clipLeftRight */
+        assert(chips[1].io[0x14 / 4] == 0x02608001);
+        assert(chips[0].cmd[0x20 / 4] == 0x18 && chips[1].cmd[0x20 / 4] == (all ? 0x18u : 0));
+        assert(chips[0].r3[0x118 / 4] == 0x00010280 && chips[1].r3[0x118 / 4] == (all ? 0x00010280u : 0));
+    }
+    board.snoop_bar0 = 0;
+}
 int main(void) {
+    hidden_slave();
     fresh();
     assert((cfg(0, 0xc, 0, 0) & 0x800000) && cfg(1, 0, 0, 0) == 0x0009121a && (cfg(1, 8, 0, 0) >> 24) == 4);
     bus(1, 0, 0x38, 1, 1);
@@ -294,7 +450,9 @@ int main(void) {
     tiled_lfb(1);
     tiled_lfb(2);
     tiled_lfb(4);
+    tiled_lfb_high();
     aa_video();
+    genlock();
     rendered_aa();
     mirrored_fifo();
     bumped_ring(0);
@@ -302,5 +460,7 @@ int main(void) {
     aa_lfb(2, 0x10203040, 0x40506070, 0x28384858);
     aa_lfb(0, 0xf800001f, 0x07e0f800, 0x7be0780f);
     aa_lfb(1, 0x7c00001f, 0x03e07c00, 0x3de03c0f);
+    aa_lfb_one_page();
+    mac_bar0_snoop();
     puts("VSA pair: PCI, tiled bus writes and reads, SLI, AA RGB and depth, a bumped ring passed");
 }

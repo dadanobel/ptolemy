@@ -954,6 +954,9 @@ func vramChoices(_ item: Installation) -> [Int] {
 /// Mac OS 9's machine identity for Open Firmware: "compatible" PowerMac3,1 first (the Mac OS ROM file knows no PowerBook5,8).
 let os9Compatible =
     #"" /" find-device " PowerMac3,1" encode-string " MacRISC" encode-string encode+ " MacRISC2" encode-string encode+ " Power Macintosh" encode-string encode+ " compatible" property device-end "#
+/// Remote Login (SSH into Mac OS X): the host addresses the guest's port 22 is forwarded from - this Mac only, or every
+/// network the Mac is on (its LAN and VPN or tailnet addresses too). The engine's --forward, on the user network.
+let sshHosts = ["127.0.0.1", "0.0.0.0"]
 struct Installation: Codable {
     var schema = 1, id = UUID(), name = "Tiger", cpu = "7447a", ram = 2048, diskGiB = 40, phase = InstallPhase.installer
     var installer: String, installerIdentity: InstallerIdentity
@@ -968,6 +971,8 @@ struct Installation: Codable {
     var screenName: String? = nil  // the Mac display it shows on (NSScreen.localizedName); nil or not connected: the main one
     var displayCard: String? = nil  // Mac OS 9: the cards its "Display Preferences" were made with; nil: before b6-c322
     var vram: Int? = nil  // Tiger and Leopard: the Radeon's memory in MB, one of vramChoices; nil: videoMemory's default
+    var ssh: String? = nil  // Remote Login: the host address the guest's SSH (port 22) is forwarded from, one of sshHosts; nil: off
+    var sshPort: Int? = nil  // Remote Login: the host port; nil: 2222
     var displayProfile: String { profile ?? (display == nil ? "window" : "custom") }
     var card: String { gpu ?? gpuChoices(self)[0].id }
     /// The memory the product gives the card when the system has a choice (vramChoices): Tiger 128, Leopard 256.
@@ -991,6 +996,9 @@ struct Installation: Codable {
             gpu.map { g in gpuChoices(self, all: true).contains { $0.id == g } } ?? true,
             "This graphics card does not run \(installerIdentity.system) here")
         try check(vram.map { vramChoices(self).contains($0) } ?? true, "Invalid video memory size")
+        try check(ssh.map { sshHosts.contains($0) } ?? true, "Invalid Remote Login address")
+        try check(ssh == nil || !installerIdentity.classic, "Mac OS 9 has no SSH server for Remote Login")
+        try check(sshPort.map { (1024...65535).contains($0) } ?? true, "Remote Login port must be 1024–65535")
     }
     static func load(_ folder: URL) throws -> Installation {
         var r = try JSONDecoder().decode(
@@ -1063,6 +1071,9 @@ struct ProductResources {
             "auto-boot?=true", "--network-user", "--window", "--seconds", "0",
         ]  // rootless network on by default
         if item.installerIdentity.classic { a.append("--network-gmac") }
+        if let host = item.ssh, !item.installerIdentity.classic {  // Remote Login: the host's port to the guest's SSH
+            a += ["--forward", "tcp:\(host):\(item.sshPort ?? 2222):22"]
+        }
         // Explicit model selection leaves the engine's optimization policy independent.
         a += ["--cpu", item.cpu == "7447a-dual" ? "7447a" : item.cpu]  // Dual G4: two 7447A, PT_CPUS=2 (environment(_:_:))
         if let cd = cd { a += ["--cd", cd, "--boot-cd"] }

@@ -164,8 +164,26 @@ int main(int argc, char **argv) {
         unsigned x = (unsigned)rnd() & 1023, y = (unsigned)rnd() & 1023;
         uint32_t iter = (uint32_t)rnd(), now = 0, old = 0, before = 0;
         int a = pt_vsa100_texture_sample(&v, stw, d, x, y, iter, &now);
-        int b = pt_vsa100_texture_sample_old(&v, fs, fd, x, y, iter, &old);
-        int c = pt_vsa100_texture_sample_before(&v, stw, d, x, y, iter, &before);
+        /* The old units read S and T as texels of LOD 0 with tbig too; the header counts 256 across it, eight texels
+         * a step (Glide3's scale): they get the coordinates eight times over. */
+        int64_t ostw[2][3], od[2][2][3];
+        double ofs[2][3], ofd[2][2][3];
+        memcpy(ostw, stw, sizeof ostw);
+        memcpy(od, d, sizeof od);
+        memcpy(ofs, fs, sizeof ofs);
+        memcpy(ofd, fd, sizeof ofd);
+        for (unsigned u = 0; u < 2; u++)
+            if (v.texture.unit[u].lod & (1u << 30))
+                for (unsigned k = 0; k < 2; k++) {
+                    ostw[u][k] *= 8;
+                    ofs[u][k] *= 8;
+                    for (unsigned a2 = 0; a2 < 2; a2++) {
+                        od[u][a2][k] *= 8;
+                        ofd[u][a2][k] *= 8;
+                    }
+                }
+        int b = pt_vsa100_texture_sample_old(&v, ofs, ofd, x, y, iter, &old);
+        int c = pt_vsa100_texture_sample_before(&v, ostw, od, x, y, iter, &before);
         if (a != b || a != c || (a == 1 && (now != old || now != before))) {
             if (differ++ < 8)
                 printf("case %ld: now %d %08x, before %d %08x, on doubles %d %08x; mode %08x lod %08x detail %08x "

@@ -34,9 +34,13 @@ static void ready(PtVsa100 *v, unsigned id) {
  * written, and over each word the reader has run - so the words from the free end up to the first marker are the
  * guest's, counted in the order it wrote them, as traps would have counted them. The reader takes them from the view
  * (pt_vsa100_view_fetch). The free part of such a ring reads as markers, not as the commands of the lap before.
- * ponytail: a word written with exactly its marker's value (1 in 2^32) is taken for one not yet written: counted only
- * when 64 harvests in a row found a written word after it; an in-order writer is assumed (a guest that writes a
- * packet's header last and is caught between would wait for it, as with traps). */
+ * A marker with a written word after it is a word the guest has still to write - a driver may write words behind a
+ * packet's header before the header - or one it wrote with exactly its marker's value
+ * (1 in 2^32).
+ * It is taken for written once the guest has polled the card twice since the harvest first stopped there - read its
+ * status or a FIFO's read pointer, depth or hole count (pt_vsa100_mmio): the guest writes a packet whole before it
+ * polls for room or for the end, and two polls are not one read by a retrace handler between a packet's words. Taking it after 64 harvests ran markers as packet
+ * headers when the vCPU was held up between the body and the header. */
 uint32_t pt_vsa100_fifo_mark(uint32_t address) {
     return 0x7fc5a3b1u ^ address * 0x9e3779b1u;
 }
@@ -48,17 +52,75 @@ static uint32_t word_at(PtVsa100 *v, unsigned a) {
     const uint8_t *b = v->ram + a;
     return (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24;
 }
+/* A counted word: in the mirror's memory as well, counted there as its trapped write would have been
+ * (PtVsa100.fifo_mirror). */
+static void counted_word(PtVsa100 *v, unsigned a) {
+    pt_vsa100_fifo_written(v, a, 4);
+    PtVsa100 *m = v->fifo_mirror;
+    if (m && a <= PT_VSA_RAM - 4) {
+        memcpy(m->ram + a, v->ram + a, 4);
+        pt_vsa100_fifo_written(m, a, 4);
+    }
+}
+int pt_vsa100_fifo_same(PtVsa100 *v, PtVsa100 *other) {
+    int any = 0;
+    for (unsigned id = 0; id < 2; id++) {
+        const uint32_t *r = bank(v, id), *q = bank(other, id);
+        if (!counted(r))
+            continue;
+        if (!counted(q) || r[BASE] != q[BASE] || (r[SIZE] & 0x7ff) != (q[SIZE] & 0x7ff))
+            return 0;
+        any = 1;
+    }
+    return any;
+}
+int pt_vsa100_fifo_mirrors(PtVsa100 *v, PtVsa100 *other) {
+    int any = 0;
+    for (unsigned id = 0; id < 2; id++) {
+        const uint32_t *r = bank(v, id), *q = bank(other, id);
+        if (!counted(r))
+            continue;
+        if (!counted(q) || r[BASE] != q[BASE] || (r[SIZE] & 0x700) != (q[SIZE] & 0x700) ||
+            (r[SIZE] & 0xff) > (q[SIZE] & 0xff))
+            return 0;
+        any = 1;
+    }
+    return any;
+}
+int pt_vsa100_fifo_level(PtVsa100 *v, PtVsa100 *master) {
+    for (unsigned id = 0; id < 2; id++) {
+        const uint32_t *r = bank(v, id), *q = bank(master, id);
+        if (counted(q) && r[RP] != q[RP])
+            return 0;
+    }
+    return 1;
+}
 static void mark_ring(PtVsa100 *v, const uint32_t *r) {
     for (unsigned a = base(r); a < base(r) + capacity(r); a += 4)
         pt_vsa100_view_store(v, a, pt_vsa100_fifo_mark(a));
 }
 void pt_vsa100_fifo_harvest(PtVsa100 *v) {
-    for (unsigned id = 0; v && v->view.counted && id < 2; id++) {
+    /* with no granule lent as well: words the CPU wrote through one before it went back are still to count */
+    for (unsigned id = 0; v && id < 2; id++) {
         uint32_t *r = bank(v, id);
         PtVsaFifo *f = &v->fifo[id];
         if (!counted(r) || r[DEPTH] > capacity(r) / 4)
             continue;
         unsigned cap = capacity(r), start = base(r);
+        /* The holes first: a word trapped past words the CPU wrote into a lent granule (a header at its packet's end
+         * once the granule had gone back) made them holes, and the harvest below reads on from the end of the holes
+         * only - they stayed holes, the depth short of a packet whose words were all there, and the reader waited for
+         * them with the guest waiting for it. A word not its marker is one the guest wrote in this lap: the ring is
+         * marked where it was run. */
+        if (r[HOLES]) {
+            unsigned a = r[MIN] == start + cap ? start : r[MIN], end = r[MAX] == start + cap ? start : r[MAX];
+            for (unsigned k = 0; r[HOLES] && a != end && k < cap / 4 && a >= start && a - start < cap;
+                 k++, a = ahead(r, a, 4)) {
+                unsigned w = (a - start) / 4;
+                if (!(f->seen[w / 8] & (1u << (w % 8))) && word_at(v, a) != pt_vsa100_fifo_mark(a))
+                    counted_word(v, a);
+            }
+        }
         for (unsigned turns = 0; turns < 2; turns++) {
             /* the free part: from the furthest word counted (the end of the holes, else the first word not yet
              * readable) up to the reader */
@@ -67,27 +129,44 @@ void pt_vsa100_fifo_harvest(PtVsa100 *v) {
             unsigned a = r[HOLES] ? end : first, room = cap - 4 * r[DEPTH] - held;
             if (first < start || first - start >= cap || end < start || end - start >= cap || held > cap - 4 * r[DEPTH])
                 break;
+            /* and never past the reader. The depth counts no word a JMP skipped at the end of the ring, so the room
+             * it leaves takes them for free: with the reader still behind such a JMP when the guest had wrapped and
+             * written up to the frontier, the free part seemed to reach past the base, the base was counted a second
+             * time and the reader ran past the frontier. With nothing to read the reader holds no word and the whole
+             * ring is free. */
+            if (!f->call && (r[DEPTH] || r[HOLES]) && r[RP] >= start && r[RP] - start < cap) {
+                unsigned gap = (r[RP] + cap - a) % cap;
+                room = room < gap ? room : gap;
+            }
+            int at_end = 0; /* stopped where the written words end, not at a word still to be written */
             for (; room; room -= 4) {
                 uint32_t mark = pt_vsa100_fifo_mark(a);
                 if (word_at(v, a) == mark) {
                     unsigned next = ahead(r, a, 4);
-                    if (room < 8 || word_at(v, next) == pt_vsa100_fifo_mark(next)) {
+                    /* the last word of the ring before the base is a word a JMP skipped, not a header to come: with
+                     * the JMP one word before the end, the base written after it took that word for written and the
+                     * reader, at the base already, ran a word past aMin */
+                    if (room < 8 || next == start || word_at(v, next) == pt_vsa100_fifo_mark(next)) {
                         f->stuck = 0;
+                        at_end = 1;
                         break;
                     }
-                    if (f->stuck_at != a)
-                        f->stuck_at = a, f->stuck = 0;
-                    if (++f->stuck < 64)
+                    if (!f->stuck || f->stuck_at != a) {
+                        f->stuck_at = a, f->stuck = 1, f->stuck_polls = v->polls;
+                        break;
+                    }
+                    if (v->polls - f->stuck_polls < 2)
                         break;
                 }
                 f->stuck = 0;
-                pt_vsa100_fifo_written(v, a, 4);
+                counted_word(v, a);
                 a = ahead(r, a, 4);
             }
-            /* stopped short of the base with the base free: the guest wrapped (a JMP) and went on from there */
-            if (!room || a == start || !((start + cap - a) % cap < room) || word_at(v, start) == pt_vsa100_fifo_mark(start))
+            /* stopped short of the base with the base free: the guest wrapped (a JMP) and went on from there - at the
+             * end of what it wrote, not at a header it has still to write before the JMP */
+            if (!room || !at_end || a == start || !((start + cap - a) % cap < room) || word_at(v, start) == pt_vsa100_fifo_mark(start))
                 break;
-            pt_vsa100_fifo_written(v, start, 4);
+            counted_word(v, start);
         }
     }
 }
@@ -299,6 +378,10 @@ static uint32_t get(const Packet *p, unsigned i) {
     unsigned a = p->f->call ? p->ptr + 4 * i : ahead(p->r, p->ptr, 4 * i);
     pt_vsa100_view_fetch(p->v, a); /* a word the CPU wrote into a lent granule */
     const uint8_t *b = p->v->ram + a;
+    /* the word as it runs here is the mirror's too: the CPU may write a counted word again before it runs (the header
+     * the harvest took for written after two polls), and the master takes it from the view as it is now */
+    if (p->v->fifo_mirror && !p->f->call && a <= PT_VSA_RAM - 4)
+        memcpy(p->v->fifo_mirror->ram + a, b, 4);
     return (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24;
 }
 /* One register or memory write of a packet through the BARs as the CPU's would be. A packet resumed after a WAIT skips
@@ -306,12 +389,83 @@ static uint32_t get(const Packet *p, unsigned i) {
 static int send(Packet *p, unsigned bar, unsigned address, unsigned bytes, uint32_t data) {
     if (p->issued++ < p->f->progress)
         return PT_VSA_OK;
-    p->v->fifo_dispatch = 1;
-    int rc = pt_vsa100_mmio(p->v, bar, address, bytes, 1, &data);
-    p->v->fifo_dispatch = 0;
+    PtVsa100 *v = p->v, *other = v->exec_partner;
+    if (v->fifo_dry) { /* the slave of a pair run by its master: the master did this write here (exec_partner) */
+        ++p->f->progress;
+        return PT_VSA_OK;
+    }
+    /* a write the slave is to take as well: not while it would wait and the master not (a swap queued on one) */
+    if (other && pt_vsa100_lfb_stalled(other) && !pt_vsa100_lfb_stalled(v))
+        return PT_VSA_WAIT;
+    uint32_t theirs = data;
+    other = other && !p->f->call && p->f == &v->fifo[0] ? other : NULL;
+    if (other)
+        other->shared_n = other->shared_at = 0;
+    v->fifo_dispatch = 1;
+    v->exec_lead = other != NULL;
+    int rc = pt_vsa100_mmio(v, bar, address, bytes, 1, &data);
+    v->exec_lead = 0;
+    v->fifo_dispatch = 0;
+    if (rc == PT_VSA_OK && other) {
+        other->fifo_dispatch = 1;
+        other->exec_follow = 1;
+        int theirs_rc = pt_vsa100_mmio(other, bar, address, bytes, 1, &theirs);
+        other->exec_follow = 0;
+        other->fifo_dispatch = 0;
+        if (theirs_rc != PT_VSA_OK) {
+            static unsigned shown;
+            if (shown++ < 8)
+                fprintf(stderr, "voodoo5 pair: the slave refused the master's write %x (%d)\n", address, theirs_rc);
+        }
+    }
     if (rc == PT_VSA_OK)
         ++p->f->progress;
     return rc;
+}
+/* A packet 5 into the texture download aperture with no byte disabled, from its first word: its words go to the chip,
+ * and to the slave as send() gives them, in runs of up to 1024 (pt_vsa100_fifo_download) - not a BAR0 write each. */
+static int download(Packet *p, unsigned a) {
+    PtVsa100 *v = p->v, *other = v->exec_partner;
+    unsigned n = p->count - 2;
+    uint32_t w[1024];
+    if (!v->fifo_dry) {
+        if (other && pt_vsa100_lfb_stalled(other) && !pt_vsa100_lfb_stalled(v))
+            return PT_VSA_WAIT;
+        other = other && !p->f->call && p->f == &v->fifo[0] ? other : NULL;
+        if (other)
+            other->shared_n = other->shared_at = 0;
+    }
+    for (unsigned k = 0; k < n;) {
+        unsigned m = n - k < 1024 ? n - k : 1024;
+        for (unsigned i = 0; i < m; i++)
+            w[i] = get(p, 2 + k + i);
+        if (!v->fifo_dry) {
+            v->fifo_dispatch = 1;
+            v->exec_lead = other != NULL;
+            int rc = pt_vsa100_fifo_download(v, a + 4 * k, w, m);
+            v->exec_lead = 0;
+            v->fifo_dispatch = 0;
+            if (rc != PT_VSA_OK)
+                return rc;
+            if (other) {
+                other->fifo_dispatch = 1;
+                other->exec_follow = 1;
+                int theirs = pt_vsa100_fifo_download(other, a + 4 * k, w, m);
+                other->exec_follow = 0;
+                other->fifo_dispatch = 0;
+                if (theirs != PT_VSA_OK) {
+                    static unsigned shown;
+                    if (shown++ < 8)
+                        fprintf(stderr, "voodoo5 pair: the slave refused the master's download at %x (%d)\n",
+                                a + 4 * k, theirs);
+                }
+            }
+        }
+        p->issued += m;
+        p->f->progress += m;
+        k += m;
+    }
+    return PT_VSA_OK;
 }
 static unsigned regaddr(unsigned ident) {
     if (ident & 0x800)
@@ -354,7 +508,9 @@ static unsigned vertex_regs(uint32_t h, unsigned *regs) {
     }
     return n;
 }
-/* A zero size is an invalid header. Validate before any device side effects. */
+/* A zero size is an invalid header. Validate before any device side effects. Packet 3: bits 18-21 are parameter-mask
+ * bits with no register here, refused; bits 22-27 are the setup mode (Glide's SSTCP_PKT3_SMODE), of which bits 22-25
+ * reach sSetupMode and bits 26-27 are taken and dropped - 3dfx's OpenGL quads set bit 26. */
 static unsigned packet_words(uint32_t h) {
     unsigned op = (h >> 3) & 7, count, regs[16];
     switch (h & 7) {
@@ -366,7 +522,7 @@ static unsigned packet_words(uint32_t h) {
         return h >> 3 ? 1 + (unsigned)__builtin_popcount(h >> 3) : 0;
     case 3:
         count = (h >> 6) & 15;
-        return !count || op > 2 || (h & 0x0c3c0000u) ? 0 : 1 + count * vertex_regs(h, regs) + (h >> 29);
+        return !count || op > 2 || (h & 0x003c0000u) ? 0 : 1 + count * vertex_regs(h, regs) + (h >> 29);
     case 4:
         count = (h >> 15) & 0x3fff;
         return count ? 1 + (unsigned)__builtin_popcount(count) + (h >> 29) : 0;
@@ -448,11 +604,19 @@ static int execute(Packet *p, unsigned *next) {
         const unsigned origin[] = {0, 0xc00000, 0x1000000, 0x600000};
         const unsigned bound[] = {0x8000000, 0x400000, 0x1000000, 0x7a00000};
         unsigned space = h >> 30, a = get(p, 1), n = p->count - 2, bar = space == 0;
+        /* 3dfx's driver writes the 64 MiB texture port at 0x3a00000 + offset, and the texels of a large map (tbig)
+         * also at the offset alone, 0xa00000 up: 0xa80000 continues the downloads at offset 0xa80000 - LOD 3, counted
+         * from LOD 0 (vsa100_texture.c) - that came before it as 0x4480000. Refused, the FIFO faulted; read as offset
+         * 0x80000, the texels went into LOD 0. */
+        if (space == 3 && a >= 0xa00000 && a < 0x1000000)
+            a += 0x3a00000;
         if ((a & 3) || a >= bound[space] || n > (bound[space] - a) / 4)
             return PT_VSA_REJECT;
         a += origin[space];
         if (space == 3 && !((a >= 0x600000 && a + 4 * n <= 0xa00000) || a >= 0x4000000))
             return PT_VSA_REJECT;
+        if (space == 3 && !((h >> 22) & 0xff) && !p->f->progress)
+            return download(p, a);
         for (k = 2; k < p->count; k++, a += 4) {
             uint32_t data = get(p, k);
             unsigned disable = (h >> (k == 2 ? 26 : 22)) & 15;
@@ -497,11 +661,18 @@ static int step(PtVsa100 *v, unsigned id) {
     if (rc != PT_VSA_OK)
         goto invalid;
     f->progress = 0;
+    v->fifo_words += p.count;
     if (!sub && counted(r))
         for (unsigned i = 0; i < p.count; i++) /* run: free for the next lap */
             pt_vsa100_view_store(v, ahead(r, p.ptr, 4 * i), pt_vsa100_fifo_mark(ahead(r, p.ptr, 4 * i)));
     if (!sub)
         r[DEPTH] -= p.count;
+    /* A JMP that was the last word counted: the counting goes on where the reader does. The words after the JMP are
+     * never the stream's; left at them, aMin took the next lap for the rest of this one when the guest had written a
+     * whole lap past the JMP before a harvest, and those words were counted twice. */
+    if (!sub && counted(r) && !r[DEPTH] && !r[HOLES] && (p.h & 0x3f) == 0x18 &&
+        (r[MIN] == start + cap ? start : r[MIN]) == ahead(r, p.ptr, 4))
+        r[MIN] = r[MAX] = next;
     r[RP] = next;
     f->ready = 0;
     if (r[DEPTH] || f->call)
@@ -509,7 +680,8 @@ static int step(PtVsa100 *v, unsigned id) {
     return 1;
 invalid:
     f->fault = 1;
-    fprintf(stderr, "voodoo5 fifo %u fault: at %05x header %08x words %u:", id, p.ptr, p.h, p.count);
+    fprintf(stderr, "voodoo5 chip %u fifo %u fault (min %x max %x depth %u holes %u): at %05x header %08x words %u:",
+            v->raster.chip_id, id, r[MIN], r[MAX], r[DEPTH], r[HOLES], p.ptr, p.h, p.count);
     for (unsigned i = 1; i < p.count && i < 24; i++)
         fprintf(stderr, " %08x", get(&p, i));
     fputc('\n', stderr);

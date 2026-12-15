@@ -42,7 +42,19 @@ int main(void) {
     fb(4120, 0x445566);
     wr(0x200250, 4096);
     assert(pixel(1, 1) != 0xff0000);
-    swap_to(4096);
+    uint64_t shown = pt_vsa100_shown_hash(&v);
+    fb(60000, 0x777777); /* memory nothing shows: the same picture */
+    assert(pt_vsa100_shown_hash(&v) == shown);
+    swap_to(4096); /* the overlay moves: another */
+    assert(pt_vsa100_shown_hash(&v) != shown);
+    shown = pt_vsa100_shown_hash(&v);
+    fb(4100, 0x00ff01); /* an overlay texel */
+    assert(pt_vsa100_shown_hash(&v) != shown);
+    fb(4100, 0x00ff00);
+    assert(pt_vsa100_shown_hash(&v) == shown);
+    fb(4, 0x102031); /* a desktop pixel */
+    assert(pt_vsa100_shown_hash(&v) != shown);
+    fb(4, 0x102030);
     assert(pixel(0, 0) == 0x102030 && pixel(1, 1) == 0xff0000 && pixel(2, 1) == 0xff00 &&
            pixel(3, 2) == 0x445566 && pixel(4, 1) == 0x102030);
     wr(0x8c, 0x101f30);

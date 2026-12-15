@@ -316,8 +316,10 @@ static void host_start(PtVsa100 *v) {
     b->skip = 0;
     unsigned x = v->r2[SXY] & (fmt(v->r2[SF]) ? 3 : 31);
     b->first_bit = fmt(v->r2[SF]) ? x * 8 : x;
-    b->skip = b->first_bit / 8;
-    b->first_bit &= 7;
+    if (v->r2[SF] >> 22 & 3) { /* packed: the span starts first_bit into a continuous stream */
+        b->skip = b->first_bit / 8;
+        b->first_bit &= 7;
+    } /* by the stride register: each span starts on a new dword, first_bit into it (below) */
 }
 /* One word of a host blit (op 3) or stretched host blit (op 4): its pixels or mono bits into the current row, painted
  * as rows fill. 0: formats or state the model does not convert. */
@@ -352,7 +354,7 @@ static int host_word(PtVsa100 *v, uint32_t data) {
             continue;
         }
         unsigned bits = n ? 8 * n : 1, total = (b->first_bit + sw * bits + 7) / 8;
-        if (yuv(sf))
+        if (yuv(sf) || !pack)
             total = (total + 3) & ~3u;
         b->host_row[b->used++] = (uint8_t)(data >> (k * 8));
         if (b->used != total)
@@ -379,13 +381,21 @@ static int host_word(PtVsa100 *v, uint32_t data) {
             advance(r);
             break;
         }
-        /* Spans lie in one stream: each starts a stride after the previous one (Banshee 2D databook, srcFormat and
-         * host-to-screen blts), the stride register's or, packed, the span's width aligned. The Finder's labels in
-         * 256 colours come as 72-pixel spans 76 bytes apart (u634c). An unaligned mono span can share its boundary
-         * byte with the next. */
+        /* The next span: by the stride register (unpacked) or, packed, one continuous stream in which each span
+         * starts the span's width, aligned, after the previous one (Banshee 2D databook, srcFormat and host-to-screen
+         * blts). The Finder's labels in 256 colours come as 72-pixel spans 76 bytes apart (u634c). An unaligned mono
+         * span can share its boundary byte with the next. */
         b->used = 0;
-        unsigned align = pack ? 1u << (pack - 1) : 1;
-        unsigned stride = pack ? ((sw * bits + 7) / 8 + align - 1) & ~(align - 1) : (sreg & 0x3fff);
+        if (!pack) {
+            /* By the stride register a span takes whole dwords of the stream and the next one starts on a new
+             * dword, its first pixel the stride on from this one's within that dword (srcXY's low bits plus a
+             * stride per span, modulo a dword): what 3dfx's driver sends - a 16x16 mono glyph with stride 8 in 16
+             * words, one a row (86Box's Banshee blitter reads it the same way). */
+            b->first_bit = (b->first_bit + (sreg & 0x3fff) * 8) & 31;
+            continue;
+        }
+        unsigned align = 1u << (pack - 1);
+        unsigned stride = ((sw * bits + 7) / 8 + align - 1) & ~(align - 1);
         if (stride < total) {
             memmove(b->host_row, b->host_row + stride, total - stride);
             b->used = total - stride;
@@ -402,6 +412,12 @@ static int access_2d(PtVsa100 *v, uint32_t off, unsigned size, int write, uint32
         return 0;
     unsigned reg = off / 4, shift = (off & 3) * 8;
     uint32_t mask = UINT32_MAX >> ((4 - size) * 8);
+    /* The three reserved words after command (74h-7Ch) take a write and keep nothing. Glide 3's 2D clear
+     * (gglide.c, _grBufferClear2D, "Force 2D idle") passes the rectfill command, 105h, as packet 4's mask of its
+     * NOP: the card writes NOP, 78h and launch word 4 from the next two words, the following nopCMD packet. Refused
+     * here, the FIFO faulted on the first clear with both chips in SLI. */
+    if (reg > CMD && reg < 32 && write)
+        return 1;
     if (reg < 2 || (reg > CMD && reg < 32))
         return 0;
     int launch = reg >= 32 && reg < 64;

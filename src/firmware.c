@@ -29,6 +29,7 @@
 #include <time.h>
 #include <poll.h>
 #include <errno.h>
+#include <arpa/inet.h>
 #include <signal.h>
 #include <mach/mach_time.h>
 #include <pthread/qos.h>
@@ -332,6 +333,7 @@ static void voodoo_present(uint64_t now);
  * behind every other device's, hands each address to the card, which answers its own BARs (positive decode). */
 uint32_t pt_hv_mmio_ppc(uint32_t *lr); /* epicycle/hvf.c, development */
 static PtVsa100 vsa_chip[2];
+static PtVsaGpuBackend vsa_backend[2]; /* each chip's Metal backend (vsa_settle); zero: none */
 static FILE *vsa_rec_file; /* PT_VSA_TRACE (vsa_rec below) */
 static uint64_t vsa_rec_ns, vsa_rec_frames[2];
 static uint32_t (*vsa_pc_hook)(uint32_t *lr); /* development: the guest pc of a rejected access (NULL in tests) */
@@ -422,6 +424,33 @@ static PtNetHost *network_host;
 static PtUserNet *network_user;
 static int network_user_enabled;
 static int network_enabled, network_shared;
+/* --forward tcp:[ADDR:]HPORT:GPORT (user mode): ADDR defaults to 127.0.0.1 */
+static struct {
+    uint32_t addr;
+    uint16_t hport, gport;
+} forward[8];
+static unsigned forwards;
+static int parse_forward(const char *s) {
+    char a[64] = "127.0.0.1";
+    unsigned hp, gp;
+    int at = 0;
+    if (strncmp(s, "tcp:", 4) || forwards == 8)
+        return 0;
+    s += 4;
+    if (sscanf(s, "%63[^:]:%u:%u%n", a, &hp, &gp, &at) != 3 || s[at]) {
+        at = 0;
+        strcpy(a, "127.0.0.1");
+        if (sscanf(s, "%u:%u%n", &hp, &gp, &at) != 2 || s[at])
+            return 0;
+    }
+    struct in_addr in;
+    if (inet_pton(AF_INET, a, &in) != 1 || !hp || hp > 65535 || !gp || gp > 65535)
+        return 0;
+    forward[forwards].addr = ntohl(in.s_addr);
+    forward[forwards].hport = hp;
+    forward[forwards++].gport = gp;
+    return 1;
+}
 static const char *network_socket;
 static int network_access(void *, uint32_t, uint8_t *, unsigned, int);
 static void network_irq(void *opaque, int level) {
@@ -1537,6 +1566,7 @@ static void vsa_rec(int type, const void *p, size_t n) {
 static uint32_t vsa_frame_hash(void) {
     static uint8_t rgba[2048 * 1536 * 4];
     PtVsaDisplay d;
+    pt_vsa100_pair_touch_shown(&vsa); /* picture_touch: the retrace leaves the shown surfaces to the reader */
     pt_vsa100_view_sync(&vsa_chip[0]);
     pt_vsa100_display(&vsa_chip[0], &d);
     uint32_t h = 2166136261u;
@@ -1857,8 +1887,22 @@ static void add_vsa_regions(void) {
         fatal("Voodoo5");
     for (unsigned c = 0; c < 2; c++) { /* each chip's triangles in batches on the GPU; without Metal the model walks */
         PtVsaGpuBackend metal;
-        if (pt_vsa100_metal(&metal) && !pt_vsa100_gpu_attach(&vsa_chip[c], &metal))
-            fatal("Voodoo5 GPU");
+        if (pt_vsa100_metal(&metal)) {
+            if (!pt_vsa100_gpu_attach(&vsa_chip[c], &metal))
+                fatal("Voodoo5 GPU");
+            vsa_backend[c] = metal;
+        }
+        /* Presentation switches: a texel the units refuse (W = 0, an address past the memory) is 0 and the FIFO goes
+         * on instead of faulting; the overlay's 4-tap filter is shown point-sampled instead of refused; the picture
+         * (vsa_present) gives the shown surfaces back when it reads them, the retrace does not - both used to wait for
+         * the GPU; an odd edge of renderMode[21]'s clip rectangle clips there instead of being refused.
+         * PT_VSA_REFERENCE=1: all four off, the reference model. */
+        const char *ref = getenv("PT_VSA_REFERENCE");
+        unsigned on = !(ref && atoi(ref));
+        vsa_chip[c].preview_texels = vsa_chip[c].preview_filter4 = vsa_chip[c].picture_touch = vsa_chip[c].preview_clip = on;
+        /* The slave takes every write of the master's BAR0 it snoops, not only the init registers: 3dfx's Mac driver
+         * feeds it nothing else (PtVsa100Pair.snoop_bar0). Off with PT_VSA_REFERENCE=1. */
+        vsa.snoop_bar0 = on;
     }
     pt_vsa100_boot_display(&vsa_chip[0]); /* the mode the card's own FCode sets before Open Firmware's console */
     const char *trace = getenv("PT_VSA_TRACE");
@@ -1886,57 +1930,81 @@ static void add_vsa_regions(void) {
         add_pci_io_region();
 }
 /* The scan-out filters every pixel (the overlay's 4-tap box) and took about 75% of the CPU thread at 60 Hz (u614
- * profile, Carmageddon's intro). A frame is converted only when what it reads changed: both chips' display registers,
- * palettes, SLI words and the scanned memory (desktop, overlay, cursor). Hashing is ~0.3 ms for 3 MiB. */
-static uint64_t vsa_hash(uint64_t h, const void *p, size_t n) {
-    const uint8_t *b = p;
-    size_t i = 0;
-    for (; i + 8 <= n; i += 8) {
-        uint64_t w;
-        memcpy(&w, b + i, 8);
-        h = (h ^ w) * 0x100000001b3ull;
-    }
-    for (; i < n; i++)
-        h = (h ^ b[i]) * 0x100000001b3ull;
-    return h;
-}
-/* `h` over `rows` rows of the card's memory from `start`; tiled rows in whole 32-row tile bands. */
-static uint64_t vsa_hash_ram(uint64_t h, const PtVsa100 *v, uint64_t start, uint64_t stride, unsigned tiled,
-                             unsigned rows) {
-    uint64_t n = tiled ? stride * 4096 * ((rows + 31) / 32) : stride * rows;
-    if (start >= PT_VSA_RAM)
-        return h;
-    return vsa_hash(h, v->ram + start, (size_t)(n < PT_VSA_RAM - start ? n : PT_VSA_RAM - start));
-}
-/* What the Voodoo 5's picture depends on: I/O and palette registers, the display registers, and the memory the screen,
- * the overlay and the cursor show. The same key, the same picture. */
-static uint64_t vsa_frame_key(const PtVsaDisplay *d) {
-    uint64_t h = 0xcbf29ce484222325ull;
-    for (unsigned c = 0; c < ((vsa_chip[0].pci[0x80 / 4] & 1) ? 2u : 1u); c++) {
-        const PtVsa100 *v = &vsa_chip[c];
-        h = vsa_hash(h, v->io, sizeof v->io);
-        h = vsa_hash(h, v->palette, sizeof v->palette);
-        h = vsa_hash(h, v->pci + 0x80 / 4, 16);
-        h = vsa_hash_ram(h, v, d->start, d->stride, d->tiled, d->height);
-        h = vsa_hash_ram(h, v, d->overlay_start, d->overlay_stride, d->overlay_tiled, d->height);
-        h = vsa_hash_ram(h, v, d->cursor_start, 1024, 0, 1);
-    }
-    return h;
-}
+ * profile, Carmageddon's intro): a frame is converted only when what it reads changed, by the model's
+ * pt_vsa100_pair_shown_hash (display registers, palettes, SLI words, the cursor's pattern, the desktop and the overlay's
+ * rows) - it replaces this file's hash of the same, which hashed the whole scanned memory. */
 /* The window shows the card's picture: one frame per display period through the Radeon's frame slots. */
 static int shown_key_reset; /* the window comes back to the Voodoo5: show its picture even if unchanged */
+/* The engine has one thread for the card: nothing to let go while the GPU is waited for. */
+static void vsa_no_lock(void *arg) {
+    (void)arg;
+}
+static void vsa_settle(unsigned keep) {
+    for (unsigned c = 0; c < 2; c++)
+        if (vsa_backend[c].settle_unlocked)
+            vsa_backend[c].settle_unlocked(vsa_backend[c].ctx, keep, vsa_no_lock, vsa_no_lock, NULL);
+}
+static void vsa_present_frame(uint64_t now);
+/* The frame shown before the last swap (pt_vsa100_pair_older), unless it is gone: with two buffers it is the one the
+ * chips draw the next frame into, and showing it showed that frame half drawn - a flicker. PT_VSA_OLDER=0: never. */
+static int vsa_older(void) {
+    static int off = -1;
+    if (off < 0) {
+        const char *v = getenv("PT_VSA_OLDER");
+        off = v && !atoi(v);
+    }
+    if (off || !pt_vsa100_pair_older(&vsa, 1))
+        return 0;
+    for (unsigned c = 0; c < 2; c++) {
+        uint32_t drawn = vsa_chip[c].r3[0x1ec / 4] & 0x3fffff0;
+        uint32_t desktop = vsa_chip[c].io[0xe4 / 4] & 0x3ffffff, overlay = vsa_chip[c].io[0xfc / 4] & 0x3ffffff;
+        if (drawn && (desktop == drawn || overlay == drawn)) {
+            pt_vsa100_pair_older(&vsa, 0);
+            return 0;
+        }
+    }
+    return 1;
+}
+/* The picture of the frame the GPU has finished: the one swapped in last, or while its batches are still drawing the
+ * one shown before it when that one is whole (three buffers: vsa_older); only when neither is drawn are the batches it
+ * needs waited for, the newer ones drawing on. Waiting for every batch at each refresh held the thread a quarter of its
+ * time once the GPU was the busy one; not waiting at all, the picture stood while it drew. */
 static void vsa_present(uint64_t now) {
-    static uint8_t rgba[2048 * 1536 * 4];
-    static uint32_t frame[2048 * 1536];
     static uint64_t next;
-    PtVsaDisplay d;
     if (!radeon || now < next)
         return;
-    vsa_lfb3d_close();
-    pt_vsa100_view_sync(&vsa_chip[0]); /* the frame's key and the scan-out read the card's memory */
-    for (unsigned c = 0; c < 2; c++)
-        pt_vsa100_gpu_sync(&vsa_chip[c]); /* with the batches drawn since a swap */
     next = now + 16666667;
+    vsa_lfb3d_close();
+    int older = 0;
+    if (vsa_chip[0].gpu && pt_vsa100_pair_shown_busy(&vsa)) {
+        older = vsa_older();
+        if (older && pt_vsa100_pair_shown_busy(&vsa)) { /* the GPU two frames behind */
+            unsigned keep = pt_vsa100_pair_shown_keep(&vsa);
+            pt_vsa100_pair_older(&vsa, 0);
+            vsa_settle(keep == UINT32_MAX ? PT_VSA_DEPTH : keep);
+            older = vsa_older();
+            if (older && pt_vsa100_pair_shown_busy(&vsa)) {
+                pt_vsa100_pair_older(&vsa, 0);
+                older = 0;
+            }
+        } else if (!older) {
+            unsigned keep = pt_vsa100_pair_shown_keep(&vsa);
+            vsa_settle(keep == UINT32_MAX ? PT_VSA_DEPTH : keep);
+        }
+    }
+    vsa_present_frame(now);
+    if (older)
+        pt_vsa100_pair_older(&vsa, 0); /* the registers back before the guest runs again */
+}
+static void vsa_present_frame(uint64_t now) {
+    static uint8_t rgba[2048 * 1536 * 4];
+    static uint32_t frame[2048 * 1536];
+    PtVsaDisplay d;
+    /* The frame's key and the scan-out read the card's memory: the batches give back only where they meet what the
+     * picture shows - the master's surfaces and, in SLI, the slave's copies of the same bytes (the back buffer being
+     * drawn keeps its copy on the GPU). */
+    pt_vsa100_pair_touch_shown(&vsa);
+    pt_vsa100_view_sync(&vsa_chip[0]);
     pt_vsa100_display(&vsa_chip[0], &d);
     /* The guest Mouse globals and the V5 hardware sprite can move independently. */
     static int cursor_log = -1, last_x, last_y, last_on = -1;
@@ -1973,7 +2041,7 @@ static void vsa_present(uint64_t now) {
     static uint64_t shown_key;
     if (shown_key_reset)
         shown_key = 0, shown_key_reset = 0;
-    uint64_t key = d.enabled ? vsa_frame_key(&d) : 0;
+    uint64_t key = d.enabled ? pt_vsa100_pair_shown_hash(&vsa) ^ ((uint64_t)d.width << 48 | (uint64_t)d.height << 32) : 0;
     if (key && key == shown_key)
         return; /* the same picture */
     if (!d.enabled || !d.width || !d.height || d.width > 2048 || d.height > 1536 ||
@@ -2763,7 +2831,12 @@ int main(int argc, char **argv) {
             audio = 1;
         } else if (!strcmp(argv[i], "--network-user"))
             network_user_enabled = devices_enabled = 1;
-        else if (!strcmp(argv[i], "--network-shared"))
+        else if (!strcmp(argv[i], "--forward") && i + 1 < argc) {
+            if (!parse_forward(argv[++i])) {
+                fprintf(stderr, "--forward wants tcp:[ADDR:]HPORT:GPORT (IPv4, at most 8)\n");
+                return 2;
+            }
+        } else if (!strcmp(argv[i], "--network-shared"))
             network_shared = devices_enabled = 1;
         else if (!strcmp(argv[i], "--network-socket") && i + 1 < argc) {
             network_socket = argv[++i];
@@ -2779,10 +2852,14 @@ int main(int argc, char **argv) {
             usb_save = argv[++i];
         else {
             fprintf(stderr,
-                    "Usage: %s --rom FILE [--seconds N] [--trace NEW.jsonl] [--interpreter] [--devices] [--voodoo] [--pointer-as-mouse] [--network-gmac] [--disk-readonly RAW] [--audio] [--network-shared | --network-socket PATH | --network-user] [--nvram FILE] [--ram-mb 512..2048] [--boot] [--boot-device OF-PATH] [--cd RAW-ISO-OR-RDISK] [--radeon | --radeon-fast] [--vram-mb 128|256] [--radeon-id 4966] [--cpu 750|7400|7447a|7455] [--usb-disk CLONED-RAW] [--input-script FILE] [--agent-socket PRIVATE-PATH] [--shots DIR SECONDS] [--window] [--of NAME=VALUE]... [--boot-cd] [--disk CLONED-RAW] [--overlay] [--usb-save NEW-RAW]\n",
+                    "Usage: %s --rom FILE [--seconds N] [--trace NEW.jsonl] [--interpreter] [--devices] [--voodoo] [--pointer-as-mouse] [--network-gmac] [--disk-readonly RAW] [--audio] [--network-shared | --network-socket PATH | --network-user [--forward tcp:[ADDR:]HPORT:GPORT]...] [--nvram FILE] [--ram-mb 512..2048] [--boot] [--boot-device OF-PATH] [--cd RAW-ISO-OR-RDISK] [--radeon | --radeon-fast] [--vram-mb 128|256] [--radeon-id 4966] [--cpu 750|7400|7447a|7455] [--usb-disk CLONED-RAW] [--input-script FILE] [--agent-socket PRIVATE-PATH] [--shots DIR SECONDS] [--window] [--of NAME=VALUE]... [--boot-cd] [--disk CLONED-RAW] [--overlay] [--usb-save NEW-RAW]\n",
                     argv[0]);
             return 2;
         }
+    }
+    if (forwards && !network_user_enabled) {
+        fprintf(stderr, "--forward needs --network-user\n");
+        return 2;
     }
     if (network_shared + (network_socket != NULL) + network_user_enabled > 1) {
         fprintf(stderr, "Choose one network backend\n");
@@ -3061,6 +3138,18 @@ static int machine(void) {
         }
         if (network_user)
             fprintf(stderr, "network: rootless NAT (DHCP, DNS/UDP, outbound TCP, ping)\n");
+        for (unsigned i = 0; network_user && i < forwards; i++) {
+            struct in_addr a = {htonl(forward[i].addr)};
+            char text[INET_ADDRSTRLEN];
+            int e = pt_user_net_forward(network_user, forward[i].addr, forward[i].hport, forward[i].gport);
+            inet_ntop(AF_INET, &a, text, sizeof text);
+            if (e) {
+                fprintf(stderr, "network: forward %s:%u -> guest %u failed: %s\n", text, forward[i].hport,
+                        forward[i].gport, strerror(e));
+                return 1;
+            }
+            fprintf(stderr, "network: forward %s:%u -> guest %u\n", text, forward[i].hport, forward[i].gport);
+        }
         {
             const char *v = getenv("PT_WEB"); /* PT_WEB=0: the guest's port 80 goes straight out */
             if (network_user && !(v && !strcmp(v, "0"))) {

@@ -12,7 +12,10 @@
 enum {
     PT_VSA_BATCH_TRIS = 4096,
     PT_VSA_BATCH_STATES = 256,
-    PT_VSA_BATCH_TABLES = 16
+    PT_VSA_BATCH_TABLES = 16,
+    PT_VSA_DEPTH = 4, /* batches whose texels are kept while they may be drawing */
+    PT_VSA_SLOTS = 7 /* memories: six copies of buffers kept from batch to batch (two colour buffers, the depth, AA's
+                      second colour buffer and depth, one to spare) and a target for a buffer a batch does not use */
 };
 typedef struct PtVsaBatch {
     const PtVsaTri *tri; /* in drawing order; tri[i].state indexes state[] */
@@ -31,6 +34,9 @@ typedef struct PtVsaGpuBackend {
     /* Memory for both buffers of at least width x rows words of `bytes` bytes, readable and writable by the CPU
      * between draws; valid until the next call. 0: none. */
     int (*surfaces)(void *ctx, unsigned width, unsigned rows, unsigned bytes, void **color, void **aux);
+    /* Or, for a backend that submits: n (PT_VSA_SLOTS) such memories into out[], valid until the next call; a batch's
+     * color and aux are two different ones of them. NULL: two, from surfaces. */
+    int (*slots)(void *ctx, unsigned width, unsigned rows, unsigned bytes, unsigned n, void **out);
     /* Draws the batch into that memory and returns when the memory holds the result. 0: it could not; the CPU
      * draws the batch again from the card's memory. */
     int (*draw)(void *ctx, PtVsaBatch *);
@@ -40,6 +46,22 @@ typedef struct PtVsaGpuBackend {
      * batch failed (its pixels and counts are lost). surfaces is not called while batches are started. */
     int (*submit)(void *ctx, PtVsaBatch *);
     int (*wait)(void *ctx, uint32_t add[PT_VSA_ADDS]);
+    /* Or only until no more than `keep` of the batches started last are still drawing; their counters stay for wait.
+     * NULL: wait. */
+    void (*wait_upto)(void *ctx, unsigned keep);
+    /* With submit: the counters of the batches started so far and of those waited for since the last wait are to be
+     * dropped - their stipple steps kept - without waiting for them (nopCMD's clear). NULL: the clear waits. */
+    void (*drop_counts)(void *ctx);
+    /* With wait_upto: no more than this many batches are drawing at once (those started before are done); at most
+     * PT_VSA_DEPTH. 0: unknown. */
+    unsigned depth;
+    /* With submit: waits until no more than `keep` of the batches started last are still drawing, with the card's
+     * lock let go while it waits - unlock(arg) before, lock(arg) after; their counters stay for wait. A wait then, at a
+     * shown surface, does not hold the lock the vCPU waits for. NULL: none. */
+    void (*settle_unlocked)(void *ctx, unsigned keep, void (*unlock)(void *), void (*lock)(void *), void *arg);
+    /* With wait_upto: 1 when no more than `keep` of the batches started last are still drawing - asked, not waited
+     * for. NULL: unknown. */
+    int (*drawn_upto)(void *ctx, unsigned keep);
 } PtVsaGpuBackend;
 /* Why a batch was drawn (PtVsaGpuStats.flushes): every draw costs a trip to the GPU and back on the CPU's thread. */
 enum {
@@ -62,6 +84,9 @@ typedef struct PtVsaGpuStats {
     uint64_t flushes[PT_VSA_FLUSH_REASONS]; /* the batches by why they were drawn */
     uint64_t textured; /* of the triangles drawn through batches */
     uint64_t cpu[PT_VSA_CPU_REASONS]; /* triangles left to the walk on the CPU, by PT_VSA_CPU_* */
+    uint64_t give_backs; /* times copies went back to the card's memory, each after the GPU's batches into them */
+    uint64_t shared; /* triangles drawn for both chips of an SLI pair run by one (the master's count) */
+    uint64_t relaid; /* copies given back because a batch drew their bytes in another layout (each a wait) */
 } PtVsaGpuStats;
 /* Turns the path on for a card; a NULL backend draws the batches on the CPU. 0: no memory. */
 int pt_vsa100_gpu_attach(PtVsa100 *, const PtVsaGpuBackend *);
@@ -75,6 +100,15 @@ void pt_vsa100_gpu_flush_for(PtVsa100 *, unsigned why);
 void pt_vsa100_gpu_touch(PtVsa100 *, uint32_t address, unsigned bytes);
 /* As pt_vsa100_gpu_touch, counted under `why` (PT_VSA_FLUSH_*). */
 void pt_vsa100_gpu_touch_for(PtVsa100 *, uint32_t address, unsigned bytes, unsigned why);
+/* 1: pt_vsa100_gpu_touch of these bytes would wait for the GPU now - batches still drawing write them or read texels
+ * there. An open batch that draws them is started on the way (not waited for), so that a later call finds it drawn.
+ * 0 also where the backend cannot tell. */
+int pt_vsa100_gpu_touch_busy(PtVsa100 *, uint32_t address, unsigned bytes);
+/* How many of the batches started last may go on drawing while these bytes are touched without a wait (its own
+ * batches' count, the chip's or its SLI lead's - the one that holds them); UINT32_MAX: none of them matters. */
+unsigned pt_vsa100_gpu_touch_keep(PtVsa100 *, uint32_t address, unsigned bytes);
+/* nopCMD clearing the counters (bit 0): the open batch drawn, the counts of every batch before dropped. */
+void pt_vsa100_gpu_clear_counts(PtVsa100 *);
 /* The same before a write of the stipple register: when a triangle of the batch steps it. */
 void pt_vsa100_gpu_stipple(PtVsa100 *);
 /* The batches drawn and their pixels back in the card's memory, the open batch left open: before the display reads

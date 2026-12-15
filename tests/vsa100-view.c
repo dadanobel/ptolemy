@@ -211,6 +211,28 @@ int main(int argc, char **argv) {
             whole(n);
     }
     whole(n);
+    /* Granules opened by reads near a triangle, then the next triangle taken into the open batch over them, then the
+     * same pixels read again: the read sees the triangle (before, a read through a granule still open saw the memory
+     * from before it; the trapping card's read flushed the batch). Its own random numbers: the sections after it
+     * draw the ones they did. */
+    uint64_t kept = seed;
+    for (unsigned k = 0, at[8], size[8]; k < 1500; k++, n++) {
+        int ok[2] = {1, 1};
+        if (k % 16 == 0)
+            state();
+        direct_triangle(ok);
+        for (unsigned i = 0; i < 8; i++) {
+            at[i] = somewhere(&size[i]);
+            read_both(1, at[i], size[i]);
+        }
+        direct_triangle(ok);
+        for (unsigned i = 0; i < 8; i++)
+            read_both(1, at[i], size[i]);
+        if (k % 64 == 63)
+            whole(n);
+    }
+    whole(n);
+    seed = kept;
     /* plain memory all of it: next to no traps in the first half; the second half's writes trap (read-only) */
     printf("vsa100-view: read-only half: %u accesses through the view, %u trapped\n", through_view, trapped);
     assert(through_view > 2 * trapped && through_view > cases / 2 && trapped > cases / 8);
@@ -402,10 +424,26 @@ int main(int argc, char **argv) {
             continue;
         }
         uint32_t words[2] = {1u << 16 | (0x800u | 0x60 / 4) << 3 | 1, k};
-        for (unsigned i = 0; i < 2; i++) {
+        /* now and then the header after the word behind it, with the service running between (a driver may write
+         * so; 64 harvests ran the header's marker as a packet) */
+        int late = pick(10), trap = late && pick(2);
+        for (unsigned j = 0; j < 2; j++) {
+            unsigned i = late ? 1 - j : j;
             uint32_t word = words[i];
-            counted_words += cpu(ptr + 4 * i, 4, 1, &word);
+            if (trap && j) {
+                /* the header trapped (the board not lending the granule again), counted at once with no granule
+                 * lent, the word behind it - written through the granule before it went back - still to be
+                 * counted: it was not, the depth stayed short of the packet and the reader waited for it */
+                uint32_t r[2] = {0, 0};
+                assert(model(1, ptr, 4, 0, &r[0]) == 1 && pt_vsa100_mmio(&card[1], 1, ptr, 4, 0, &r[1]) == 1);
+                assert(r[0] == r[1]);
+                assert(model(1, ptr, 4, 1, &word) == 1);
+                trapped++;
+            } else
+                counted_words += cpu(ptr + 4 * i, 4, 1, &word);
             assert(pt_vsa100_mmio(&card[1], 1, ptr + 4 * i, 4, 1, &words[i]) == 1);
+            for (unsigned s = 0; late && !j && s < 100; s++)
+                pt_vsa100_service(&card[1], 7), pt_vsa100_service(&card[0], 7);
         }
         ptr += 8;
         if (pick(20))
@@ -492,6 +530,99 @@ int main(int argc, char **argv) {
     assert(pt_vsa100_pair_view_fault(&pair, 0x34000, 1) == 0 &&
            pt_vsa100_pair_mmio(&pair, 0, 1, 0x34000, 4, 1, &w) == 1 &&
            !memcmp(ram[0] + 0x34000, "\x44\x33\x22\x11", 4) && !memcmp(other_ram + 0x34000, "\x44\x33\x22\x11", 4));
+    /* A counted FIFO the slave has at the same place (SLI: the driver broadcasts its setup), driven as a driver drives
+     * it: twelve pages from 0x49000 - its first and last granule trap, the two inside are lent though the slave
+     * snoops - headers now and then after their word, the services between, trapped reads of lent words, JMPs at the
+     * end. The master's harvest writes each word it counts into the slave's memory and counts it there
+     * (PtVsa100.fifo_mirror): both chips run every packet, each setting colorBack to its number. */
+    /* extra: the slave's ring a page larger (Glide's 4x FSAA under 3dfx's 1.04 driver: 255 and 256 pages) */
+    for (unsigned extra = 0; extra < 2; extra++) {
+        enum { CR = 0x49000, CPAGES = 12, CWORDS = CPAGES * 1024, CIN = 0x4c000, COUT = 0x54000 };
+        static const uint32_t setup[][2] = {{0x24, 0}, {0x20, CR >> 12}, {0x2c, CR}, {0x34, CR - 4}, {0x3c, CR - 4},
+                                            {0x24, 0x100 | (CPAGES - 1)}};
+        for (unsigned i = 0; i < sizeof setup / sizeof setup[0]; i++) {
+            uint32_t x = setup[i][1], y = setup[i][1] + (setup[i][0] == 0x24 && setup[i][1] ? extra : 0);
+            assert(pt_vsa100_pair_mmio(&pair, 0, 0, M + setup[i][0], 4, 1, &x) == 1 &&
+                   pt_vsa100_mmio(&other, 0, M + setup[i][0], 4, 1, &y) == 1);
+        }
+        pair.mirror_fifos = 1;
+        unsigned lent_now = 0, trapped_now = 0, laps2 = 0;
+        for (uint32_t k = 1, ptr = CR; k < 20000; k++) {
+            for (;;) { /* room for the packet and a JMP: both readers clear of them */
+                uint32_t rp0 = card[0].cmd[8 + 3], d0 = card[0].cmd[8 + 9], rp1 = other.cmd[8 + 3],
+                         d1 = other.cmd[8 + 9];
+                if (((!d0 && rp0 == ptr) || (rp0 - ptr) % (CWORDS * 4) >= 16) &&
+                    ((!d1 && rp1 == ptr) || (rp1 - ptr) % (CWORDS * 4) >= 16))
+                    break;
+                uint32_t poll = 0;
+                assert(pt_vsa100_pair_mmio(&pair, 0, 0, M + 0x44, 4, 0, &poll) == 1);
+                pt_vsa100_pair_service(&pair, 14);
+            }
+            uint32_t words[3] = {1u << 16 | (0x800u | 0x60 / 4) << 3 | 1, k, 3u << 3 | CR << 4};
+            unsigned at[3] = {ptr, ptr + 4, 0}, count = 2;
+            if (ptr + 8 > CR + CWORDS * 4 - 32) {
+                words[0] = words[2], at[0] = ptr, count = 1;
+                ptr = CR, laps2++;
+                k--;
+            } else
+                ptr += 8;
+            int late = count == 2 && pick(10);
+            for (unsigned j = 0; j < count; j++) {
+                unsigned i = late ? 1 - j : j;
+                uint32_t a = at[i], w = words[i];
+                int r = (access_of[a / G] & 2) ? 2 : pt_vsa100_pair_view_fault(&pair, a, 1);
+                assert(r >= 0);
+                if (r) {
+                    for (unsigned q = 0; q < 4; q++)
+                        view[a + q] = (uint8_t)(w >> 8 * q);
+                    lent_now++;
+                } else {
+                    assert(pt_vsa100_pair_mmio(&pair, 0, 1, a, 4, 1, &w) == 1);
+                    trapped_now++;
+                }
+                for (unsigned t = 0; late && !j && t < 20; t++)
+                    pt_vsa100_pair_service(&pair, 7);
+            }
+            if (pick(20)) {
+                uint32_t poll = 0;
+                assert(pt_vsa100_pair_mmio(&pair, 0, 0, M + 0x44, 4, 0, &poll) == 1);
+            }
+            /* after the harvest (a trapped access), both chips have counted the same words */
+            uint32_t probe = 0;
+            assert(pt_vsa100_pair_mmio(&pair, 0, 0, M + 0x48, 4, 0, &probe) == 1);
+            for (unsigned r = 3; r <= 10; r++)
+                if (r != 4 && r != 6 && r != 8 && card[0].cmd[8 + r] != other.cmd[8 + r]) {
+                    fprintf(stderr, "mirror: packet %u: FIFO register %u %x / %x\n", k, r, card[0].cmd[8 + r],
+                            other.cmd[8 + r]);
+                    abort();
+                }
+            if (pick(2)) { /* a trapped read of a lent word: counted first, the granule goes back */
+                uint32_t a = CIN + rnd() % ((COUT - CIN) / 4) * 4, r = 0;
+                assert(pt_vsa100_pair_mmio(&pair, 0, 1, a, 4, 0, &r) == 1 && !card[0].view.lent[a / G]);
+            }
+            if (pick(25) || k == 19999) {
+                for (unsigned t = 0; t < 4; t++) {
+                    uint32_t poll = 0;
+                    assert(pt_vsa100_pair_mmio(&pair, 0, 0, M + 0x44, 4, 0, &poll) == 1);
+                    while (pt_vsa100_pair_service(&pair, 64)) {
+                    }
+                }
+                if (card[0].r2[0x60 / 4] != other.r2[0x60 / 4] || card[0].fifo[0].fault || other.fifo[0].fault) {
+                    fprintf(stderr, "mirror: packet %u: colorBack %u / %u, rp %x / %x, depth %u / %u\n", k,
+                            card[0].r2[0x60 / 4], other.r2[0x60 / 4], card[0].cmd[8 + 3], other.cmd[8 + 3],
+                            card[0].cmd[8 + 9], other.cmd[8 + 9]);
+                    abort();
+                }
+            }
+        }
+        assert(card[0].r2[0x60 / 4] == 19999 && other.r2[0x60 / 4] == 19999 && laps2 >= 3 &&
+               lent_now > trapped_now && card[0].fifo_mirror == &other);
+        printf("vsa100-view: a counted FIFO lent with the slave snooping (its ring %u page%s larger): %u laps, %u "
+               "words lent, %u trapped\n", extra, extra == 1 ? "" : "s", laps2, lent_now, trapped_now);
+        uint32_t off = 0;
+        assert(pt_vsa100_pair_mmio(&pair, 0, 0, M + 0x24, 4, 1, &off) == 1 &&
+               pt_vsa100_mmio(&other, 0, M + 0x24, 4, 1, &off) == 1);
+    }
     pt_vsa100_view(&card[0], NULL, 0, NULL, NULL);
     assert(pt_vsa100_pair_view_fault(&pair, 0x30000, 0) == 0);
     printf("vsa100-view: %u cases; %u accesses of BAR1 through the view, %u trapped\n", n, through_view, trapped);

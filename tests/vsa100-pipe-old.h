@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* The raster walk and the pixel pipeline as they were before pt_vsa100_pipe.h (b6-int1: iterators in doubles, the
- * pipeline reading the registers and the memory itself), unchanged but for the planes living in old_plane and the
- * name of old_fragment. tests/vsa100-pipe.c runs the model against it. */
+ * pipeline reading the registers and the memory itself), unchanged but for the planes living in old_plane, the
+ * name of old_fragment and spans trimmed to the clip rectangle (pt_vsa_tri_clip). The model is run against it. */
 static double old_plane[3][12];
 static unsigned ch(uint32_t v, unsigned c) {
     return (v >> (c * 8)) & 255;
@@ -149,8 +149,10 @@ static unsigned w16(double w) {
     }
     return clamp((int)((exp << 12) | ((~q >> 3) & 4095)) + 1, 65535);
 }
-static unsigned fog_alpha(const uint32_t *r, unsigned wz, unsigned zhi, unsigned a, int x, int y) {
+static unsigned fog_alpha(const uint32_t *r, unsigned wz, unsigned zhi, unsigned a, unsigned wi, int x, int y) {
     unsigned mode = r[FOG];
+    if ((mode & 24) == 24) /* the iterated W, as the model */
+        return wi;
     if (mode & 16)
         return zhi;
     if (mode & 8)
@@ -285,7 +287,7 @@ static int old_fragment(PtVsa100 *v, int x, int y, uint32_t iter, uint32_t tex, 
     uint32_t old = ((fbz & 512) || (alpha & 16)) ? loadword(v, ca, n) : 0;
     uint32_t dst = rm == 2 ? old : expand16(old, rm == 1);
     unsigned da = rm == 0 ? (fbz & (1u << 18) ? aux & 255 : 255) : dst >> 24;
-    unsigned fa = fog_alpha(r, wz, za, ia, x, y);
+    unsigned fa = fog_alpha(r, wz, za, ia, wi, x, y);
     uint32_t rgba = 0;
     for (unsigned c = 0; c < 4; c++) {
         unsigned ss[] = {ch(iter, c), ch(r[COLOR1], c), ia, c1a, 0, 0, 0, 0};
@@ -451,6 +453,10 @@ static int walk_once(PtVsa100 *v, Point a, Point b, Point c, int sign) {
             int x = area > 0 ? i : x1 - (i - x0);
             int px = x * 16 + 8, py = y * 16 + 8;
             if (!covers(a, b, px, py) || !covers(b, c, px, py) || !covers(c, a, px, py))
+                continue;
+            uint32_t cx = v->r3[CLIPX], cy = v->r3[CLIPY];
+            if ((v->r3[FBZ] & 1) && !(x >= (int)(cx >> 16 & 4095) && x < (int)(cx & 4095) &&
+                                      y >= (int)(cy >> 16 & 4095) && y < (int)(cy & 4095)))
                 continue;
             double attr[12];
             int dx = x - ax, dy = y - ay;

@@ -4,6 +4,7 @@
 #include "vsa100_pixel.h"
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static float real32(uint32_t n) {
@@ -20,12 +21,15 @@ static int32_t signbits(uint32_t val, unsigned b) {
     uint32_t m = 1u << (b - 1);
     return (int32_t)((val & (m - 1)) - (val & m));
 }
-/* Coordinates become 12.4 two's complement in 16 bits (Napalm 8.x): the setup unit keeps the low 16 bits, so Glide's
- * snap bias 3 << 18 (Glide 2.4 Programming Guide 14.1) vanishes. UT and Carmageddon add it and never subtract. */
+/* Coordinates become 13.4 two's complement in 17 bits (3dfx's H5 H3DEFS.H: SST_XY_SIZE 17; its C simulator masks vA.x
+ * with 0x1ffff): the setup unit keeps the low 17 bits, so Glide's snap bias 3 << 18 (Glide 2.4 Programming Guide 14.1)
+ * vanishes - UT and Carmageddon add it and never subtract - and the 3dfx Direct3D driver's guard band (x -200 to 2048,
+ * y -200 to 1536, plus the pixel centre) fits: with 16 bits, Direct3D's software T&L sent x 2048.5, which became
+ * -2047.5, and its triangles at the band's right edge were stretched across the screen. */
 static int coord(double f, int *out) {
     if (!isfinite(f) || fabs(f) >= 0x1p40)
         return 0;
-    *out = signbits((uint32_t)(int64_t)floor(f * 16 + 0.5), 16);
+    *out = signbits((uint32_t)(int64_t)floor(f * 16 + 0.5), 17);
     return 1;
 }
 /* The fraction bits a plane is kept with, and those the hardware iterator has: Z has 4 at 32 bpp. S and T keep 32
@@ -121,7 +125,7 @@ static int walk_once(PtVsa100 *v, Point a, Point b, Point c, int sign) {
     }
     pt_vsa100_view_reclaim(v); /* walked here, the triangle writes the card's memory: the CPU's view goes stale */
     s.stipple = v->r3[STIPPLE]; /* the batch before this triangle may have stepped it */
-    PtVsaBox box = pt_vsa_tri_box(&t);
+    PtVsaBox box = pt_vsa_tri_clip(pt_vsa_tri_box(&t), s.fbz, s.clip_x, s.clip_y);
     PtVsaTmuTable table[2]; /* s.tmu[i].table is i */
     for (unsigned i = 0; textured && i <= pt_vsa_tex_first(&s); i++)
         table[i] = v->texture.unit[i].table;
@@ -134,11 +138,11 @@ static int walk_once(PtVsa100 *v, Point a, Point b, Point c, int sign) {
             uint32_t tex = 0;
             if (textured) {
                 PtVsaTexColor c = pt_vsa_tri_texture(&t, &s, table, v->ram, x, y, it.rgba);
-                if (!c.ok) {
+                if (!c.ok && !v->preview_texels) {
                     pt_vsa100_reject(v, PT_VSA_TEXTURE, 0x300u | c.color << 12, 0);
                     return 0;
                 }
-                tex = c.color;
+                tex = c.ok ? c.color : 0;
             }
             pt_vsa_count(v, PIX_IN);
             if (!pt_vsa_fragment(v, &s, x, y, it.rgba, tex, it.z, it.w, 0))
@@ -196,6 +200,13 @@ static int setup(PtVsa100 *v, int begin) {
         double a = real32(r[key]);
         current.attr[i] = isnan(a) ? 0 : fmax(-2147483648., fmin(2147483648., a));
     }
+    /* Two pixels per clock: what goes to one TMU goes to both (as register writes do, pt_vsa100_3d), so TMU1's S, T
+     * and W - the set 3dfx's OpenGL sends with its texture on TMU1 - are TMU0's too. */
+    int two = (r[COMBINE] & (1u << 29)) && !(v->io[5] & (1u << 18));
+    if (two && (mode & 128))
+        current.attr[6] = current.attr[9], current.attr[7] = current.attr[10];
+    if (two && (mode & 64))
+        current.attr[8] = current.attr[11];
     if (begin) {
         g->vertices = 1;
         g->parity = 0;
@@ -206,12 +217,25 @@ static int setup(PtVsa100 *v, int begin) {
         g->vertex[g->vertices++] = current;
         return 1;
     }
+    /* The vertex this one replaces is chosen now, by the mode now: the oldest in a strip, the second oldest in a fan
+     * (86Box vid_voodoo_reg.c SST_sDrawTriCMD). A quad started as a fan and continued as a strip in the next packet 3
+     * lost its second triangle when the choice was made as the previous triangle was drawn. */
+    /* The winding a strip's culling expects flips each time a strip-mode vertex replaces the oldest; a fan's vertex
+     * keeps it, and only sSetupMode bit 19 sets it aside (3dfx's H5 C simulator: GO.C, SETUP.C). The 3dfx Direct3D
+     * driver goes on one strip in fan and in strip mode by turns: flipping it at every triangle and ignoring it in fan
+     * mode culled most of a long strip. */
+    if (g->vertices == 3) {
+        if (!(mode & (1u << 16))) {
+            g->vertex[0] = g->vertex[1];
+            g->parity ^= 1;
+        }
+        g->vertex[1] = g->vertex[2];
+    }
     PtVsaVertex a = g->vertex[0], b = g->vertex[1], c = current;
-    g->vertex[0] = (mode & (1u << 16)) ? a : b;
-    g->vertex[1] = c;
+    g->vertex[2] = c;
+    g->vertices = 3;
     double dx = b.x - a.x, dy = b.y - a.y, ex = c.x - a.x, ey = c.y - a.y, area = dx * ey - dy * ex;
-    unsigned invert = (mode & ((1u << 16) | (1u << 19))) ? 0 : g->parity;
-    g->parity ^= 1;
+    unsigned invert = (mode & (1u << 19)) ? 0 : g->parity;
     if (!area || ((mode & (1u << 17)) && ((area < 0) ^ invert) == ((mode >> 18) & 1)))
         return 1;
     for (unsigned i = 0; i < 12; i++) {
@@ -222,6 +246,8 @@ static int setup(PtVsa100 *v, int begin) {
             m |= 8 | 16;
         if (i == 9 || i == 10)
             m |= 32;
+        if (two && i >= 6 && i <= 8)
+            m |= mask[i + 3];
         if (!(m & mode))
             continue;
         double p = b.attr[i] - a.attr[i], q = c.attr[i] - a.attr[i];
@@ -253,6 +279,10 @@ void pt_vsa100_swap_tick(PtVsa100 *v) {
             break;
         uint64_t since = tick - g->last_swap;
         v->r3[HISTORY] = (v->r3[HISTORY] << 4) | (since > 15 ? 15 : (unsigned)since);
+        if ((cmd & 1024) && v->io[0xe4 / 4] != (entry[1] & 0x3ffffff))
+            g->before[0] = v->io[0xe4 / 4] | 0x80000000u;
+        if (!(cmd & 512) && v->io[0xfc / 4] != (entry[2] & 0x3ffffff))
+            g->before[1] = v->io[0xfc / 4] | 0x80000000u;
         if (cmd & 1024)
             v->io[0xe4 / 4] = entry[1] & 0x3ffffff;
         if (!(cmd & 512)) {
@@ -273,6 +303,16 @@ static int stalled(PtVsa100 *v) {
     if (!(v->intr & 0x800))
         v->raster.irq_wait = 0;
     return v->raster.irq_wait || v->raster.swaps >= ((v->io[7] & (1u << 11)) ? 2u : 1u);
+}
+int pt_vsa100_draw_reg(unsigned reg) {
+    switch (reg) {
+    case SLI: case CHIPMASK: case NOP: case SWAP: case PENDING: case DESKTOP: case OVERLAY_L: case OVERLAY_R:
+    case USER_IRQ: case PIX_IN: case CHROMA_FAIL: case DEPTH_FAIL: case ALPHA_FAIL: case PIX_OUT: case ST_FAIL:
+    case HISTORY: case TRI_COUNT:
+        return 0;
+    default:
+        return 1;
+    }
 }
 int pt_vsa100_lfb_stalled(PtVsa100 *v) { /* an LFB write would wait for a swap (pt_vsa100_lfb3d_peek) */
     return stalled(v);
@@ -315,16 +355,21 @@ int pt_vsa100_3d(PtVsa100 *v, uint32_t off, unsigned size, int write, uint32_t *
         if (reg < 0x40 && slot >= 8)
             reg = (reg & 32) + 8 + (slot - 8) / 3 + 8 * ((slot - 8) % 3);
     }
-    if (write && reg != CHIPMASK && !(r[CHIPMASK] & (1u << (v->raster.chip_id & 31))))
+    if (write && reg != CHIPMASK && !(r[CHIPMASK] & (1u << (v->raster.chip_id & 31)))) {
+        if ((v->exec_lead || v->exec_follow) && pt_vsa100_draw_reg(reg))
+            v->exec_skips++; /* the other chip of the pair may take it: their states part (PtVsa100.exec_skips) */
         return 1;
+    }
     int swizzle = !!(a & (1u << 20));
     /* The batch's pixels are due at a swap (a fill joins the batch or draws it first: pt_vsa_fill), its counters when
      * one is read or nopCMD clears them (bit 0), the stipple register when it is read or written while the batch's
      * triangles step it. Any nopCMD and stipple write drew it: Unreal's batches were drawn for them 34 192 times in
      * 2 212 frames once 2D writes no longer did (b6-029d). */
     uint32_t value = write ? (swizzle ? __builtin_bswap32(*word) : *word) : 0;
-    if (write && (reg == SWAP || (reg == NOP && (value & 1))))
-        pt_vsa100_gpu_flush_for(v, reg == SWAP ? PT_VSA_FLUSH_SWAP : PT_VSA_FLUSH_NOP);
+    if (write && reg == SWAP)
+        pt_vsa100_gpu_flush_for(v, PT_VSA_FLUSH_SWAP);
+    else if (write && reg == NOP && (value & 1))
+        pt_vsa100_gpu_clear_counts(v); /* no wait for the GPU: the counts before are dropped */
     else if (write && reg == STIPPLE)
         pt_vsa100_gpu_stipple(v);
     else if (!write && ((reg >= PIX_IN && reg <= PIX_OUT) || reg == ST_FAIL || reg == STIPPLE))
@@ -421,7 +466,7 @@ int pt_vsa100_3d(PtVsa100 *v, uint32_t off, unsigned size, int write, uint32_t *
                         r[SETUP], r[VX], r[VY]);
                 for (unsigned i = RED; i <= VY + 13; i++)
                     fprintf(stderr, " %08x", r[i]);
-                fputc('\n', stderr);
+                fprintf(stderr, " refused %03x=%08x\n", v->raster.refused_reg, v->raster.refused_value);
             }
             goto reject;
         }

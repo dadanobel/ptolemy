@@ -28,7 +28,17 @@ static uint32_t frame_hash(const char *dir, unsigned c, uint32_t frame) {
         return h;
     for (size_t i = 0; i < 4ull * d.width * d.height; i++)
         h = (h ^ rgba[i]) * 16777619u;
-    if (dir) {
+    static long first = -1, last = -1, step = 1;
+    if (first < 0) { /* PT_VSA_REPLAY_FRAMES=FIRST-LAST[/STEP]: only those frames (every STEP-th) go to FRAMES-DIR */
+        const char *range = getenv("PT_VSA_REPLAY_FRAMES");
+        first = 0, last = 0x7fffffff;
+        int got = range ? sscanf(range, "%ld-%ld/%ld", &first, &last, &step) : 0;
+        if (got < 2)
+            first = 0, last = 0x7fffffff;
+        if (got < 3 || step < 1)
+            step = 1;
+    }
+    if (dir && frame >= first && frame <= last && (frame - first) % step == 0) {
         char path[1024];
         snprintf(path, sizeof path, "%s/chip%u-%06u.ppm", dir, c, frame);
         FILE *o = fopen(path, "wb");
@@ -61,6 +71,12 @@ int main(int argc, char **argv) {
         !pt_vsa100_init(&chip[1], ram[1], PT_VSA_RAM, NULL, 0, NULL, 0) ||
         !pt_vsa100_pair_attach(&pair, &chip[0], &chip[1]))
         return 1;
+    if (getenv("PT_VSA_REPLAY_APART")) /* each chip runs its own FIFO (PtVsa100Pair.run_by_one off) */
+        pair.run_by_one = 0;
+    chip[0].preview_filter4 = chip[1].preview_filter4 = 1; /* as the engine shows it (src/firmware.c) */
+    chip[0].preview_texels = chip[1].preview_texels = 1;
+    chip[0].preview_clip = chip[1].preview_clip = 1; /* as the engine shows it (src/firmware.c) */
+    pair.snoop_bar0 = !getenv("PT_VSA_REPLAY_SNOOP_INIT"); /* as the engine (src/firmware.c) */
 #ifdef PT_VSA_GPU
     for (unsigned c = 0; c < 2; c++) {
         PtVsaGpuBackend metal;
@@ -100,6 +116,11 @@ int main(int argc, char **argv) {
                 break;
             uint32_t h = frame_hash(argc == 3 ? argv[2] : NULL, r[0], r[1]);
             frames++;
+            static FILE *hashes;
+            if (!hashes && getenv("PT_VSA_REPLAY_HASHES")) /* every frame's hash, to compare two runs */
+                hashes = fopen(getenv("PT_VSA_REPLAY_HASHES"), "w");
+            if (hashes)
+                fprintf(hashes, "%u %u %08x\n", r[1], r[0], h);
             if (h != r[2] && differ++ < 10)
                 fprintf(stderr, "frame %u of chip %u: recorded %08x, repeated %08x\n", r[1], r[0], r[2], h);
         } else {
@@ -108,12 +129,23 @@ int main(int argc, char **argv) {
         }
     }
     pclose(f);
+    for (unsigned c = 0; c < 2; c++) { /* the counters as the guest would read them */
+        pt_vsa100_gpu_flush(&chip[c]);
+        printf("chip %u counters:", c);
+        static const unsigned regs[] = {0x53, 0x54, 0x55, 0x56, 0x57, 0x7f, 0x97}; /* fbiPixelsIn..Out, stencil, tris */
+        for (unsigned i = 0; i < 7; i++)
+            printf(" %06x", chip[c].r3[regs[i]]);
+        printf(" stipple %08x\n", chip[c].r3[0x50]);
+    }
     printf("vsa100-replay: %llu writes, %llu service steps (%llu calls short), %llu frames, %llu differ; chip 0: "
            "triangles %u, swaps %llu\n", writes, steps, short_service, frames, differ, chip[0].r3[0x97],
            (unsigned long long)chip[0].raster.swaps_done);
     for (unsigned c = 0; c < 2; c++) {
         PtVsaGpuStats s;
         pt_vsa100_gpu_stats(&chip[c], &s);
+        printf("chip %u: %llu triangles drawn for both chips; run by one: %u, 3D writes one chip took: %u; copies "
+               "given back %llu, relaid %llu\n", c, (unsigned long long)s.shared, pair.exec, chip[c].exec_skips,
+               (unsigned long long)s.give_backs, (unsigned long long)s.relaid);
         if (s.batches)
             printf("chip %u: %llu triangles, %llu of them textured, in %llu batches (%llu drawn on the CPU); left to "
                    "the walk: texture %llu, stipple %llu, AA %llu, SLI %llu, outside the buffers %llu\n",

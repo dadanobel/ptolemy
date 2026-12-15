@@ -9,7 +9,7 @@ using namespace metal;
 #include "pt_vsa100_pipe.h"
 
 // the records lie in the buffers as the model wrote them (vsa100_gpu.c asserts the same sizes)
-static_assert(sizeof(PtVsaTri) == 328 && sizeof(PtVsaState) == 408 && sizeof(PtVsaTmuTable) == 1120,
+static_assert(sizeof(PtVsaTri) == 328 && sizeof(PtVsaState) == 412 && sizeof(PtVsaTmuTable) == 1120,
               "the records of a batch are shared with the CPU");
 
 struct PtVsaTarget {
@@ -45,11 +45,36 @@ fragment PtVsaWords pt_vsa_pixel(PtVsaCorner in [[stage_in]], uint old_color [[c
     const device PtVsaTri *t = &tris[in.triangle]; /* the records in place, not copied per pixel */
     PtVsaPixel p = pt_vsa_pipe_surface(t, &states[t->state], tables, ram, int(in.position.x), int(in.position.y),
                                        old_color, old_aux);
-    for (uint k = 0; k < 6; k++)
-        if (p.flags & (uint(PT_VSA_PX_CHROMA_FAIL) << k))
-            atomic_fetch_add_explicit(&add[k], 1, memory_order_relaxed);
-    if (p.flags & PT_VSA_PX_ADVANCE)
-        atomic_fetch_add_explicit(&add[PT_VSA_ADD_STIPPLE], 1, memory_order_relaxed);
+    // the master's rows, the slave's, or both chips' (twins); pixels in: each chip counts every row's. Summed over the
+    // SIMD group first, one atomic add a group and counter: two or three adds to the same few words for every pixel
+    // were most of a batch's GPU time.
+    uint sli = states[t->state].sli, partner = pt_vsa_partner_row(sli, int(in.position.y));
+    uint twin = (sli & PT_VSA_SLI_TWIN) != 0;
+    // a helper lane (a pixel the GPU runs only for its neighbours) counts nothing - its own adds were dropped -
+    // and the adds come from the first lane that is none
+    uint real = simd_is_helper_thread() ? 0u : 1u;
+    bool lead = real && simd_prefix_exclusive_sum(real) == 0;
+    for (uint k = 0; k < 6; k++) {
+        uint hit = real && (p.flags & (uint(PT_VSA_PX_CHROMA_FAIL) << k)) != 0;
+        uint both = twin || (k == uint(PT_VSA_ADD_IN) && (sli & PT_VSA_SLI_SHARED));
+        uint mine = simd_sum(hit && (!partner || both) ? 1u : 0u);
+        uint theirs = simd_sum(hit && (partner || both) ? 1u : 0u);
+        if (lead) {
+            if (mine)
+                atomic_fetch_add_explicit(&add[k], mine, memory_order_relaxed);
+            if (theirs)
+                atomic_fetch_add_explicit(&add[k + PT_VSA_ADD_PARTNER], theirs, memory_order_relaxed);
+        }
+    }
+    uint step = real && (p.flags & PT_VSA_PX_ADVANCE) != 0;
+    uint steps = simd_sum(step && (!partner || twin) ? 1u : 0u);
+    uint partner_steps = simd_sum(step && (partner || twin) ? 1u : 0u);
+    if (lead) {
+        if (steps)
+            atomic_fetch_add_explicit(&add[PT_VSA_ADD_STIPPLE], steps, memory_order_relaxed);
+        if (partner_steps)
+            atomic_fetch_add_explicit(&add[PT_VSA_ADD_PARTNER_STIPPLE], partner_steps, memory_order_relaxed);
+    }
     PtVsaWords out; // a pixel the pipeline leaves alone gets its old words back
     out.color = p.color;
     out.aux = p.aux;

@@ -998,7 +998,7 @@ func hostScreen(_ name: String? = nil) -> HostScreen? {
 func settingsAlert(_ item: Installation) -> (
     alert: NSAlert, profile: NSPopUpButton, screen: NSPopUpButton, cpu: NSPopUpButton, gpu: NSPopUpButton, vram: NSPopUpButton,
     ram: NSPopUpButton, disk: NSTextField,
-    display: NSPopUpButton, upscale: NSButton, scale: NSPopUpButton
+    display: NSPopUpButton, upscale: NSButton, scale: NSPopUpButton, ssh: NSPopUpButton, sshPort: NSTextField
 ) {
     let alert = NSAlert()
     alert.messageText = "Settings for \(item.name)"
@@ -1048,6 +1048,18 @@ func settingsAlert(_ item: Installation) -> (
     let scale = NSPopUpButton()
     scale.addItems(withTitles: renderScales.map { $0 == "1" ? "As the System Draws" : "\($0)× Sharper" })
     scale.selectItem(at: renderScales.firstIndex(of: item.renderScale ?? defaultRenderScale) ?? 0)
+    /* Remote Login: Mac OS X's SSH server reached from the Mac (or every network it is on) at the port given. */
+    let ssh = NSPopUpButton()
+    ssh.addItems(withTitles: ["Off", "This Mac Only", "All Networks"])
+    ssh.selectItem(at: item.ssh.flatMap { sshHosts.firstIndex(of: $0) }.map { $0 + 1 } ?? 0)
+    ssh.toolTip = "Forwards a port of this Mac to the machine's SSH server (turn on Remote Login in its Sharing "
+        + "preferences). All Networks: reachable from other computers on your networks too, VPN and tailnet included."
+    let sshPort = NSTextField(string: String(item.sshPort ?? 2222))
+    sshPort.widthAnchor.constraint(equalToConstant: 64).isActive = true
+    let portLabel = NSTextField(labelWithString: "Port:")
+    portLabel.textColor = .secondaryLabelColor
+    let remote = NSStackView(views: [ssh, portLabel, sshPort])
+    remote.spacing = 6
     let disk = NSTextField(string: String(item.diskGiB))
     disk.widthAnchor.constraint(equalToConstant: 64).isActive = true
     func head(_ s: String) -> NSTextField {
@@ -1067,7 +1079,7 @@ func settingsAlert(_ item: Installation) -> (
         [head("Profile:"), profile], [head("Show On:"), screen], [head("Processor:"), cpu], [head("Graphics:"), gpu],
         [head("Video Memory:"), vram], [head("Memory:"), memory], [head("Display:"), display], [head("Picture:"), upscale],
         [head("3D Graphics:"), scale],
-        [head("Disk:"), size],
+        [head("Disk:"), size], [head("Remote Login:"), remote],
     ])
     grid.rowSpacing = 10
     grid.columnSpacing = 8
@@ -1075,6 +1087,7 @@ func settingsAlert(_ item: Installation) -> (
     grid.rowAlignment = .firstBaseline
     grid.row(at: 1).isHidden = NSScreen.screens.count < 2
     grid.row(at: 4).isHidden = vramChoices(item).isEmpty  // Video Memory
+    grid.row(at: 10).isHidden = item.installerIdentity.classic  // Remote Login: Mac OS 9 has no SSH server
     grid.frame = NSRect(origin: .zero, size: grid.fittingSize)
     profile.setAccessibilityLabel("Display profile")
     screen.setAccessibilityLabel("The Mac display the machine shows on")
@@ -1086,8 +1099,10 @@ func settingsAlert(_ item: Installation) -> (
     display.setAccessibilityLabel("Display mode at startup")
     upscale.setAccessibilityLabel("Smooth a picture shown larger than the guest draws it, with MetalFX")
     scale.setAccessibilityLabel("How much larger than the system asks its 3D graphics are drawn")
+    ssh.setAccessibilityLabel("Remote Login: where the machine's SSH server can be reached from")
+    sshPort.setAccessibilityLabel("Remote Login port on this Mac")
     alert.accessoryView = grid
-    return (alert, profile, screen, cpu, gpu, vram, ram, disk, display, upscale, scale)
+    return (alert, profile, screen, cpu, gpu, vram, ram, disk, display, upscale, scale, ssh, sshPort)
 }
 
 /* The menu bar: the commands of the window with their shortcuts, and the standard application, edit, view and window menus. */
