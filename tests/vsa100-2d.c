@@ -206,7 +206,8 @@ static void host(void) {
     write_reg(0x80, 0xff665544);
     assert(!memcmp(ram, (uint8_t[]){0x11, 0x22, 0x33, 0x44, 0x55, 0x66}, 6));
 }
-/* Chapter 7: srcXY selects the first pixel, packing determines subsequent row starts. */
+/* Chapter 7: srcXY selects the first pixel, packing determines subsequent row starts. By the stride register each
+ * span starts on a new dword of the stream, the stride on from the previous span's first pixel within it. */
 static void host_row_offset(void) {
     uint8_t stream[64];
     for (unsigned i = 0; i < sizeof stream; i++)
@@ -228,18 +229,23 @@ static void host_row_offset(void) {
                     write_reg(0x64, 0xcc);
                     write_reg(0x68, xy(width, 3));
                     write_reg(0x70, 0xcc000003);
-                    for (unsigned at = 0; at * 8 < origin + 16 * stride + width * bits; at += 4) {
+                    unsigned end = pack ? origin + 16 * stride + width * bits : 3 * 128u;
+                    for (unsigned at = 0; at + 4 <= sizeof stream && at * 8 < end; at += 4) {
                         uint32_t word = stream[at] | (uint32_t)stream[at + 1] << 8 |
                                         (uint32_t)stream[at + 2] << 16 | (uint32_t)stream[at + 3] << 24;
                         write_reg(0x80, word);
                     }
-                    for (unsigned y = 0; y < 3; y++)
+                    unsigned row_start = 0, row_origin = origin; /* by the stride register: dword-aligned spans */
+                    for (unsigned y = 0; y < 3; y++) {
                         for (unsigned x = 0; x <= width; x++) {
-                            unsigned bit = origin + y * stride * 8 + x * bits;
+                            unsigned bit = pack ? origin + y * stride * 8 + x * bits : row_start * 8 + row_origin + x * bits;
                             unsigned v = stream[bit / 8];
                             unsigned expected = sf ? v : (v & (128u >> (bit & 7))) ? 0xcc : 0x33;
                             assert(ram[y * 32 + x] == (x == width ? 0 : expected));
                         }
+                        row_start += (row_origin + width * bits + 31) / 32 * 4;
+                        row_origin = (row_origin + stride * 8) & 31;
+                    }
                 }
 }
 
@@ -288,7 +294,9 @@ static void state(void) {
     }
     write_reg(0x70, 0x100); /* NOP. */
     uint32_t val = 0;
-    assert(pt_vsa100_2d(&card, 0x74, 4, 1, &val) == 0);
+    /* reserved 74h-7Ch: a write is taken and kept nowhere (Glide's 2D NOP writes 78h), a read is not answered */
+    assert(pt_vsa100_2d(&card, 0x74, 4, 1, &val) == 1 && pt_vsa100_2d(&card, 0x78, 4, 1, &val) == 1);
+    assert(pt_vsa100_2d(&card, 0x74, 4, 0, &val) == 0);
     assert(pt_vsa100_2d(&card, 0x80, 4, 0, &val) == -2);
 }
 static void dram_ports(void) {

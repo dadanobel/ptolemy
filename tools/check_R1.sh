@@ -22,6 +22,8 @@ clang $CF -Iinclude tests/r1-network.c src/platform.c -pthread -o build/r1/test-
 ASAN_OPTIONS=halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 build/r1/test-network
 clang $CF -Iinclude tests/r1-tcp.c src/platform.c -pthread -o build/r1/test-tcp
 ASAN_OPTIONS=halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 build/r1/test-tcp
+clang $CF -Iinclude tests/r1-forward.c src/platform.c -pthread -o build/r1/test-forward
+ASAN_OPTIONS=halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 build/r1/test-forward
 clang $CF -Iinclude tests/web.c src/web.c -o build/r1/test-web
 ASAN_OPTIONS=halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 build/r1/test-web
 clang $CF -Iinclude tests/r1-export-agent.c src/agent.c src/export.c src/optics/diagnostics.c -pthread -o build/r1/test-export-agent

@@ -15,7 +15,7 @@
 #define PT_VSA_TABLE static const
 #endif
 /* A read-only record passed by address: in the shader the address of the record in its buffer (Metal wants the
- * address space of every pointer named; a copy per pixel - 328 bytes of triangle, 408 of state - would live in the
+ * address space of every pointer named; a copy per pixel - 328 bytes of triangle, 412 of state - would live in the
  * thread's stack). PT_VSA_MEM: the card's memory, PT_VSA_MEM_BYTES of it; PT_VSA_TABLES: the palettes and NCC tables
  * the states of a batch name. Both are buffers of the shader. */
 #ifdef __METAL_VERSION__
@@ -50,6 +50,7 @@ typedef struct PtVsaState {
     uint32_t y_origin; /* renderMode bits 3-14 or vidDesktopOverlay's, already chosen */
     uint32_t fog_table[32];
     PtVsaTmuState tmu[2]; /* of a state with textures (fbzColorPath bit 27): the units it samples; else zero */
+    uint32_t preview_texels; /* the card's preview_texels: a texel the units refuse is 0 (pt_vsa_pipe_triangle) */
 } PtVsaState;
 enum {
     PT_VSA_PLANES = 12
@@ -148,8 +149,19 @@ PT_VSA_FN int pt_vsa_rect(uint32_t xx, uint32_t yy, int x, int y) {
     return x >= (int)((xx >> 16) & 4095) && x < (int)(xx & 4095) && y >= (int)((yy >> 16) & 4095) &&
            y < (int)(yy & 4095);
 }
+/* A batch drawn for both chips of an SLI pair (vsa100_gpu.c, pt_vsa_gpu_triangle): the master's sliCtrl with this bit
+ * - the pipeline draws every row, and counts the rows the master does not keep as the slave's (pt_vsa_partner_row). */
+#define PT_VSA_SLI_SHARED 0x80000000u
+/* ... drawn for both chips the same, SLI off on both (their clears): every row is both chips', counted for each. */
+#define PT_VSA_SLI_TWIN 0x40000000u
 PT_VSA_FN int pt_vsa_owns_line(uint32_t sli, int y) {
-    return !(sli & (1u << 26)) || (((unsigned)y & (sli & 255)) == ((sli >> 8) & 255));
+    return !(sli & (1u << 26)) || (sli & PT_VSA_SLI_SHARED) ||
+           (((unsigned)y & (sli & 255)) == ((sli >> 8) & 255));
+}
+/* 1: row y of a batch drawn for both chips is the slave's - its counts are the slave's (PT_VSA_ADD_PARTNER). */
+PT_VSA_FN unsigned pt_vsa_partner_row(uint32_t sli, int y) {
+    return (sli & PT_VSA_SLI_SHARED) && !(sli & PT_VSA_SLI_TWIN) &&
+           (((unsigned)y & (sli & 255)) != ((sli >> 8) & 255));
 }
 PT_VSA_FN int pt_vsa_second_clip(PT_VSA_IN(PtVsaState) s, int x, int y) {
     return !(s->clip_x1 >> 31) || (pt_vsa_rect(s->clip_x1, s->clip_y1, x, y) != (int)(s->clip_y1 >> 31));
@@ -214,10 +226,15 @@ PT_VSA_FN unsigned pt_vsa_w16(int64_t w) {
     }
     return pt_vsa_clamp((int)((exp << 12) | ((~q >> 3) & 4095)) + 1, 65535);
 }
-/* The fog factor (0-255) by fogMode: Z's high byte (bit 4), iterated alpha (bit 3), or the fog table at W or Z (wz),
- * between two entries by its delta, dithered with bit 6. */
-PT_VSA_FN unsigned pt_vsa_fog_alpha(PT_VSA_IN(PtVsaState) s, unsigned wz, unsigned zhi, unsigned a, int x, int y) {
+/* The fog factor (0-255) by fogMode[4:3]: the fog table at W or Z (wz, between two entries by its delta, dithered
+ * with bit 6), iterated alpha (1), Z's high byte (2) or the iterated W, clamped as the local alpha's W is (3; MAME's
+ * voodoo_render "iterated W"). Fogged by Z instead, terrain with its Z near the far plane is the fog colour from edge
+ * to edge. */
+PT_VSA_FN unsigned pt_vsa_fog_alpha(PT_VSA_IN(PtVsaState) s, unsigned wz, unsigned zhi, unsigned a, unsigned wi, int x,
+                                    int y) {
     unsigned mode = s->fog;
+    if ((mode & 24) == 24)
+        return wi;
     if (mode & 16)
         return zhi;
     if (mode & 8)
@@ -321,6 +338,21 @@ PT_VSA_FN PtVsaBox pt_vsa_tri_box(PT_VSA_IN(PtVsaTri) t) {
     b.y1 = (pt_vsa_max3(t->xy[1], t->xy[3], t->xy[5]) - 8) >> 4;
     b.x0 = b.x0 < 0 ? 0 : b.x0;
     b.y0 = b.y0 < 0 ? 0 : b.y0;
+    return b;
+}
+/* The box inside the clip rectangle when fbzMode enables it (bit 0). The card clips a triangle's spans before it walks
+ * them: a pixel outside the rectangle is not a pixel of the triangle - not counted in fbiPixelsIn, no texel fetched.
+ * Without this every triangle past the buffer's edge (a sky or ground drawn wider than the screen) was left to the
+ * walk on the CPU. */
+PT_VSA_FN PtVsaBox pt_vsa_tri_clip(PtVsaBox b, uint32_t fbz, uint32_t clip_x, uint32_t clip_y) {
+    if (fbz & 1) {
+        int x0 = (int)((clip_x >> 16) & 4095), x1 = (int)(clip_x & 4095) - 1;
+        int y0 = (int)((clip_y >> 16) & 4095), y1 = (int)(clip_y & 4095) - 1;
+        b.x0 = b.x0 < x0 ? x0 : b.x0;
+        b.y0 = b.y0 < y0 ? y0 : b.y0;
+        b.x1 = b.x1 > x1 ? x1 : b.x1;
+        b.y1 = b.y1 > y1 ? y1 : b.y1;
+    }
     return b;
 }
 /* A plane at a pixel: start + d/dx * dx + d/dy * dy, wrapping in 64 bits. */
@@ -450,7 +482,7 @@ PT_VSA_FN PtVsaPixel pt_vsa_pipe_pixel(PT_VSA_IN(PtVsaState) s, int x, int y, ui
     uint32_t old = pt_vsa_uses_color(s) ? old_color : 0;
     uint32_t dst = rm == 2 ? old : pt_vsa_expand16(old, rm == 1);
     unsigned da = rm == 0 ? (fbz & (1u << 18) ? aux & 255 : 255) : dst >> 24;
-    unsigned fa = pt_vsa_fog_alpha(s, wz, za, ia, x, y);
+    unsigned fa = pt_vsa_fog_alpha(s, wz, za, ia, wi, x, y);
     uint32_t rgba = 0;
     for (unsigned c = 0; c < 4; c++) {
         unsigned ss[8] = {pt_vsa_ch(iter, c), pt_vsa_ch(s->color1, c), ia, c1a, 0, 0, 0, 0};
@@ -562,6 +594,47 @@ PT_VSA_FN PtVsaMantissa pt_vsa_mantissa_square(uint64_t m) {
     r.m = r.more ? p.hi << 2 | p.lo >> 62 : p.hi << 3 | p.lo >> 61;
     return r;
 }
+/* floor((hi:lo) / b) in .hi and its remainder in .lo, for 0 < b and hi < b (the quotient fits 64 bits): a float estimate, refined
+ * with exact 128-bit products until the remainder lies in [0, b) - each step leaves about 2^-22 of the error, three or
+ * four in all. The bit-by-bit loop (64 steps) and the GPU's 64-bit division were most of a batch's time on the GPU,
+ * two to four of them a pixel. Past 16 steps, the loop. */
+PT_VSA_FN PtVsaWide pt_vsa_wide_div(uint64_t hi, uint64_t lo, uint64_t b) {
+    const float two64 = 18446744073709551616.0f;
+    float bf = (float)b, est = ((float)hi * two64 + (float)lo) / bf;
+    uint64_t q = est >= two64 ? ~(uint64_t)0 : (uint64_t)est;
+    PtVsaWide n, out;
+    n.hi = hi;
+    n.lo = lo;
+    for (unsigned step = 0; step < 16; step++) {
+        PtVsaWide p = pt_vsa_wide_mul(q, b);
+        int under = p.hi < hi || (p.hi == hi && p.lo <= lo); /* q * b <= n */
+        PtVsaWide d = pt_vsa_wide_distance(n, p);
+        if (under && !d.hi && d.lo < b) {
+            out.hi = q;
+            out.lo = d.lo;
+            return out;
+        }
+        uint64_t move = (uint64_t)(((float)d.hi * two64 + (float)d.lo) / bf);
+        move = move ? move : 1;
+        if (under)
+            q = q + move < q ? ~(uint64_t)0 : q + move;
+        else
+            q = move > q ? 0 : q - move;
+    }
+    uint64_t r = hi;
+    q = 0;
+    for (int i = 63; i >= 0; i--) { /* r < b <= 2^63: the shift loses nothing */
+        r = r << 1 | (lo >> i & 1);
+        q <<= 1;
+        if (r >= b) {
+            r -= b;
+            q |= 1;
+        }
+    }
+    out.hi = q;
+    out.lo = r;
+    return out;
+}
 /* floor(n * 2^shift / d) for shift < 64 and d != 0; what 63 bits cannot hold saturates. */
 PT_VSA_FN int64_t pt_vsa_quotient(int64_t n, unsigned shift, int64_t d) {
     int negative = (n < 0) != (d < 0);
@@ -569,18 +642,11 @@ PT_VSA_FN int64_t pt_vsa_quotient(int64_t n, unsigned shift, int64_t d) {
     uint64_t hi = shift ? a >> (64 - shift) : 0, lo = a << shift, q = 0, r = hi;
     if (hi >= b)
         q = limit;
-    else if (!hi) {
-        q = lo / b;
-        r = lo % b;
-    } else
-        for (int i = 63; i >= 0; i--) { /* r < b <= 2^63: the shift loses nothing */
-            r = r << 1 | (lo >> i & 1);
-            q <<= 1;
-            if (r >= b) {
-                r -= b;
-                q |= 1;
-            }
-        }
+    else {
+        PtVsaWide qr = pt_vsa_wide_div(hi, lo, b);
+        q = qr.hi;
+        r = qr.lo;
+    }
     if (q >= limit) {
         q = limit;
         r = 0;
@@ -681,15 +747,9 @@ PT_VSA_FN PtVsaRho pt_vsa_tex_rho(int64_t s, int64_t t, int64_t w, int64_t dsx, 
         unsigned lw = pt_vsa_bits(uw);
         PtVsaMantissa w2 = pt_vsa_mantissa_square(lw > 62 ? uw >> (lw - 62) : uw << (62 - lw));
         PtVsaMantissa w4 = pt_vsa_mantissa_square(w2.m);
-        uint64_t rest = m, q = 0;
-        for (int i = 0; i < 62; i++) {
-            q <<= 1;
-            if (rest >= w4.m) {
-                rest -= w4.m;
-                q |= 1;
-            }
-            rest <<= 1;
-        }
+        /* floor(m 2^61 / w^4): m < 2^62 and w4.m >= 2^61, so the high word m >> 3 is below the divisor (a 62-step
+         * loop before, a pixel and a texture unit at a time on the GPU) */
+        uint64_t q = pt_vsa_wide_div(m >> 3, m << 61, w4.m).hi;
         e -= 4 * ((int)lw - 1) + 2 * (int)w2.more + (int)w4.more;
         if (!(q >> 61)) {
             q <<= 1;
@@ -776,7 +836,7 @@ PT_VSA_FN unsigned pt_vsa_tex_extent(uint32_t mode, uint32_t lod, unsigned level
         return rows ? n : n * pt_vsa_tex_bytes(mode);
     if (rows)
         return (n + 3) / 4;
-    return fmt == 1 ? ((n + 7) / 8) * 16 : ((n + 3) / 4) * 16;
+    return fmt <= 1 ? ((n + 7) / 8) * 16 : ((n + 3) / 4) * 16; /* FXT1 and DXT1: 16 bytes per 8 texels */
 }
 /* With tLOD bit 19 the memory holds only the odd or only the even levels. */
 PT_VSA_FN int pt_vsa_tex_has_level(uint32_t lod, unsigned l) {
@@ -876,6 +936,81 @@ typedef struct PtVsaTexColor {
     int ok;
     uint32_t color;
 } PtVsaTexColor;
+/* FXT1 (3dfx; the compressed format 0 of Napalm 20.2): 16-byte blocks of 8 x 4 texels, the left and the right 4 x 4
+ * half, in four modes by bits 125-127 - CC_HI (00x: 7 colours between two RGB555 and transparent black, 3-bit
+ * indices), CC_CHROMA (010: four RGB555), CC_ALPHA (011: three ARGB5555, interpolated or not) and CC_MIXED (1xx: two
+ * colour pairs, one per half, with a sixth green bit). The block as four little-endian words; bits pos .. pos+len-1. */
+PT_VSA_FN unsigned pt_vsa_fxt1_bits(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3, unsigned pos, unsigned len) {
+    unsigned i = pos / 32;
+    uint32_t lo = i == 0 ? w0 : i == 1 ? w1 : i == 2 ? w2 : w3, hi = i == 0 ? w1 : i == 1 ? w2 : i == 2 ? w3 : 0;
+    return (unsigned)((((uint64_t)hi << 32) | lo) >> (pos % 32)) & ((1u << len) - 1);
+}
+PT_VSA_FN unsigned pt_vsa_fxt1_up5(unsigned c) {
+    return ((c & 31) * 255 + 15) / 31;
+}
+PT_VSA_FN unsigned pt_vsa_fxt1_up6(unsigned c, unsigned lsb) {
+    return ((((c & 31) << 1) | (lsb & 1)) * 255 + 31) / 63;
+}
+PT_VSA_FN unsigned pt_vsa_fxt1_lerp(unsigned n, unsigned t, unsigned c0, unsigned c1) {
+    return ((n - t) * c0 + t * c1 + n / 2) / n;
+}
+/* The texel at column x (0-7), row y (0-3) of a block, as ARGB8888. */
+PT_VSA_FN uint32_t pt_vsa_fxt1(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3, unsigned x, unsigned y) {
+#define FXB(pos, len) pt_vsa_fxt1_bits(w0, w1, w2, w3, (pos), (len))
+    unsigned mode = FXB(125, 3), t = (x & 3) + ((x & 4) ? 16 : 0) + (y & 3) * 4, r, g, b, a = 255;
+    if (mode < 2) { /* CC_HI */
+        unsigned k = FXB(t * 3, 3);
+        if (k == 7)
+            return 0;
+        unsigned b0 = pt_vsa_fxt1_up5(FXB(96, 5)), g0 = pt_vsa_fxt1_up5(FXB(101, 5)), r0 = pt_vsa_fxt1_up5(FXB(106, 5));
+        unsigned b1 = pt_vsa_fxt1_up5(FXB(111, 5)), g1 = pt_vsa_fxt1_up5(FXB(116, 5)), r1 = pt_vsa_fxt1_up5(FXB(121, 5));
+        b = pt_vsa_fxt1_lerp(6, k, b0, b1);
+        g = pt_vsa_fxt1_lerp(6, k, g0, g1);
+        r = pt_vsa_fxt1_lerp(6, k, r0, r1);
+    } else if (mode == 2) { /* CC_CHROMA */
+        unsigned k = FXB((t & 16 ? 32 : 0) + (t & 15) * 2, 2), c = FXB(64 + k * 15, 15);
+        b = pt_vsa_fxt1_up5(c);
+        g = pt_vsa_fxt1_up5(c >> 5);
+        r = pt_vsa_fxt1_up5(c >> 10);
+    } else if (mode == 3 && FXB(124, 1)) { /* CC_ALPHA, interpolated: the half's colour 0 or 2, and colour 1 */
+        unsigned right = !!(t & 16), k = FXB((right ? 32 : 0) + (t & 15) * 2, 2);
+        unsigned c0[4] = {FXB(right ? 94 : 64, 5), FXB(right ? 99 : 69, 5), FXB(right ? 104 : 74, 5),
+                          FXB(right ? 119 : 109, 5)};
+        unsigned c1[4] = {FXB(79, 5), FXB(84, 5), FXB(89, 5), FXB(114, 5)}, o[4];
+        for (unsigned i = 0; i < 4; i++)
+            o[i] = pt_vsa_fxt1_lerp(3, k, pt_vsa_fxt1_up5(c0[i]), pt_vsa_fxt1_up5(c1[i]));
+        b = o[0], g = o[1], r = o[2], a = o[3];
+    } else if (mode == 3) { /* CC_ALPHA, three colours as they are, index 3 transparent */
+        unsigned k = FXB((t & 16 ? 32 : 0) + (t & 15) * 2, 2);
+        if (k == 3)
+            return 0;
+        unsigned c = FXB(64 + k * 15, 15);
+        a = pt_vsa_fxt1_up5(FXB(109 + k * 5, 5));
+        b = pt_vsa_fxt1_up5(c);
+        g = pt_vsa_fxt1_up5(c >> 5);
+        r = pt_vsa_fxt1_up5(c >> 10);
+    } else { /* CC_MIXED: per half a colour pair, its sixth green bits glsb and selb */
+        unsigned right = !!(t & 16), k = FXB((right ? 32 : 0) + (t & 15) * 2, 2);
+        unsigned b0 = FXB(right ? 94 : 64, 5), g0 = FXB(right ? 99 : 69, 5), r0 = FXB(right ? 104 : 74, 5);
+        unsigned b1 = FXB(right ? 109 : 79, 5), g1 = FXB(right ? 114 : 84, 5), r1 = FXB(right ? 119 : 89, 5);
+        unsigned glsb = FXB(right ? 126 : 125, 1), selb = FXB(right ? 33 : 1, 1);
+        if (FXB(124, 1)) { /* 1-bit alpha: index 3 transparent, 1 the average */
+            if (k == 3)
+                return 0;
+            unsigned B0 = pt_vsa_fxt1_up5(b0), G0 = pt_vsa_fxt1_up5(g0), R0 = pt_vsa_fxt1_up5(r0);
+            unsigned B1 = pt_vsa_fxt1_up5(b1), G1 = pt_vsa_fxt1_up6(g1, glsb), R1 = pt_vsa_fxt1_up5(r1);
+            b = k == 0 ? B0 : k == 2 ? B1 : (B0 + B1) / 2;
+            g = k == 0 ? G0 : k == 2 ? G1 : (G0 + G1) / 2;
+            r = k == 0 ? R0 : k == 2 ? R1 : (R0 + R1) / 2;
+        } else {
+            b = pt_vsa_fxt1_lerp(3, k, pt_vsa_fxt1_up5(b0), pt_vsa_fxt1_up5(b1));
+            g = pt_vsa_fxt1_lerp(3, k, pt_vsa_fxt1_up6(g0, glsb ^ selb), pt_vsa_fxt1_up6(g1, glsb));
+            r = pt_vsa_fxt1_lerp(3, k, pt_vsa_fxt1_up5(r0), pt_vsa_fxt1_up5(r1));
+        }
+    }
+#undef FXB
+    return a << 24 | r << 16 | g << 8 | b;
+}
 /* Napalm 8.76, 20.2 and 3dfx Texus2 DXT encodings. The RGB block follows the alpha block. A block (8 or 16 bytes)
  * and a texel (1, 2 or 4) are aligned to their size inside a 128-byte tile row or a linear row, so their bytes are
  * consecutive in memory. */
@@ -883,7 +1018,7 @@ PT_VSA_FN PtVsaTexColor pt_vsa_tex_block(PT_VSA_IN(PtVsaTmuState) u, PT_VSA_TABL
                                          unsigned level, unsigned x, unsigned y) {
     unsigned f = (u->mode >> 8) & 15, n = f == 1 ? 8 : 16, slot = (y % 4) * 4 + x % 4;
     uint8_t block[16];
-    uint32_t p = pt_vsa_tex_address(u, level, (x / 4) * n, y / 4);
+    uint32_t p = pt_vsa_tex_address(u, level, f == 0 ? (x / 8) * 16 : (x / 4) * n, y / 4);
     PtVsaTexColor out;
     out.ok = 0;
     out.color = 0;
@@ -891,6 +1026,15 @@ PT_VSA_FN PtVsaTexColor pt_vsa_tex_block(PT_VSA_IN(PtVsaTmuState) u, PT_VSA_TABL
         return out;
     for (unsigned i = 0; i < n; i++)
         block[i] = ram[p + i];
+    if (f == 0) { /* FXT1: blocks of 8 x 4 */
+        uint32_t w[4];
+        for (unsigned i = 0; i < 4; i++)
+            w[i] = (uint32_t)block[4 * i] | (uint32_t)block[4 * i + 1] << 8 | (uint32_t)block[4 * i + 2] << 16 |
+                   (uint32_t)block[4 * i + 3] << 24;
+        out.ok = 1;
+        out.color = pt_vsa_fxt1(w[0], w[1], w[2], w[3], x % 8, y % 4);
+        return out;
+    }
     unsigned at = n - 8; /* of the RGB block */
     unsigned p0 = block[at] + 256u * block[at + 1], p1 = block[at + 2] + 256u * block[at + 3];
     unsigned index = ((unsigned)block[at + 4 + slot / 4] >> (2 * (slot & 3))) & 3;
@@ -1041,7 +1185,7 @@ PT_VSA_FN uint32_t pt_vsa_tex_combine(PT_VSA_IN(PtVsaTmuState) u, uint32_t sampl
 /* Whether the registers of a unit are ones the model samples with; otherwise no pixel of the unit is sampled. */
 PT_VSA_FN int pt_vsa_tex_usable(PT_VSA_IN(PtVsaTmuState) u) {
     unsigned fmt = (u->mode >> 8) & 15;
-    if (((u->mode >> 31) && (fmt == 0 || fmt > 3)) || fmt == 7 ||
+    if (((u->mode >> 31) && fmt > 3) || fmt == 7 ||
         (!(u->combine & (1u << 30)) && ((u->range >> 29) & 3) == 3))
         return 0;
     if ((u->base[0] & 1) && (u->lod & (1u << 19)))
@@ -1058,6 +1202,18 @@ PT_VSA_FN PtVsaTexColor pt_vsa_tex_unit(PT_VSA_IN(PtVsaTmuState) u, PT_VSA_TABLE
     no.color = 0;
     if (!pt_vsa_tex_usable(u) || ((u->mode & 1) && !p.w))
         return no;
+    /* tbig: S and T count 256 across LOD 0 as they do without it, LOD 0 being 2048 texels wide - one step of S is
+     * eight texels of LOD 0. Glide3 for Napalm keeps s_scale and t_scale at 256 for a texture larger than 256
+     * (grTexSource) and puts it at lodmin 2 for 512 (_g3LodXlat). Read as texels, an eighth of a 512x512 map was
+     * spread over the triangle, eight times magnified. */
+    if (u->lod & (1u << 30)) {
+        p.s *= 8;
+        p.t *= 8;
+        p.dsx *= 8;
+        p.dtx *= 8;
+        p.dsy *= 8;
+        p.dty *= 8;
+    }
     /* The level of detail decides the level, the blend, the detail factor and which of the two filters is used.
      * With one level to choose from and the same filter either way, the level is known without it. */
     PtVsaTexRange range = pt_vsa_tex_range(u->lod);
@@ -1135,17 +1291,17 @@ PT_VSA_FN PtVsaPixel pt_vsa_pipe_triangle(PT_VSA_IN(PtVsaTri) t, PT_VSA_IN(PtVsa
     out.color = old_color;
     out.aux = old_aux;
     out.flags = 0;
-    if (!pt_vsa_tri_covers(t, x, y))
-        return out;
+    if (!pt_vsa_tri_covers(t, x, y) || ((s->fbz & 1) && !pt_vsa_rect(s->clip_x, s->clip_y, x, y)))
+        return out; /* pt_vsa_tri_clip */
     PtVsaIter it = pt_vsa_tri_iter(t, s, x, y);
     uint32_t tex = 0;
     if (s->path & (1u << 27)) {
         PtVsaTexColor c = pt_vsa_tri_texture(t, s, tables, ram, x, y, it.rgba);
-        if (!c.ok) {
+        if (!c.ok && !s->preview_texels) {
             out.flags = PT_VSA_PX_REFUSED;
             return out;
         }
-        tex = c.color;
+        tex = c.ok ? c.color : 0;
     }
     PtVsaPixel p = pt_vsa_pipe_pixel(s, x, y, it.rgba, tex, it.z, it.w, old_color, old_aux, 0,
                                      t->flags & PT_VSA_TRI_SECONDARY);
@@ -1153,7 +1309,8 @@ PT_VSA_FN PtVsaPixel pt_vsa_pipe_triangle(PT_VSA_IN(PtVsaTri) t, PT_VSA_IN(PtVsa
     return p;
 }
 /* What a state needs that only the walk on the CPU has: 0 when the pipeline can run per pixel in any order. A
- * stipple register that rotates pixel by pixel while it masks, the two passes of AA and the line mapping of SLI;
+ * stipple register that rotates pixel by pixel while it masks and the line mapping of SLI (AA's two passes are two
+ * triangles of a batch, each into its own buffers: vsa100_gpu.c; PT_VSA_CPU_AA is what of AA it leaves to the walk);
  * PT_VSA_CPU_TEXTURE: a textured triangle the sampler may refuse a pixel of, or one whose texels lie in the pixels
  * it draws (vsa100_gpu.c finds those); PT_VSA_CPU_RANGE: a triangle outside the buffers. */
 enum {
@@ -1164,12 +1321,20 @@ enum {
     PT_VSA_CPU_RANGE,
     PT_VSA_CPU_REASONS
 };
+/* sliCtrl keeps the rows of one chip as lines of their own: the band is a power of two (scan mask + 1) and the
+ * render mask selects exactly the numChips log2 bits above it. */
+PT_VSA_FN int pt_vsa_sli_packs(uint32_t sli) {
+    unsigned m = (sli >> 24) & 3, scan = (sli >> 16) & 255, mask = sli & 255;
+    return m && !(scan & (scan + 1)) && mask == ((1u << m) - 1) * (scan + 1);
+}
 PT_VSA_FN unsigned pt_vsa_pipe_cpu(PT_VSA_IN(PtVsaState) s) {
     if ((s->fbz & 4) && !(s->fbz & (1u << 12)))
         return PT_VSA_CPU_STIPPLE;
-    if (s->aa & (1u << 28))
-        return PT_VSA_CPU_AA;
-    if (s->sli & (1u << 26))
+    /* SLI: a batch draws it (vsa100_gpu.c line_of) where each row the chip keeps is a line of its own in the memory -
+     * the rows' band bits (render mask) are the bits the line drops (sliCtrl's numChips log2 above the scan mask), as
+     * Glide sets them - and the y origin is upright: the walk takes a row's band from y and its line from the flipped
+     * row, and two rows of a copy could be one line. */
+    if ((s->sli & (1u << 26)) && ((s->fbz & (1u << 17)) || !pt_vsa_sli_packs(s->sli)))
         return PT_VSA_CPU_SLI;
     return 0;
 }
@@ -1187,7 +1352,7 @@ PT_VSA_FN PtVsaPixel pt_vsa_pipe_fill(PT_VSA_IN(PtVsaTri) t, PT_VSA_IN(PtVsaStat
     out.flags = 0;
     if (!pt_vsa_rect(s->clip_x, s->clip_y, x, y) || !pt_vsa_second_clip(s, x, y) || !pt_vsa_owns_line(s->sli, y))
         return out;
-    c = pt_vsa_pack(s, c, x, y, (t->flags & PT_VSA_TRI_DITHER) != 0, 0); /* no batch draws AA's second buffer */
+    c = pt_vsa_pack(s, c, x, y, (t->flags & PT_VSA_TRI_DITHER) != 0, (t->flags & PT_VSA_TRI_SECONDARY) != 0);
     if (t->flags & PT_VSA_TRI_AUX) /* one word of the memory: the colour into it, then the depth */
         old_aux = (old_aux & ~cmask) | (c & cmask);
     else
@@ -1198,7 +1363,7 @@ PT_VSA_FN PtVsaPixel pt_vsa_pipe_fill(PT_VSA_IN(PtVsaTri) t, PT_VSA_IN(PtVsaStat
 }
 /* The box of a triangle - of a fill: its clip rectangle - in the buffers: columns and buffer rows. */
 PT_VSA_FN PtVsaBox pt_vsa_tri_rows(PT_VSA_IN(PtVsaTri) t, PT_VSA_IN(PtVsaState) s) {
-    PtVsaBox b = pt_vsa_tri_box(t);
+    PtVsaBox b = pt_vsa_tri_clip(pt_vsa_tri_box(t), s->fbz, s->clip_x, s->clip_y);
     if (t->flags & PT_VSA_TRI_FILL) {
         b.x0 = (int)((s->clip_x >> 16) & 4095);
         b.x1 = (int)(s->clip_x & 4095) - 1;
@@ -1261,8 +1426,10 @@ PT_VSA_FN PtVsaPixel pt_vsa_pipe_surface(PT_VSA_IN(PtVsaTri) t, PT_VSA_IN(PtVsaS
         return pt_vsa_pipe_fill(t, s, x, y, old_color, old_aux);
     return pt_vsa_pipe_triangle(t, s, tables, ram, x, y, old_color, old_aux);
 }
-/* The counters a batch adds up, in the order of the PT_VSA_PX_* bits from PT_VSA_PX_CHROMA_FAIL, then the pixels in
- * and the steps of the stipple register. */
+/* The counters a batch adds up, in the order of the PT_VSA_PX_* bits from PT_VSA_PX_CHROMA_FAIL, then the pixels in;
+ * the same of the slave's rows of a batch drawn for both chips of an SLI pair (PT_VSA_ADD_PARTNER + k); then the steps
+ * of the stipple register, the master's and the slave's. The counts come before the steps: a clear drops the first
+ * PT_VSA_ADD_STIPPLE. */
 enum {
     PT_VSA_ADD_CHROMA,
     PT_VSA_ADD_DEPTH,
@@ -1270,7 +1437,9 @@ enum {
     PT_VSA_ADD_OUT,
     PT_VSA_ADD_STENCIL,
     PT_VSA_ADD_IN,
-    PT_VSA_ADD_STIPPLE,
+    PT_VSA_ADD_PARTNER,
+    PT_VSA_ADD_STIPPLE = 2 * PT_VSA_ADD_PARTNER,
+    PT_VSA_ADD_PARTNER_STIPPLE,
     PT_VSA_ADDS
 };
 #endif

@@ -65,7 +65,17 @@ static void state(void) {
     both(STIPPLE, rnd() << 16 ^ rnd());
     for (unsigned i = 0; i < 32; i++)
         both(FOG_TABLE + i, rnd() << 16 ^ rnd());
+#ifdef RANDOM_SLI_AS_GLIDE /* vsa100-gpu.c: SLI as Glide sets it, a chip's rows its own lines (batches draw it) */
+    if (pick(8)) {
+        unsigned m = 1 + rnd() % 2, band = 1u << rnd() % 6;
+        both(SLI, pick(60) ? 1u << 26 | m << 24 | (band - 1) << 16 | (rnd() % (1u << m)) * band << 8 |
+                                 ((1u << m) - 1) * band
+                           : 1u << 26 | (rnd() & 3) << 24 | (rnd() & 3) << 16 | (rnd() & 1) << 8 | 1);
+    } else
+        both(SLI, 0);
+#else
     both(SLI, pick(5) ? 1u << 26 | (rnd() & 3) << 24 | (rnd() & 3) << 16 | (rnd() & 1) << 8 | 1 : 0);
+#endif
     both(AA, pick(8) ? 1u << 28 | (pick(30) ? 1u << 30 : 0) | (rnd() & 0xfffffff) : 0);
 }
 static float span(float lo, float hi) {

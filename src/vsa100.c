@@ -69,6 +69,7 @@ int pt_vsa100_init(PtVsa100 *v, uint8_t *ram, size_t bytes, const uint8_t *rom, 
     v->strap1 = 1u << 22;
     IO(0x28) = 0x604;
     IO(MISC1) = 1u << 25;                         /* 64 KiB ROM, PCI. */
+    v->vip2vmi = 0x80001;
     IO(0x18) = 0x00579d29u | 3u << 27 | 1u << 30; /* four 64-Mbit SDRAMs, 32 MiB. */
     IO(0x1c) = 0x40002200;
     IO(0x24) = 0xbfb;
@@ -321,8 +322,26 @@ void pt_vsa100_clock(PtVsa100 *v, uint64_t ns) {
     uint64_t dt = ns - v->now_ns;
     v->now_ns = ns;
     pt_vsa100_fifo_clock(v, dt, pll_hz(IO(0x44)));
-    if (!(IO(VID) & 1) || (IO(MISC0) & 0x90))
+    if (v->genlock) {
+        /* The master's retraces (the caller clocked it first). Its own CRTC timing - a driver may leave the slave's
+         * PLL and timing at the power-on values, 4.6 times the master's retraces - swapped each frame of the slave's
+         * as it ended, a frame or more apart from the master's, and the picture showed bands of two frames. The
+         * shown surfaces go back with the picture (picture_touch) or the master's retrace. */
+        uint64_t now = v->genlock->retraces;
+        if (now != v->genlock_seen) {
+            v->retraces += now - v->genlock_seen;
+            v->genlock_seen = now;
+            pt_vsa100_swap_tick(v);
+        }
         return;
+    }
+    /* The CRTC's timing runs whether the video processor shows anything or not (vidProcCfg bit 0 gates the output, not
+     * the sync generator); only the timing reset (miscInit0 0x90) stops it. With the beam stopped while the video
+     * processor was off, a synchronized swap queued before a mode change waited for a retrace that never came: the
+     * command FIFO stalled behind it, the status register stayed busy and the driver spun on it. */
+    if (IO(MISC0) & 0x90)
+        return;
+    int shown_on = IO(VID) & 1;
     unsigned h = htotal(v), total = vtotal(v), s = vstart(v);
     uint64_t period = (uint64_t)h * total;
     /* Divide in wide arithmetic so a long pause cannot wrap before reducing the beam phase. */
@@ -334,7 +353,7 @@ void pt_vsa100_clock(PtVsa100 *v, uint64_t ns) {
         uint64_t before = v->retraces;
         v->retraces += (uint64_t)(ticks / period) +
                        crossed(v->phase, (uint64_t)(ticks % period), (uint64_t)s * h, period);
-        if (v->retraces != before) {
+        if (v->retraces != before && shown_on && !v->picture_touch) {
             /* What the screen shows is in the memory once a frame, swap or no swap: a batch drawing into a shown
              * surface - the desktop, the overlay - is drawn. Double-buffered 3D draws into the back buffer and its batch
              * goes on (UT 348: 796 of 1 239 batches ended at a retrace, u758zzj4's trace). */
@@ -648,8 +667,16 @@ static int registers(PtVsa100 *v, unsigned a, unsigned n, int wr, uint32_t *p, i
         }
         break;
     case MISC1:
-        if (IO(MISC0) & (1u << 30))
-            return pt_vsa100_reject(v, PT_VSA_IO, a, wr);
+        if (IO(MISC0) & (1u << 30)) {
+            /* Napalm r1.13 section 17.5: miscInit0[30] aliases this address to vip2vmiCtrl (section 17.7, default
+             * 0x80001), which 3dfx's driver reads and writes. The register holds its value; the VIP-to-VMI module it
+             * controls is not modelled. */
+            if (wr)
+                v->vip2vmi = (v->vip2vmi & ~lanes) | ((*p << shift) & lanes);
+            else
+                *p = v->vip2vmi >> shift & mask(n);
+            return PT_VSA_OK;
+        }
         if (wr && (val & (1u << 19)))
             pt_vsa100_fifo_reset(v);
         break;
@@ -780,17 +807,37 @@ static int locate_lfb(const PtVsa100 *v, uint32_t x, int write, LfbAddress *m) {
         static const unsigned swizzle[] = {0, 3, 2, 1};
         x = (x & ~(3u << select)) ^ swizzle[(x >> select) & 3];
     }
+    uint32_t edge = v->tile_compare & 32768 ? (v->tile_compare & 32767) << 12 : start;
+    unsigned code = ctrl >> 13 & 7;
+    /* The tiled aperture is addressed by its own lines (lfbMemoryTileCtrl's pitch), so it reaches past the
+     * installed memory's size in BAR1: a 640x480 desktop at 0x1ec0000 with a 4096-byte pitch has its last lines at
+     * 0x2000000-0x20a0000. Wrapped first, those writes landed on the command FIFO at 0x18000-0x118000 and faulted its
+     * reader. Only an address that is not a line of the tiled aperture inside the memory wraps (below). */
+    if (x >= edge && x >= start && code <= 4) {
+        unsigned pitch_t = 1024u << code, y_t = (x - start) / pitch_t;
+        /* In SLI a chip keeps every other band: line y of the aperture is its line about y / 2, inside the memory
+         * where y is not - with two chips the second buffer's lines start past 32 MiB (Glide's hwcBufferLfbAddr:
+         * the LFB line is the chip's line << 1). Tested unmapped, those reads wrapped to the linear memory and
+         * read 0. */
+        uint32_t sli_t = CFG(0x8c);
+        if (sli_t & (1u << (write ? (v->fifo_dispatch ? 27 : 26) : 28))) {
+            unsigned keep = (sli_t >> 16) & 255, mlog = sli_t >> 24 & 3;
+            y_t = ((y_t >> mlog) & ~keep) | (y_t & keep);
+        }
+        if (start + tiled((ctrl >> 16) & 127, (x - start) % pitch_t, y_t) < PT_VSA_RAM)
+            goto tiled_aperture;
+    }
     /* An address past the installed memory wraps by its size (32 MiB a chip): a PCI memory cycle inside the BAR
      * completes. Napalm r1.13 does not say what lies past the installed SGRAM; the wrap is an assumption. u609:
      * Carmageddon follows a stale pointer to 0x02fe07xx and, refused, quit with a bus error. */
     x &= PT_VSA_RAM - 1;
-    uint32_t edge = v->tile_compare & 32768 ? (v->tile_compare & 32767) << 12 : start;
     *m = (LfbAddress){.physical = x, .alternate = x, .owned = 1, .linear = x < edge};
     if (x < edge)
         return x < PT_VSA_RAM;
-    unsigned code = ctrl >> 13 & 7;
     if (code > 4 || x < start)
         return 0;
+tiled_aperture:
+    *m = (LfbAddress){.physical = x, .alternate = x, .owned = 1, .linear = 0};
     unsigned pitch = 1024u << code, dx = (x - start) % pitch, y = (x - start) / pitch;
     unsigned bit = write ? (v->fifo_dispatch ? 27 : 26) : 28;
     uint32_t sli = CFG(0x8c), aa = CFG(0x94);
@@ -952,6 +999,10 @@ static void view_close(PtVsa100 *v, uint32_t physical, uint32_t bytes) {
             w->held = kept;
         }
 }
+void pt_vsa100_view_close(PtVsa100 *v, uint32_t physical, uint32_t bytes) {
+    if (v)
+        view_close(v, physical, bytes);
+}
 /* The model wrote the card's byte at `physical`: an open granule over it shows the new byte (a granule maps 32-bit words
  * with the bytes of each swapped by XOR with its lane: view_copy). Closing it instead made a guest that writes and reads
  * the same granule fault on every read after every write - Cinebench: 6.35 million granules opened and shut in 330 s,
@@ -999,7 +1050,7 @@ int pt_vsa100_view_fault(PtVsa100 *v, uint32_t offset, int write) {
     unsigned counted = 0;
     if (write && (CFG(4) & 2) && at < aperture(CFG(0x48) >> 4 & 15) &&
         lfb_linear(v, at, PT_VSA_VIEW_GRANULE, &physical, &lane) &&
-        ((!pt_vsa100_fifo_holds(v, physical, PT_VSA_VIEW_GRANULE) &&
+        ((!v->fifo_mirror && !pt_vsa100_fifo_holds(v, physical, PT_VSA_VIEW_GRANULE) &&
           pt_vsa100_fifo_lends(v, physical, PT_VSA_VIEW_GRANULE)) ||
          (counted = pt_vsa100_fifo_counts(v, physical, PT_VSA_VIEW_GRANULE) ? 8 : 0))) {
         uint32_t g = physical / PT_VSA_VIEW_GRANULE;
@@ -1016,7 +1067,7 @@ int pt_vsa100_view_fault(PtVsa100 *v, uint32_t offset, int write) {
         w->counted += !!counted;
         return 1;
     }
-    if (write && w->read_only)
+    if (write && (w->read_only || v->fifo_mirror)) /* a mirror takes the other writes trapped (pair_mmio) */
         return 0;
     for (i = 0; i < w->held && w->granule[i].offset != at; i++) {
     }
@@ -1090,13 +1141,15 @@ int pt_vsa100_lfb_read(PtVsa100 *v, PtVsa100 *peer, uint32_t address, uint32_t p
     unsigned owner_addr = first.owned ? address : peer_address;
     uint32_t words[4] = {local_word(owner, m.physical)}, result = words[0];
     if (m.aa && !m.depth) {
-        unsigned count = 1;
-        if (m.physical != m.alternate)
-            words[count++] = local_word(owner, m.alternate);
+        /* Both buffers of each chip, even at one address: the divide (by two, by four with two chips) counts them.
+         * 3dfx's driver gives the secondary base and the tiled aperture the same page in 4x (two chips,
+         * cfgAALfbCtrl dd6fe000, lfbMemoryTileCtrl 002076fe). Read once each, two words were divided by four - half
+         * the colour. */
+        unsigned count = 2;
+        words[1] = local_word(owner, m.alternate);
         if (first.owned && peer && other.owned && other.aa) {
             words[count++] = local_word(peer, other.physical);
-            if (other.physical != other.alternate)
-                words[count++] = local_word(peer, other.alternate);
+            words[count++] = local_word(peer, other.alternate);
         }
         uint32_t ctrl = owner->pci[0x94 / 4];
         unsigned format = ctrl >> 29 & 3, shift = 1 + (ctrl >> 31);
@@ -1137,13 +1190,34 @@ static int raw_lfb(PtVsa100 *v, uint32_t a, unsigned n, int wr, uint32_t *p) {
     for (unsigned i = 0; i < n; i++)
         if (!locate_lfb(v, a + i, 1, &lane[i]))
             return pt_vsa100_reject(v, PT_VSA_LFB, a, 1);
+    /* The GPU's copies and the lent granules over the bytes of the access, once for their span (the bytes of one
+     * access lie within a dword): per byte and lane it was eight GPU touches a word, and LFB words through the
+     * command FIFO held the card's lock for milliseconds, the vCPU waiting behind it. Lanes further apart are
+     * touched one by one, as before. */
+    uint32_t lo[2] = {UINT32_MAX, UINT32_MAX}, hi[2] = {0, 0};
+    for (unsigned i = 0; i < n; i++)
+        if (lane[i].owned)
+            for (unsigned k = 0; k < 2; k++) {
+                uint32_t at = k ? lane[i].alternate : lane[i].physical;
+                lo[k] = at < lo[k] ? at : lo[k];
+                hi[k] = at + 1 > hi[k] ? at + 1 : hi[k];
+            }
+    int spans = lo[0] < hi[0] && hi[0] - lo[0] <= 4 && hi[1] - lo[1] <= 4;
+    if (spans) {
+        pt_vsa100_gpu_touch(v, lo[0], hi[0] - lo[0]);
+        pt_vsa100_gpu_touch(v, lo[1], hi[1] - lo[1]);
+        unlend_over(v, lo[0], hi[0] - lo[0]); /* a lent granule of a FIFO goes back first */
+        unlend_over(v, lo[1], hi[1] - lo[1]);
+    }
     for (unsigned i = 0; i < n; i++)
         if (lane[i].owned) {
             uint8_t b = (uint8_t)(*p >> (8 * i));
-            pt_vsa100_gpu_touch(v, lane[i].physical, 1);
-            pt_vsa100_gpu_touch(v, lane[i].alternate, 1);
-            unlend_over(v, lane[i].physical, 1); /* a lent granule of a FIFO goes back first */
-            unlend_over(v, lane[i].alternate, 1);
+            if (!spans) {
+                pt_vsa100_gpu_touch(v, lane[i].physical, 1);
+                pt_vsa100_gpu_touch(v, lane[i].alternate, 1);
+                unlend_over(v, lane[i].physical, 1);
+                unlend_over(v, lane[i].alternate, 1);
+            }
             v->ram[lane[i].physical] = b;
             view_refresh(v, lane[i].physical);
             if (lane[i].aa) {
@@ -1151,8 +1225,17 @@ static int raw_lfb(PtVsa100 *v, uint32_t a, unsigned n, int wr, uint32_t *p) {
                 view_refresh(v, lane[i].alternate);
             }
         }
-    if (lane[0].owned && !v->fifo_dispatch && ((v->cmd[0x24 / 4] | v->cmd[0x54 / 4]) & 0x100))
-        pt_vsa100_fifo_written(v, lane[0].physical & ~(n - 1u), n);
+    if (lane[0].owned && !v->fifo_dispatch && ((v->cmd[0x24 / 4] | v->cmd[0x54 / 4]) & 0x100)) {
+        uint32_t at = lane[0].physical & ~(n - 1u);
+        /* While the CPU writes a counted FIFO through lent granules, its trapped words are counted with those, in
+         * the order the harvest finds them in memory, not here: counted at once, a word at the base after a JMP
+         * wrapped the count (Napalm 13.1.1) past the end of the lap before still being written - a header written
+         * after its packet - and those words were never counted, the reader past aMin. With no granule lent, at
+         * once, as the card counts (holes); the words the CPU wrote through granules that went back the harvest
+         * still counts. */
+        if (!(n == 4 && v->view.counted && pt_vsa100_fifo_counts(v, at, 4)))
+            pt_vsa100_fifo_written(v, at, n);
+    }
     return PT_VSA_OK;
 }
 int pt_vsa100_lfb_pair_write(PtVsa100 *master, PtVsa100 *slave, uint32_t a, uint32_t remote, unsigned n,
@@ -1168,8 +1251,18 @@ int pt_vsa100_lfb_pair_write(PtVsa100 *master, PtVsa100 *slave, uint32_t a, uint
         if (!locate_lfb(slave, remote + i, 1, &byte))
             return pt_vsa100_reject(slave, PT_VSA_LFB, remote, 1);
     }
+    LfbAddress first;
+    locate_lfb(master, a, 1, &first);
     raw_lfb(master, a, n, 1, &data);
-    return raw_lfb(slave, remote, n, 1, &data);
+    /* A word of a counted FIFO the master counts in the harvest's order, not at once (raw_lfb): the slave whose words
+     * the harvest gives it (fifo_mirror) counts it then too - counted here as well, it was counted twice, the
+     * slave's count ran past the lap's end and its reader into a word not written. */
+    int deferred = master->fifo_mirror == slave && n == 4 && first.owned && master->view.counted &&
+                   pt_vsa100_fifo_counts(master, first.physical & ~3u, 4);
+    slave->fifo_dispatch += (unsigned)deferred; /* raw_lfb counts no FIFO word while it is set */
+    int rc = raw_lfb(slave, remote, n, 1, &data);
+    slave->fifo_dispatch -= (unsigned)deferred;
+    return rc;
 }
 /* A register kept as written, by byte lanes. */
 static int shadow(uint32_t *slot, unsigned a, unsigned n, int wr, uint32_t *p) {
@@ -1208,6 +1301,18 @@ static int planar_write(PtVsa100 *v, uint32_t address, unsigned n, int wr, uint3
         }
     return PT_VSA_OK;
 }
+/* A read of BAR0 by which a driver waits on the card: the status (at 0, and its 2D and 3D copies) or a command FIFO's
+ * read pointer, depth or hole count. Other registers - the interrupt status a retrace handler reads, say - may be read
+ * by another thread while the one writing the FIFO is between a packet's words. */
+static int polled(uint32_t a) {
+    uint32_t reg = a & ~3u;
+    if (reg == 0 || reg == 0x100000 || (reg >= 0x200000 && reg < 0x600000 && (reg & 0x3fc) == 0))
+        return 1;
+    if (reg < 0x80020 || reg > 0x8007c)
+        return 0;
+    unsigned index = (reg - 0x80020) % 0x30 / 4;
+    return index == 3 || index == 9 || index == 10; /* cmdRdPtrL, cmdFifoDepth, cmdHoleCount */
+}
 int pt_vsa100_mmio(PtVsa100 *v, unsigned bar, uint32_t a, unsigned n, int wr, uint32_t *p) {
     if (!v || !valid(a, n, p))
         return PT_VSA_REJECT;
@@ -1217,6 +1322,8 @@ int pt_vsa100_mmio(PtVsa100 *v, unsigned bar, uint32_t a, unsigned n, int wr, ui
      * memory is written - a batch when it draws (pt_vsa100_gpu_flush), a fill, a triangle walked on the CPU
      * (vsa100_3d.c); any other write (2D, planar, the texture port) may write anywhere. Closing every granule on every call made
      * Cinebench ~4 times slower than trapping (u758zzk2c): each command FIFO write paid a protect call per granule. */
+    if (!wr && !v->fifo_dispatch && bar == 0 && polled(a))
+        v->polls++; /* the guest asked for room or for the end: what it wrote of a packet before, it wrote whole */
     if (!v->fifo_dispatch)
         pt_vsa100_fifo_harvest(v); /* what the CPU wrote into a counted FIFO's lent granules, before anything else */
     uint32_t reg = a & 0xffffcu;
@@ -1242,7 +1349,10 @@ int pt_vsa100_mmio(PtVsa100 *v, unsigned bar, uint32_t a, unsigned n, int wr, ui
         *p = x;
         return PT_VSA_OK;
     }
-    if (bar > 1 || a >= aperture(CFG(0x48) >> (bar ? 4 : 0) & 15))
+    /* The aperture is the PCI window. A command FIFO's packets address the chip's own space, bounded per packet
+     * (vsa100_fifo.c): a packet 5 into the texture port reaches the 64 MiB download port at 0x4000000 behind the
+     * Voodoo5's 32 MiB BAR0 (Napalm r1.13 13.1.8). */
+    if (bar > 1 || (!v->fifo_dispatch && a >= aperture(CFG(0x48) >> (bar ? 4 : 0) & 15)))
         return PT_VSA_UNMAPPED;
     if (bar == 1)
         return raw_lfb(v, a, n, wr, p);
@@ -1295,6 +1405,14 @@ int pt_vsa100_mmio(PtVsa100 *v, unsigned bar, uint32_t a, unsigned n, int wr, ui
     if (a < 0xa00000 || a >= 0x4000000 || (a >= 0x1000000 && a < 0x2000000))
         return pt_vsa100_3d(v, a, n, wr, p);
     return pt_vsa100_reject(v, PT_VSA_BAR0, a, wr);
+}
+int pt_vsa100_fifo_download(PtVsa100 *v, uint32_t a, const uint32_t *w, unsigned count) {
+    if (!count)
+        return PT_VSA_OK;
+    pt_vsa100_view_reclaim(v); /* the texture port may write anywhere (pt_vsa100_mmio) */
+    if (!(CFG(4) & 2))
+        return PT_VSA_UNMAPPED;
+    return pt_vsa100_texture_download(v, a, w, count);
 }
 unsigned pt_vsa100_service(PtVsa100 *v, unsigned budget) {
     pt_vsa100_fifo_harvest(v);
@@ -1542,9 +1660,29 @@ static int overlay_row(const PtVsa100 *v, OverlayRows *o, unsigned y) {
         if (slot == 2) { /* not decoded yet */
             slot = r ? !o->top : 0;
             o->have[slot] = 0;
-            for (unsigned sx = first; sx <= o->xmax; sx++)
-                if (!overlay_texel(v, sx, sy, &o->line[slot][sx]))
-                    return 0;
+            /* A linear row of 16-bit texels at once: overlay_texel's address arithmetic per byte was half the
+             * picture's time for a 1024x768 565 overlay. */
+            unsigned fmt = o->mode >> 21 & 7, stride = IO(STRIDE) >> 16 & 0x7fff, tile = !!(o->mode & (1u << 25));
+            unsigned g = (fmt == 1 || fmt == 7) ? 6 : 5, sx = first;
+            /* runs of texels contiguous in the memory: the row, or what of it one tile holds (128 bytes) */
+            while ((fmt <= 2 || fmt == 7) && sx <= o->xmax) {
+                unsigned bx = 2 * sx, run = tile ? (128 - bx % 128) / 2 : o->xmax - sx + 1;
+                run = run < o->xmax - sx + 1 ? run : o->xmax - sx + 1;
+                uint64_t at = IO(0xfc) + (tile ? tiled(stride, bx, sy) : (uint64_t)sy * stride + bx);
+                if (at + 2ull * run > PT_VSA_RAM)
+                    break;
+                const uint8_t *q = v->ram + at;
+                for (unsigned i = 0; i < run; i++, sx++, q += 2) {
+                    unsigned pixel = q[0] | (unsigned)q[1] << 8;
+                    unsigned red = expand5((pixel >> (5 + g)) & 31),
+                             green = g == 6 ? expand6((pixel >> 5) & 63) : expand5((pixel >> 5) & 31);
+                    o->line[slot][sx] = red << 16 | green << 8 | expand5(pixel & 31);
+                }
+            }
+            if (sx <= o->xmax)
+                for (sx = first; sx <= o->xmax; sx++)
+                    if (!overlay_texel(v, sx, sy, &o->line[slot][sx]))
+                        return 0;
             o->have[slot] = 1, o->at[slot] = sy;
         }
         if (!r)
@@ -1654,7 +1792,154 @@ int pt_vsa100_cursor(const PtVsa100 *v, unsigned x, unsigned y, unsigned rgb[3])
     pt_vsa100_display(v, &d);
     return cursor_at(v, &d, x, y, rgb);
 }
+int pt_vsa100_sample_in(const PtVsa100 *v, const PtVsaDisplay *d, unsigned x, unsigned physical_y, unsigned screen_y,
+                        unsigned rgb[3]) {
+    return sample_at(v, d, x, physical_y, screen_y, rgb);
+}
+int pt_vsa100_cursor_in(const PtVsa100 *v, const PtVsaDisplay *d, unsigned x, unsigned y, unsigned rgb[3]) {
+    return cursor_at(v, d, x, y, rgb);
+}
+struct PtVsaLines {
+    OverlayRows rows;
+    int by_rows;
+    unsigned rgb[4096][3];
+};
+PtVsaLines *pt_vsa100_lines(PtVsaLines *l, const PtVsa100 *v) {
+    if (!l && !(l = malloc(sizeof *l)))
+        return NULL;
+    l->by_rows = overlay_rows(v, &l->rows);
+    return l;
+}
+/* pt_vsa100_rgba's row loop for one chip's line of an SLI picture: the desktop row by row where it is linear, the
+ * overlay's texels decoded once a row (pair_rgba paid overlay() for each pixel). On a line of the other memory
+ * (physical_y apart from screen_y) the overlay is unscaled from row 0, as overlay() requires, and its row is the
+ * physical one. */
+const PtVsaRgb *pt_vsa100_line(const PtVsa100 *v, const PtVsaDisplay *d, PtVsaLines *l, unsigned physical_y,
+                               unsigned screen_y) {
+    static const unsigned sizes[] = {1, 2, 3, 4, 2};
+    if (!l || !d->enabled || d->width > 4096 || physical_y >= d->height || screen_y >= d->height)
+        return NULL;
+    uint32_t mode = IO(VID), ox = IO(0x9c), oend = IO(0xa0);
+    unsigned ox0 = ox & 4095, oy0 = ox >> 12 & 4095, ox1 = oend & 4095, oy1 = oend >> 12 & 4095;
+    unsigned nb = (mode & 128) && d->format < 5 && !d->tiled ? sizes[d->format] : 0;
+    int by_rows = l->by_rows && (physical_y == screen_y ||
+                                 (!l->rows.y0 && l->rows.dy == 1u << 20 && !l->rows.t0 && l->rows.filter != 1));
+    uint64_t base = d->start + (uint64_t)d->stride * (d->half ? physical_y / 2 : physical_y);
+    int fast = nb && base + (uint64_t)d->width * nb <= PT_VSA_RAM;
+    int window = (mode & 256) && screen_y >= oy0 && screen_y <= oy1;
+    int texels = window && by_rows && (fast || !(mode & 128)) && overlay_row(v, &l->rows, physical_y);
+    for (unsigned x = 0; x < d->width; x++) {
+        unsigned *rgb = l->rgb[x];
+        int inside = window && x >= ox0 && x <= ox1;
+        rgb[0] = rgb[1] = rgb[2] = 0;
+        if (fast && (!inside || texels)) {
+            const uint8_t *q = v->ram + base + (uint64_t)x * nb;
+            uint32_t pix = q[0];
+            for (unsigned i = 1; i < nb; i++)
+                pix |= (uint32_t)q[i] << (8 * i);
+            desktop_rgb(v, d, pix, rgb);
+        } else if (!(inside && texels) && !sample_at(v, d, x, physical_y, screen_y, rgb))
+            return NULL;
+        if (inside && texels)
+            overlay_pixel(v, &l->rows, x, rgb);
+    }
+    return (const PtVsaRgb *)l->rgb;
+}
 
+/* Eight bytes at a time (a 64-bit multiply and fold per word): a 1024x768 16-bit frame in about a tenth of a
+ * millisecond, where its conversion took milliseconds on the main loop with the vCPU waiting. */
+static uint64_t mix(uint64_t h, uint64_t w) {
+    h = (h ^ w) * 0x9e3779b97f4a7c15u;
+    return h ^ (h >> 29);
+}
+static uint64_t hash_bytes(uint64_t h, const uint8_t *p, uint64_t start, uint64_t n) {
+    if (start >= PT_VSA_RAM)
+        return mix(h, start);
+    if (n > PT_VSA_RAM - start)
+        n = PT_VSA_RAM - start;
+    h = mix(h, start ^ n << 32);
+    uint64_t i = 0, w;
+    for (; i + 8 <= n; i += 8) {
+        memcpy(&w, p + start + i, 8);
+        h = mix(h, w);
+    }
+    for (w = 0; i < n; i++)
+        w = w << 8 | p[start + i];
+    return mix(h, w);
+}
+/* The bytes of the card's memory the picture reads: the cursor's pattern, the desktop, the overlay's rows to the last
+ * one its window samples (as the clock touches them). */
+/* The lines of `rows` screen lines a chip's video fetches from its memory: all of them, or in SLI those cfgSliLfbCtrl's
+ * fetch mask gives it (pt_vsa100_pair_rgba's matches): its memory holds its own lines, one after the other. */
+static unsigned fetched_lines(const PtVsa100 *v, unsigned rows) {
+    uint32_t sli = CFG(0x80), mask = CFG(0x84);
+    if (!(sli & 1))
+        return rows;
+    unsigned lines = 0;
+    for (unsigned y = 0; y < rows; y++)
+        lines += ((y & (mask & 255)) == ((mask >> 8) & 255)) ^ ((sli >> 8) & 1);
+    return lines;
+}
+static unsigned shown_spans(const PtVsa100 *v, uint32_t at[3], uint32_t n[3]) {
+    uint32_t mode = IO(VID);
+    unsigned k = 0, rows = IO(SIZE) >> 12 & 2047;
+    if (mode & (1u << 27))
+        at[k] = IO(0x60), n[k++] = 1024;
+    if (mode & 128)
+        at[k] = IO(DESKTOP), n[k++] = shown(IO(STRIDE) & 32767, fetched_lines(v, rows), mode >> 24 & 1);
+    if (mode & 256) {
+        uint32_t from = IO(0x9c), to = IO(0xa0), dy = (mode & (1u << 15)) ? IO(0xac) & 0xfffff : 1u << 20;
+        uint64_t last = (uint64_t)((to >> 12 & 4095) - (from >> 12 & 4095)) * dy + ((IO(0xe0) & 0x7ffffu) << 1);
+        /* rows 0 to the last the window samples (overlay_row reads the row below only short of it): one more held
+         * a tile row of the next buffer of a triple buffer, the one being drawn, and every picture waited for it */
+        /* in SLI the chip's own lines of them: the screen's 768 rows over the 384 of a chip's buffer reached into
+         * the next buffer, the one being drawn - every picture waited for its batches, and with no waits the
+         * picture stood while they drew */
+        at[k] = IO(0xfc), n[k++] = shown(IO(STRIDE) >> 16 & 0x7fff, fetched_lines(v, (last >> 20) + 1), mode >> 25 & 1);
+    }
+    return k;
+}
+void pt_vsa100_touch_shown(PtVsa100 *v) {
+    pt_vsa100_touch_shown_as(v, v);
+}
+void pt_vsa100_touch_shown_as(PtVsa100 *v, const PtVsa100 *regs) {
+    uint32_t at[3], n[3];
+    for (unsigned k = 0, spans = shown_spans(regs, at, n); k < spans; k++)
+        if (at[k] < PT_VSA_RAM)
+            pt_vsa100_gpu_touch(v, at[k], n[k] < PT_VSA_RAM - at[k] ? n[k] : PT_VSA_RAM - at[k]);
+}
+unsigned pt_vsa100_shown_keep_as(PtVsa100 *v, const PtVsa100 *regs) {
+    uint32_t at[3], n[3];
+    unsigned keep = UINT32_MAX;
+    for (unsigned k = 0, spans = shown_spans(regs, at, n); k < spans; k++)
+        if (at[k] < PT_VSA_RAM) {
+            unsigned c = pt_vsa100_gpu_touch_keep(v, at[k], n[k] < PT_VSA_RAM - at[k] ? n[k] : PT_VSA_RAM - at[k]);
+            keep = c < keep ? c : keep;
+        }
+    return keep;
+}
+int pt_vsa100_shown_busy_as(PtVsa100 *v, const PtVsa100 *regs) {
+    uint32_t at[3], n[3];
+    int busy = 0;
+    for (unsigned k = 0, spans = shown_spans(regs, at, n); k < spans; k++) /* each: an open batch over it started */
+        if (at[k] < PT_VSA_RAM)
+            busy |= pt_vsa100_gpu_touch_busy(v, at[k], n[k] < PT_VSA_RAM - at[k] ? n[k] : PT_VSA_RAM - at[k]);
+    return busy;
+}
+uint64_t pt_vsa100_shown_hash(const PtVsa100 *v) {
+    uint64_t h = 0x243f6a8885a308d3u;
+    for (unsigned a = 0x58; a < 0x100; a += 4)
+        if (a != LINE)
+            h = mix(h, (uint64_t)IO(a) << 8 | a);
+    h = mix(h, CFG(0x80));
+    h = mix(h, (uint64_t)v->preview_filter4 << 32 | v->vgamisc);
+    for (unsigned i = 0; i < 512; i += 2)
+        h = mix(h, (uint64_t)v->palette[i] << 32 | v->palette[i + 1]);
+    uint32_t at[3], n[3];
+    for (unsigned k = 0, spans = shown_spans(v, at, n); k < spans; k++)
+        h = hash_bytes(h, v->ram, at[k], n[k]);
+    return h;
+}
 int pt_vsa100_rgba(const PtVsa100 *v, uint8_t *dst, size_t bytes, size_t pitch) {
     PtVsaDisplay d;
     pt_vsa100_display(v, &d);

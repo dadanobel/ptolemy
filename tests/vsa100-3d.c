@@ -438,6 +438,25 @@ static void lfb_and_swap(void) {
     reg(0x144, 9);
     assert(get(0x144) == 9);
 }
+/* A synchronized swap queued, then the video processor turned off (a mode change at the end of a 3D run): the
+ * CRTC's timing keeps running, so the swap still takes effect at a retrace and the status register stops reporting it
+ * pending. Before, the beam stopped with the video processor and the swap waited forever. */
+static void swap_with_video_off(void) {
+    fresh();
+    pt_vsa100_boot_display(&card);
+    pt_vsa100_clock(&card, 0);
+    reg(0x218, 0x4000);
+    reg(0x24c, 0);
+    reg(0x128, 1024 | 3); /* synchronized, interval 1, with a new desktop start */
+    assert((mm(0, 0, 0) >> 28 & 7) == 1);
+    mm(0x5c, 1, mm(0x5c, 0, 0) & ~1u); /* vidProcCfg: video processor off */
+    uint64_t r0 = card.retraces;
+    pt_vsa100_clock(&card, 1000000000);
+    assert(card.retraces > r0);
+    pt_vsa100_swap_tick(&card);
+    assert((mm(0, 0, 0) >> 28 & 7) == 0);
+    assert(mm(0xe4, 0, 0) == 0x4000);
+}
 static void textures(void) {
     fresh();
     unsigned mode = (15u << 8) | (65u << 12) | (65u << 21) | 6;
@@ -486,6 +505,43 @@ static void textures(void) {
     reg(0x800 + 0x304, (1u << 19) | (1u << 18) | (1u << 12) | (32u << 6));
     triangle();
     assert(color(0, 0) == 0xff190060);
+}
+/* Two pixels per clock (combineMode bit 29): a write to either TMU reaches both (Glide 3 h5 distate.c: "any writes
+ * that go to one TMU will get sent to both"), the setup unit's S, T and W too. With its texture on TMU1 and TMU0
+ * passing it through, 3dfx's OpenGL sends only the second set (sSetupMode ST1): each 8x8 texture was drawn as its
+ * first texel, TMU0's S and T being zero. The triangle must come out as with the first set in one pixel per clock. */
+static void two_ppc_tex(int two) {
+    fresh();
+    unsigned mode = (15u << 8) | (65u << 12) | (65u << 21) | 6;
+    reg(0x1c00 + 0x208, two ? 1u << 29 : 0);
+    reg(0x800 + 0x300, mode);
+    reg(0x800 + 0x30c, 0x20000);
+    reg(0x800 + 0x304, 0);
+    for (unsigned y = 0; y < 32; y++)
+        for (unsigned x = 0; x < 32; x++)
+            mm(0x600000 + 4 * (y * 256 + x), 1, 0xff000008u | (x * 6u << 16) | (y * 4u << 8));
+    reg(0x104, (1u << 28) | (1u << 27) | 5);
+    reg(0x260, two ? 0x80 : 0x20);
+    const float v[3][2] = {{0, 0}, {32, 0}, {0, 32}};
+    for (unsigned i = 0; i < 3; i++) {
+        reg(0x264, fbits(v[i][0]));
+        reg(0x268, fbits(v[i][1]));
+        reg(two ? 0x298 : 0x28c, fbits(v[i][0]));
+        reg(two ? 0x29c : 0x290, fbits(v[i][1]));
+        reg(i ? 0x2a0 : 0x2a4, 0);
+    }
+}
+static void two_ppc(void) {
+    static uint32_t one[32][32];
+    two_ppc_tex(0);
+    for (unsigned y = 0; y < 32; y++)
+        for (unsigned x = 0; x < 32; x++)
+            one[y][x] = color(x, y);
+    assert(one[2][4] != one[2][20]);
+    two_ppc_tex(1);
+    for (unsigned y = 0; y < 32; y++)
+        for (unsigned x = 0; x < 32; x++)
+            assert(color(x, y) == one[y][x]);
 }
 static void interleave(void) {
     uint32_t target[32][32];
@@ -754,6 +810,55 @@ static void lfb3d(void) {
     assert(!pt_vsa100_lfb3d_peek(&card, 0, staged, PT_VSA_VIEW_GRANULE));
     puts("lfb3d\tok");
 }
+/* The setup unit picks the vertex a new one replaces when that vertex's sDrawTriCMD arrives, by sSetupMode then: the
+ * oldest for a strip, the second oldest for a fan (86Box vid_voodoo_reg.c, SST_sDrawTriCMD, vertex ages). A quad sent
+ * as a packet 3 with fan set (three vertices) and a continuing packet 3 with strip set (the fourth): BR BL TR, then TL
+ * as a strip is the triangle BL TR TL. Dropping the second oldest when the first triangle was drawn (the mode then)
+ * made it BR TR TL, and the quad lost a triangle. */
+static void mode_change_mid_strip(void) {
+    scene("strip after fan");
+    fresh();
+    reg(0x104, (1u << 28) | (1u << 26));
+    reg(0x260, 3 | (1u << 16)); /* fan */
+    const float xy[4][2] = {{31, 31}, {0, 31}, {31, 0}, {0, 0}};
+    for (unsigned i = 0; i < 4; i++) {
+        if (i == 3)
+            reg(0x260, 3); /* strip, as the continuing packet sets it */
+        reg(0x264, fbits(xy[i][0]));
+        reg(0x268, fbits(xy[i][1]));
+        reg(0x26c, 0xff00ff00);
+        reg(i ? 0x2a0 : 0x2a4, 0);
+    }
+    assert(color(25, 28) != 0); /* BR BL TR */
+    assert(color(2, 10) != 0);  /* BL TR TL: x + y < 31 with y > x lies in no fan triangle around BR */
+    assert(color(10, 2) != 0);
+}
+/* renderMode[21]'s clip rectangle with an odd edge (Unreal Tournament 348, Mac Glide: left 1, right 640): refused by
+ * the reference model, which has no oracle for the edge; with preview_clip it clips at that pixel. */
+static void odd_clip(void) {
+    fresh();
+    reg(0x104, (1u << 28) | (1u << 26));
+    reg(0x40, 8 * 4096);
+    reg(0x64, 6 * 4096);
+    reg(0x28, 29 * 4096);
+    reg(0x30, 255 * 4096);
+    reg(0x1e0, 0x1e0002 | (1u << 21));
+    reg(0x200, (1u << 16) | 20);
+    reg(0x204, H);
+    reg(0x08, 0);
+    reg(0x0c, 0);
+    reg(0x10, 32 * 16);
+    reg(0x14, 0);
+    reg(0x18, 0);
+    reg(0x1c, 32 * 16);
+    uint32_t command = 0;
+    assert(pt_vsa100_mmio(&card, 0, 0x200080, 4, 1, &command) == PT_VSA_REJECT);
+    assert(card.raster.refused_reg == 0x200 && color(1, 0) == 0);
+    card.preview_clip = 1;
+    triangle();
+    assert(color(0, 0) == 0 && color(1, 0) != 0 && color(19, 0) != 0 && color(20, 0) == 0);
+    assert(color(0, 5) == 0 && color(1, 5) != 0 && color(19, 5) != 0 && color(20, 5) == 0);
+}
 int main(int argc, char **argv) {
     assert(argc <= 2);
     if (argc == 2)
@@ -761,15 +866,19 @@ int main(int argc, char **argv) {
     clear_test();
     rotated_fill();
     geometry();
+    odd_clip();
     shade();
     depth_stencil();
     lfb_and_swap();
+    swap_with_video_off();
     lfb3d();
     textures();
+    two_ppc();
     interleave();
     undither_independence();
     masks();
     packet3();
+    mode_change_mid_strip();
     performance();
 #ifdef PT_VSA_GPU
     fresh();

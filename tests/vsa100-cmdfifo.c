@@ -150,11 +150,57 @@ static void refusals(void) {
     put(0, 0x14, 0);
     assert(rd(0, M + 0x44) == 0 && !(rd(0, 0) & 0x1a00));
 }
+/* Napalm r1.13 13.1.8: a packet 5 into the texture port at BaseAddress 0x3a00000 is the 64 MiB download port at
+ * 0x4000000 of the chip's address space. The Voodoo5 straps a 32 MiB BAR0 (cfg 0x48 = 0x45 on the card), which the CPU
+ * cannot reach the port through; the command FIFO still can. A first texture download faulted the FIFO here (rc
+ * PT_VSA_UNMAPPED on its first word). */
+static void texture_port_beyond_aperture(void) {
+    fresh(1);
+    uint32_t straps = 0x45;
+    assert(pt_vsa100_config(&card, 0x48, 4, 1, &straps) == 1);
+    uint32_t x = 0x12345678;
+    assert(pt_vsa100_mmio(&card, 0, 0x4000000, 4, 1, &x) == PT_VSA_UNMAPPED); /* the CPU: outside the aperture */
+    uint32_t w[] = {5 | (2u << 3) | (3u << 30), 0x3a00000, 0xa1b2c3d4, 0x01020304};
+    queued(w, 4);
+    assert(pt_vsa100_service(&card, 1) == 1 && card.unknown[PT_VSA_CMD] == 0);
+    assert(rd(0, M + 0x2c) == FB + 16 && rd(0, M + 0x44) == 0);
+    assert(memory[0] == 0xd4 && memory[1] == 0xc3 && memory[2] == 0xb2 && memory[3] == 0xa1);
+    assert(memory[4] == 0x04 && memory[7] == 0x01);
+    uint32_t low[] = {5 | (1u << 3) | (3u << 30), 0xa00008, 0x55667788}; /* the port's offset 0xa00008 itself */
+    queued(low, 3);
+    assert(pt_vsa100_service(&card, 1) == 1 && card.unknown[PT_VSA_CMD] == 0);
+    assert(memory[0xa00008] == 0x88 && memory[0xa0000b] == 0x55);
+}
+/* 3dfx's OpenGL draws a quad as one packet 3 whose header carries setup-mode bit 4 (header bit 26): a strip of four
+ * packed-colour vertices. Header bits 22-27 are the setup mode (Glide's SSTCP_PKT3_SMODE, [27:22]); the FIFO faulted
+ * on it as a reserved bit. */
+static void icd_quad(void) {
+    fresh(1);
+    uint32_t w[25] = {0x14022d0b}; /* RGB, A, Wb and ST1: x, y, ARGB, 1/w, s1, t1 per vertex */
+    for (unsigned i = 1; i < 25; i++)
+        w[i] = 0x3f800000;
+    queued(w, 25);
+    assert(pt_vsa100_service(&card, 1) == 1 && card.unknown[PT_VSA_CMD] == 0);
+    assert(rd(0, M + 0x2c) == FB + 100 && rd(0, M + 0x44) == 0);
+}
+/* Glide 3's 2D clear ends with a 2D NOP whose packet-4 mask is its rectfill command, 105h (gglide.c:
+ * REG_GROUP_BEGIN_WAX(command, 1, command)), then nopCMD: the card takes NOP, reserved 78h and launch word 4 from
+ * those words and goes on after them. In SLI Glide clears this way, and the FIFO faulted. */
+static void glide_clear_nop(void) {
+    fresh(1);
+    uint32_t w[] = {0x0082c0e4, 0x100, 0x00010241, 0, 0};
+    queued(w, 5);
+    assert(pt_vsa100_service(&card, 2) == 2 && card.unknown[PT_VSA_CMD] == 0 && card.unknown[PT_VSA_2D] == 0);
+    assert(rd(0, M + 0x2c) == FB + 20 && rd(0, M + 0x44) == 0 && rd(0, 0x100070) == 0x100);
+}
 int main(void) {
+    glide_clear_nop();
     hardware_ring();
     regular_packets();
     control();
     hole_interrupt();
     refusals();
+    texture_port_beyond_aperture();
+    icd_quad();
     puts("CMDFIFO: hardware and software rings, holes, arbitration, packets and PCI refusals passed");
 }

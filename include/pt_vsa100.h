@@ -45,7 +45,7 @@ typedef struct {
     uint32_t ret, progress;
     uint64_t ready, hole_time;
     uint32_t stuck_at; /* a counted FIFO's: the marker the harvest stopped at, with a written word after it */
-    unsigned stuck;
+    unsigned stuck, stuck_polls; /* stopped there; `polls` when it stopped */
 } PtVsaFifo;
 /* The CPU's view of BAR1 (vsa100.c, "the fast linear frame buffer"). */
 enum {
@@ -71,25 +71,61 @@ typedef struct {
     uint32_t lent[PT_VSA_RAM / PT_VSA_VIEW_GRANULE];
     unsigned lends, counted;
 } PtVsaView;
-typedef struct {
+typedef struct PtVsa100 {
     PtVsa100Texture texture;
     PtVsa1003D raster;
     PtVsa1002D blt;
     PtVsaFifo fifo[2];
     uint64_t fifo_seq;
+    uint64_t fifo_words; /* the words of the command packets run, ever (pt_vsa100_pair_service_words) */
     unsigned fifo_dispatch;
+    unsigned polls; /* the guest's reads of the status and the FIFOs' pointers (vsa100.c polled), ever */
     uint8_t *ram;
     const uint8_t *rom, *edid;
     size_t rom_size, edid_size;
     uint32_t pci[64], io[64], r2[128], r3[256], cmd[128], palette[512];
     uint32_t tile_ctrl, tile_compare, tile_select, intr, strap1;
+    uint32_t vip2vmi; /* vip2vmiCtrl, at miscInit1's address while miscInit0[30] is set */
     unsigned preview_filter4; /* Opt in only for presentation. Leave zero for reference comparisons. */
+    /* Opt in only for presentation: a texel the sampler refuses (a perspective unit at W = 0, an address past the
+     * memory) is 0 and the walk goes on. Left zero, the triangle is refused, and in a command FIFO the FIFO faults
+     * and stops - a game drawing with W = 0 and texturing on that the colour path does not read hangs there. */
+    unsigned preview_texels;
+    /* 1: whoever shows the picture gives the shown surfaces back when it reads them (pt_vsa100_touch_shown), and the
+     * retrace does not, so the GPU is waited for once a picture. Left zero, every retrace gives them back. */
+    unsigned picture_touch;
+    /* Opt in only for presentation: renderMode[21]'s clip rectangle (clipLeftRight1/clipLowYHighY1) with an odd edge
+     * clips at that pixel. Left zero, the triangle is refused, as no oracle says whether the card rounds the edge to
+     * a pixel pair; in a command FIFO the FIFO faults and stops. Unreal Tournament's Glide renderer under Mac OS 9
+     * sets left 1, right 640. */
+    unsigned preview_clip;
     uint16_t dram_mode; /* SDRAM mode pins latched by 2D command 13. */
     uint8_t crtc[256], seq[8], gfx[16], attr[32], vgamisc, vga_enable, vga_feature, ci, si, gi, ai, attr_data;
     uint8_t dac_ri, dac_wi, dac_rpart, dac_wpart, dac_state, dac_mask;
     uint8_t ddc_state, ddc_count, ddc_byte, ddc_low, ddc_next, ddc_ack, ddc_offset;
     uint64_t now_ns, phase, fraction, retraces;
     unsigned clock_started;
+    /* Genlocked (the SLI slave whose lines the master shows, pt_vsa100_pair_clock): its retraces are the master's, so
+     * a synchronized swap takes effect at the retrace the master's does. genlock_seen: the master's count last taken. */
+    const struct PtVsa100 *genlock;
+    uint64_t genlock_seen;
+    /* The chip that snoops this one's BAR1 writes, with counted command FIFOs at the same bases (the SLI slave,
+     * pt_vsa100_pair_view_fault): the counted FIFOs' granules are lent to the CPU all the same, and each word the
+     * harvest counts is written into its memory and counted there too, as the trapped write would have been. NULL:
+     * none; with one, nothing else of BAR1 is open for writing. */
+    struct PtVsa100 *fifo_mirror;
+    /* Both chips of a pair run by one (pt_vsa100_pair_service: their counted FIFO the same, the slave snooping the
+     * master's writes): the master runs the FIFO, each of its writes then the slave's (exec_partner, exec_lead while
+     * the master's write runs, exec_follow while the slave's does); the slave's FIFO is stepped without its writes
+     * (fifo_dry). In SLI the master's batches draw the slave's rows as well (sli_follow: the slave, sli_lead: its
+     * master) - the setup and drawing of each triangle done once for both chips - and tell the slave, write by
+     * write, which of its triangles are drawn (shared[]: 1 drawn for it, 0 its own). exec_skips: 3D writes another
+     * chip took and this one did not (chipMask), other than sliCtrl's and chipMask's - its state is then not the
+     * other's. */
+    struct PtVsa100 *exec_partner, *sli_follow, *sli_lead;
+    unsigned exec_lead, exec_follow, fifo_dry, exec_skips;
+    uint8_t shared[8];
+    unsigned shared_n, shared_at;
     uint64_t unknown[PT_VSA_REGIONS];
     PtVsaAccess log[PT_VSA_LOG];
     unsigned log_count;
@@ -123,6 +159,21 @@ int pt_vsa100_fifo_reg(PtVsa100 *, uint32_t, unsigned, int, uint32_t *);
 /* The CPU wrote these bytes of the card's memory: a word inside a FIFO that counts its writes is counted (holes
  * filled); other writes are ignored. */
 void pt_vsa100_fifo_written(PtVsa100 *, uint32_t, unsigned);
+/* 1: other has each counted command FIFO of this chip's (one at least) at the same place and size, counted too -
+ * what a chip that snoops this one's writes needs to be its fifo_mirror. */
+int pt_vsa100_fifo_same(PtVsa100 *, PtVsa100 *other);
+/* pt_vsa100_fifo_same, but other's rings may be larger: each word written into this chip's is at the same place in
+ * other's, which a fifo_mirror needs. 3dfx's driver with Glide's 4x FSAA gives the master's FIFO 0 255 pages and the
+ * slave's 256 at the same base; with fifo_same every command word trapped. */
+int pt_vsa100_fifo_mirrors(PtVsa100 *, PtVsa100 *other);
+/* 1: this chip's readers are where the master's are in each of its counted FIFOs - a fifo_mirror that may not run
+ * on: the master takes each word from the CPU's view as it runs it, and gives it the mirror then. */
+int pt_vsa100_fifo_level(PtVsa100 *, PtVsa100 *master);
+/* 1: a 3D write would wait now (a swap queued, an interrupt waited for: vsa100_3d.c). */
+int pt_vsa100_lfb_stalled(PtVsa100 *);
+/* 1: 3D register reg (its index) is drawing state - not sliCtrl, chipMask, a command (nop, swap), the swap's
+ * addresses or a counter: written to one chip of a pair run by one alone, their states part (exec_skips). */
+int pt_vsa100_draw_reg(unsigned reg);
 int pt_vsa100_fifo_holds(const PtVsa100 *, uint32_t address, uint32_t bytes);
 int pt_vsa100_fifo_lends(const PtVsa100 *, uint32_t address, uint32_t bytes);
 int pt_vsa100_fifo_counts(const PtVsa100 *, uint32_t address, uint32_t bytes);
@@ -155,6 +206,8 @@ int pt_vsa100_lfb_read(PtVsa100 *, PtVsa100 *peer, uint32_t offset, uint32_t pee
 void pt_vsa100_view(PtVsa100 *, uint8_t *bytes, uint32_t size, PtVsaViewProtect, void *ctx);
 int pt_vsa100_view_fault(PtVsa100 *, uint32_t offset, int write);
 void pt_vsa100_view_reclaim(PtVsa100 *);
+/* The granules over these bytes of the card's memory closed: the model is to write them (a triangle taken into a batch). */
+void pt_vsa100_view_close(PtVsa100 *, uint32_t physical, uint32_t bytes);
 /* What the CPU wrote through the view back into the card's memory; granules it only read stay open. For readers of
  * the memory that change nothing (the display, a hash). */
 void pt_vsa100_view_sync(PtVsa100 *);
@@ -183,8 +236,36 @@ int pt_vsa100_sample(const PtVsa100 *, unsigned x, unsigned physical_y, unsigned
 /* The hardware cursor drawn over rgb (the pixel under it) at screen x, y; 0 only when its pattern is not in the
  * card's memory. */
 int pt_vsa100_cursor(const PtVsa100 *, unsigned x, unsigned y, unsigned rgb[3]);
+/* The two with the display decoded once by the caller (pt_vsa100_display): a frame's million pixels decoded it a
+ * million times. */
+int pt_vsa100_sample_in(const PtVsa100 *, const PtVsaDisplay *, unsigned x, unsigned physical_y, unsigned screen_y,
+                        unsigned rgb[3]);
+int pt_vsa100_cursor_in(const PtVsa100 *, const PtVsaDisplay *, unsigned x, unsigned y, unsigned rgb[3]);
+/* pt_vsa100_sample_in for a whole scan line (no cursor, before the divider): what one chip gives an SLI picture.
+ * pt_vsa100_lines at each picture (allocates when l is NULL; NULL without memory), then pt_vsa100_line for each line:
+ * the line's pixels, valid until the next call; NULL where pt_vsa100_sample_in fails. */
+typedef struct PtVsaLines PtVsaLines;
+typedef unsigned PtVsaRgb[3];
+PtVsaLines *pt_vsa100_lines(PtVsaLines *, const PtVsa100 *);
+const PtVsaRgb *pt_vsa100_line(const PtVsa100 *, const PtVsaDisplay *, PtVsaLines *, unsigned physical_y,
+                               unsigned screen_y);
 /* The whole displayed picture as RGBA rows of `pitch` bytes; 0 when the display is off or the buffer is too small. */
 int pt_vsa100_rgba(const PtVsa100 *, uint8_t *dst, size_t bytes, size_t pitch);
+/* A hash of everything pt_vsa100_rgba reads: the display registers, the CLUT, the cursor's pattern and the bytes of
+ * the shown desktop and overlay. The same hash, the same picture (a GPU batch drawing into them synced first). */
+uint64_t pt_vsa100_shown_hash(const PtVsa100 *);
+/* The GPU batches back in the memory where they overlap what pt_vsa100_rgba reads, and only there (a batch drawing
+ * the back buffer goes on). */
+void pt_vsa100_touch_shown(PtVsa100 *);
+/* The same over the surfaces another chip's video registers show (an SLI slave whose lines the master's registers
+ * fetch: pt_vsa100_pair_touch_shown). */
+void pt_vsa100_touch_shown_as(PtVsa100 *, const PtVsa100 *regs);
+/* 1: pt_vsa100_touch_shown_as would wait for the GPU now (pt_vsa100_gpu_touch_busy); the batches that draw the shown
+ * surfaces are started on the way. */
+int pt_vsa100_shown_busy_as(PtVsa100 *, const PtVsa100 *regs);
+/* How many of the batches started last may go on drawing while pt_vsa100_touch_shown_as waits for none
+ * (pt_vsa100_gpu_touch_keep); UINT32_MAX: any. */
+unsigned pt_vsa100_shown_keep_as(PtVsa100 *, const PtVsa100 *regs);
 /* Queued buffer swaps whose time has come take effect: a synchronized one after its interval of retraces. */
 void pt_vsa100_swap_tick(PtVsa100 *);
 /* An access to the 3D registers, or to the texture download aperture (pt_vsa100_texture_access). */
@@ -200,6 +281,11 @@ int pt_vsa100_reject(PtVsa100 *, unsigned region, uint32_t offset, int write);
 int pt_vsa100_texture_reg(PtVsa100 *, unsigned, unsigned, uint32_t);
 /* A write to the texture download aperture: texels into the unit's level as its registers place them. */
 int pt_vsa100_texture_access(PtVsa100 *, uint32_t, unsigned, int, uint32_t *);
+/* `count` words written to the texture download aperture from `offset` on, as that many 4-byte
+ * pt_vsa100_texture_access writes would write them; pt_vsa100_fifo_download: as the command FIFO's writes of them
+ * through BAR0 would (pt_vsa100_mmio with fifo_dispatch). */
+int pt_vsa100_texture_download(PtVsa100 *, uint32_t offset, const uint32_t *words, unsigned count);
+int pt_vsa100_fifo_download(PtVsa100 *, uint32_t offset, const uint32_t *words, unsigned count);
 int pt_vsa100_texture_sample(PtVsa100 *, const int64_t[2][3], const int64_t[2][2][3], unsigned, unsigned,
                              uint32_t, uint32_t *);
 void pt_vsa100_texture_state(const PtVsa100 *, PtVsaState *);

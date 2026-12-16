@@ -34,7 +34,7 @@ clang -std=c11 -O2 -Wall -Wextra -Werror -Iinclude src/voodoo1.c tests/voodoo1.c
 clang -std=c11 -O2 -Wall -Wextra -Werror -Iinclude src/voodoo1.c tests/voodoo1-fan.c -o build/test-voodoo1-fan
 # The Voodoo5 (VSA-100 pair): Astra's host checks.
 # PT_VSA_TEXTURE_ORACLE: the texture arithmetic on doubles the model had before the integer path, for pipe and texmath.
-for t in core pair of 2d 3d texture overlay cmdfifo cmdfifo-wrap lfb-alias pipe gpu texmath view; do
+for t in core pair of 2d 3d texture overlay cmdfifo cmdfifo-wrap harvest lfb-alias pipe gpu texmath view; do
     clang -std=c11 -O2 -Wall -Wextra -Werror -DPT_VSA_TEXTURE_ORACLE -Iinclude -Isrc tests/vsa100-$t.c src/vsa100*.c \
         -o build/test-vsa100-$t
 done
@@ -80,6 +80,6 @@ if [ "${1-}" = "--test" ]; then
     ./build/test-dis68k
     ./build/test-voodoo1
     ./build/test-voodoo1-fan
-    for t in core pair of 2d 3d texture overlay cmdfifo cmdfifo-wrap lfb-alias pipe gpu texmath view 3d-batches; do ./build/test-vsa100-$t || exit 1; done
+    for t in core pair of 2d 3d texture overlay cmdfifo cmdfifo-wrap harvest lfb-alias pipe gpu texmath view 3d-batches; do ./build/test-vsa100-$t || exit 1; done
     PYTHONDONTWRITEBYTECODE=1 python3 tests/g4-coverage.py build/test-g4-decode
 fi

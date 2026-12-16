@@ -94,6 +94,21 @@ int main(void) {
     reg(0, 0x304, 1u << 25);
     download(0x4000000, 4, 0xa1b2c3d4);
     assert(ram[0x500000] == 0xa1 && ram[0x500003] == 0xd4);
+    /* A large linear map (tbig): downloads count from LOD 0, 0xa80000 bytes below texBaseAddr for RGB565 (LOD 0-2
+     * of 2048, 1024 and 512 texels a side), so LOD 3 is at texBaseAddr and LOD 2 0x80000 below it. */
+    reg(0, 0x30c, 0x300000);
+    reg(0, 0x304, (1u << 30) | 8u | (8u << 6));
+    reg(0, 0x300, local | (10u << 8));
+    download(0x4000000 + 0xa80000, 2, 0x07e0);
+    download(0x4000000 + 0xa00000, 2, 0xf800);
+    assert(ram[0x300000] == 0xe0 && ram[0x300001] == 0x07 && ram[0x280001] == 0xf8 && sample(0, 0) == 0xffff0000);
+    /* With tbig S and T count 256 across LOD 0 (2048 texels), as Glide3 sends them: S 32 is texel 256 of LOD 0, 64
+     * of LOD 2. */
+    ram[0x280000 + 64 * 2] = 0x1f;
+    ram[0x280000 + 64 * 2 + 1] = 0;
+    ram[0x280000 + 32 * 2] = 0xe0;
+    ram[0x280000 + 32 * 2 + 1] = 0x07;
+    assert(sample(32, 0) == 0xff0000ff);
     /* 3dfx Texus2, DXT1/3/5: hand-encoded blocks including transparent, 4-bit and interpolated alpha. */
     reg(0, 0x304, 0);
     reg(0, 0x300, local | (1u << 31) | (1u << 8));
@@ -114,6 +129,21 @@ int main(void) {
     assert(sample(0, 0) == 0xdaff0000);
     download(0x600000, 4, 0x003e6401);
     assert(sample(0, 0) == 0x00ff0000 && sample(1, 0) == 0xffff0000);
+    /* FXT1 (compressed format 0, OpenGL's GL_COMPRESSED_RGB): 8 x 4 blocks. CC_CHROMA with red, green,
+     * blue and white, the left half indexed 0-3 and the right 3-0; CC_HI from black to blue, indices 0, 6, 3 and 7. */
+    reg(0, 0x300, local | (1u << 31));
+    download(0x600000, 4, 0xe4);
+    download(0x600004, 4, 0x1b);
+    download(0x600008, 4, 0xc1f07c00);
+    download(0x60000c, 4, 0x4fffe007);
+    assert(sample(0, 0) == 0xffff0000 && sample(1, 0) == 0xff00ff00 && sample(2, 0) == 0xff0000ff);
+    assert(sample(3, 0) == 0xffffffff && sample(4, 0) == 0xffffffff && sample(7, 0) == 0xffff0000);
+    download(0x600000, 4, 0xef0);
+    download(0x600004, 4, 0);
+    download(0x600008, 4, 0);
+    download(0x60000c, 4, 0x000f8000);
+    assert(sample(0, 0) == 0xff000000 && sample(1, 0) == 0xff0000ff && sample(2, 0) == 0xff000080);
+    assert(sample(3, 0) == 0);
     /* Upper part of a tiled compressed download, second DXT1 4x4 block. */
     reg(0, 0x300, local | (1u << 31) | (1u << 8));
     reg(0, 0x30c, 0x700001 | (4u << 25));

@@ -695,7 +695,7 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
         guard !busy, let folder = selected else { return }
         do {
             var item = try Installation.load(folder)
-            let (alert, profile, screen, cpu, gpu, vram, ram, disk, display, upscale, scale) = settingsAlert(item)
+            let (alert, profile, screen, cpu, gpu, vram, ram, disk, display, upscale, scale, ssh, sshPort) = settingsAlert(item)
             alert.beginSheetModal(for: window) { response in
                 if response == .alertThirdButtonReturn {
                     self.work {
@@ -724,6 +724,13 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
                 item.upscale = upscale.state == .on
                 let chosen = renderScales[scale.indexOfSelectedItem]
                 item.renderScale = chosen == defaultRenderScale ? nil : chosen  // nil follows the default
+                item.ssh = ssh.indexOfSelectedItem > 0 && !item.installerIdentity.classic ? sshHosts[ssh.indexOfSelectedItem - 1] : nil
+                let port = Int(sshPort.stringValue.trimmingCharacters(in: .whitespaces)) ?? 0
+                guard item.ssh == nil || (1024...65535).contains(port) else {
+                    self.show(InstallError("Remote Login port must be 1024–65535"))
+                    return
+                }
+                item.sshPort = item.ssh == nil || port == 2222 ? nil : port  // nil follows the default (and Off keeps none)
                 let limit = max(maxDiskGiB(item.installerIdentity), item.diskGiB)
                 guard let size = Int(disk.stringValue), size >= item.diskGiB && size <= limit else {
                     self.show(InstallError("Disk size must stay the same or increase, up to \(limit) GB"))

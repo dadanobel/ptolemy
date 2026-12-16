@@ -64,7 +64,8 @@ void pt_vsa_state(const PtVsa100 *v, PtVsaState *s) {
                       .range = r[RANGE],
                       .fog_color = r[FOG_COLOR],
                       .stipple = r[STIPPLE],
-                      .y_origin = r[RENDER] & 4 ? (r[RENDER] >> 3) & 4095 : (v->io[4] >> 18) & 4095};
+                      .y_origin = r[RENDER] & 4 ? (r[RENDER] >> 3) & 4095 : (v->io[4] >> 18) & 4095,
+                      .preview_texels = v->preview_texels};
     memcpy(s->fog_table, r + FOG_TABLE, sizeof s->fog_table);
 }
 static int refuse(PtVsa100 *v, unsigned reg) {
@@ -79,7 +80,7 @@ int pt_vsa_pixel_state(PtVsa100 *v, int raster) {
         return refuse(v, RENDER);
     if (!raster)
         return 1;
-    if ((r[RENDER] & (1u << 21)) && (r[CLIPX1] & 0x00010001))
+    if ((r[RENDER] & (1u << 21)) && (r[CLIPX1] & 0x00010001) && !v->preview_clip)
         return refuse(v, CLIPX1);
     if (rm != 2 && (r[FBZ] & (1u << 19)) && (r[FBZ] & 512) && (r[ALPHA] & 16)) {
         unsigned sf = (r[ALPHA] >> 8) & 15, df = (r[ALPHA] >> 12) & 15;
@@ -125,8 +126,9 @@ int pt_vsa_fill(PtVsa100 *v, unsigned cmd) {
     }
     /* Among the triangles of a batch when the batch takes it (pt_vsa_pipe_fill): drawn with them, in its turn - a
      * fill a frame ended the batch and went over the frame on the CPU, 5-10 % of the vCPU thread in UT (FROM-CLAUDE
-     * 6.12-6). A state a batch does not draw (AA with its second pass, SLI) has the batch drawn first. */
+     * 6.12-6). A state a batch does not draw (SLI) has the batch drawn first; AA's second pass is a fill of its own. */
     PtVsaTri fill = {.flags = PT_VSA_TRI_FILL | (dither ? PT_VSA_TRI_DITHER : 0) |
+                              (v->raster.secondary_pass ? PT_VSA_TRI_SECONDARY : 0) |
                               (r[COLOR_BASE] == r[AUX_BASE] && r[COLOR_STRIDE] == r[AUX_STRIDE] ? PT_VSA_TRI_AUX : 0)};
     if (pt_vsa_gpu_triangle(v, &fill, &s))
         return 1;

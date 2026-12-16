@@ -13,12 +13,15 @@ typedef struct {
      * three W, 18 for S and T. */
     int64_t plane[3][12];
     int xy[6]; /* signed 12.4 */
-    PtVsaVertex vertex[2];
+    PtVsaVertex vertex[3]; /* oldest first */
     unsigned vertices, parity, secondary_pass, chip_id;
     uint32_t refused_reg, refused_value;
     uint32_t secondary[2], overlay[2];
     uint32_t swap[2][4];
     unsigned swaps, pending, irq_wait;
     uint64_t last_swap, enqueue_retrace[2], swaps_done;
+    /* the desktop and overlay starts a swap last replaced, with bit 31 set; 0 until one did: the frame shown before
+     * (pt_vsa100_pair_older) */
+    uint32_t before[2];
 } PtVsa1003D;
 #endif

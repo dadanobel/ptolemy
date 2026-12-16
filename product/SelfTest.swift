@@ -215,6 +215,23 @@ func productSelfTest() throws {
     let resources = ProductResources(root: root)
     item.cpu = "7447a"
     let a = resources.arguments(item, folder, cd: "/dev/rdisk20")
+    /* Remote Login (SSH): off by default; on, the guest's port 22 forwarded from the address and port chosen. */
+    try check(!a.contains("--forward"), "Remote Login: no forward by default")
+    var remote = item
+    remote.ssh = "0.0.0.0"
+    remote.sshPort = 2223
+    try remote.validate()
+    let fa = resources.arguments(remote, folder, cd: nil)
+    try check(fa.firstIndex(of: "--forward").map { fa[$0 + 1] == "tcp:0.0.0.0:2223:22" } == true, "Remote Login: all networks, port 2223")
+    remote.ssh = "127.0.0.1"
+    remote.sshPort = nil
+    let fl = resources.arguments(remote, folder, cd: nil)
+    try check(fl.firstIndex(of: "--forward").map { fl[$0 + 1] == "tcp:127.0.0.1:2222:22" } == true, "Remote Login: this Mac, port 2222")
+    remote.sshPort = 80
+    try check((try? remote.validate()) == nil, "Remote Login: a privileged host port is refused")
+    remote.sshPort = nil
+    remote.ssh = "10.0.0.1"
+    try check((try? remote.validate()) == nil, "Remote Login: only this Mac or all networks")
     /* Mac OS 9 and Panther (beta 6): the CD image read raw, the processors, the engine's arguments, a blank disk, Energy
      * Saver set aside. The fixture: an Apple partition map whose entry 1 is an HFS partition at block 8, its MDB "BD". */
     var cd = Data(count: 512 * 24)
@@ -284,6 +301,9 @@ func productSelfTest() throws {
     nine.cpu = "7455"
     nine.ram = 512
     try nine.validate()
+    var nineSSH = nine
+    nineSSH.ssh = "127.0.0.1"
+    try check((try? nineSSH.validate()) == nil, "Mac OS 9: no Remote Login (no SSH server)")
     try check(cpuChoices(nine).map { $0.id } == ["750", "7400", "7455"] && !nine.diskArguments.contains("-fs"), "Mac OS 9: G3, 7400, 7455; blank disk")
     let fromCD = resources.arguments(nine, folder, cd: cdURL.path)
     for args in [fromCD, resources.arguments(nine, folder, cd: nil)] {
