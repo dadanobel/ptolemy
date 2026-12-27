@@ -22,6 +22,7 @@ typedef struct {
     uint32_t datatype, mix, direction, brush_xy, brush[64], brush_fg, brush_bg, src_fg, src_bg;
     uint32_t write_mask, cmp, cmp_src, cmp_dst, cmp_mask; /* in effect: the registers under GMC bits 28 and 30 */
     uint32_t gmc, cmp_reg, write_mask_reg, cmp_mask_reg;   /* as written */
+    int cmp_live; /* CLR_CMP_CNTL written after the last GMC with bit 28: its functions in effect */
     uint32_t dst_xy, src_xy, extent, clip_tl, clip_br, src_br, default_br;
     uint32_t *host; /* Caller-owned staging, in register words; disjoint from VRAM. */
     size_t capacity, needed, used;
