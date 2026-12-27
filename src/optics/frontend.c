@@ -1221,7 +1221,11 @@ static int blit_reference(PtRadeon *d, uint32_t gmc, unsigned bpp, uint32_t w, u
             ok = gpu_copy(d, (uint64_t)soff + (uint64_t)(sy + y) * spitch + (uint64_t)sx * bpp, m + size + y * row,
                           row, 0);
     }
-    ok = ok && !pt_gui2d_write(&g, (PtGui2dMemory){m, 2 * size, !exact_2d()}, DST_HEIGHT_WIDTH, h << 16 | w, &dirty);
+    /* Pixels in the byte order the plain fill below writes them: little-endian on the R200 family (the Radeon 9000) and
+     * with the contract, big-endian otherwise. Read big-endian on a Radeon 9000, Mac OS 9's white (ff ff ff 00) matched
+     * no colour key and a fill of the highlight colour 00ccccff landed as an olive (r cc, g cc, b 00). */
+    ok = ok && !pt_gui2d_write(&g, (PtGui2dMemory){m, 2 * size, !(exact_2d() || d->r200)}, DST_HEIGHT_WIDTH,
+                               h << 16 | w, &dirty);
     for (int y = 0; ok && y < dirty.height; y++) {
         size_t at = (size_t)(dirty.y + y) * row + (size_t)dirty.x * bpp, n = (size_t)dirty.width * bpp;
         ok = gpu_copy(d, (uint64_t)doff + (uint64_t)(dy + dirty.y + y) * dpitch + (uint64_t)(dx + dirty.x) * bpp,
@@ -1328,7 +1332,12 @@ static void blit(PtRadeon *d, int cp_rectangle) {
         gmc &= ~8u;
     }
     int copy = rop == 0xcc && src_source == 2, fill = (rop == 0xf0 && brush == 13) || rop == 0x00 || rop == 0xff;
-    if (!bpp || !w || !h || !(copy || fill) || (gmc & 0xc) || (swap && bpp != 4 && !(swap == 1 && bpp == 2)) ||
+    /* A colour compare in effect (CLR_CMP_CNTL source or destination function, after GMC bit 28) gates every pixel,
+     * which the plain copy and fill below do not: Mac OS 9 highlights a selection with a solid fill of the highlight
+     * colour where the destination equals the background colour, and without the gate the text under it was
+     * overwritten. Such operations go to the reference engine. */
+    int compare = (d->g2d.cmp & 0x707u) != 0;
+    if (!bpp || !w || !h || !(copy || fill) || compare || (gmc & 0xc) || (swap && bpp != 4 && !(swap == 1 && bpp == 2)) ||
         (d->reg[DP_WRITE_MASK / 4] != 0xffffffffu && bpp == 4)) {
         if (bpp && src_source != 3 && !swap &&
             blit_reference(d, gmc, bpp, w, h, dx, dy, sx, sy, doff, dpitch, soff, spitch, def, cp_rectangle))

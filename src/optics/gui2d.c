@@ -23,13 +23,16 @@ void pt_gui2d_init(PtGui2d *s, uint32_t *staging, size_t words) {
     s->cmp_mask = s->write_mask = s->cmp_mask_reg = s->write_mask_reg = UINT32_MAX;
     s->direction = 3;
 }
-/* GMC_CLR_CMP_CNTL_DIS (bit 28) and GMC_WR_MSK_DIS (bit 30) switch the colour compare and the write mask off while
- * they are set, whatever order the registers come in: Mac OS 9's ATI Accelerator writes CLR_CMP_CNTL after a GMC with
- * bit 28 (MacBench Publishing Graphics, u758zzk8c: the compare taken as on, 84 fills refused). */
-/* CLR_CMP_CNTL's source select 3 is refused only with a compare function on: off (GMC bit 28 or functions 0) the select
- * means nothing - the accelerator's fills carry 0x03000505 under bit 28 (u758zzm0). */
+/* GMC_CLR_CMP_CNTL_DIS (bit 28) puts the colour compare out of effect when the GMC is written; a CLR_CMP_CNTL written
+ * after it puts its functions back in effect. Mac OS 9's ATI Accelerator highlights a selection that way: a GMC with
+ * bit 28, then CLR_CMP_CNTL 03000505 (both keys, not equal) and a solid fill of the highlight colour, which changes
+ * only the pixels of the background or highlight colour; with the compare kept off the fill covered the text. The
+ * X.org Radeon driver relies on the same order: its GMC always carries bit 28, its transparent copies write
+ * CLR_CMP_CNTL after it. GMC_WR_MSK_DIS (bit 30) switches the write mask off while it is set. */
+/* CLR_CMP_CNTL's source select 3 swaps its two keys (draw); out of effect (GMC bit 28 or functions 0) the select means
+ * nothing - the accelerator's fills carry 0x03000505 under bit 28 (u758zzm0). */
 static void in_effect(PtGui2d *s) {
-    s->cmp = (s->gmc & (1u << 28)) ? s->cmp_reg & ~0x707u : s->cmp_reg;
+    s->cmp = s->cmp_live ? s->cmp_reg : s->cmp_reg & ~0x707u;
     s->write_mask = (s->gmc & (1u << 30)) ? UINT32_MAX : s->write_mask_reg;
     s->cmp_mask = (s->gmc & (1u << 30)) ? UINT32_MAX : s->cmp_mask_reg;
 }
@@ -50,6 +53,7 @@ static void master(PtGui2d *s, uint32_t v) {
         s->clip_br = s->default_br;
     }
     s->gmc = v;
+    s->cmp_live = !(v & (1u << 28));
     in_effect(s);
     if (v & (1u << 31))
         s->brush_xy = 0;
@@ -94,6 +98,13 @@ static int supported_cmp(unsigned f) {
 static int passes(unsigned f, uint32_t value, uint32_t key, uint32_t mask) {
     int eq = ((value ^ key) & mask) == 0;
     return !f || (f == 4 && eq) || (f == 5 && !eq);
+}
+/* The comparison of select 3 as the card's colour key uses it (the X.org Radeon driver's transparent copies): true
+ * for function 1, for 4 when the value equals the key under the mask, for 5 when it does not; a true comparison keeps
+ * the pixel from being written. */
+static int cmp_true(unsigned f, uint32_t value, uint32_t key, uint32_t mask) {
+    int eq = ((value ^ key) & mask) == 0;
+    return f == 1 || (f == 4 && eq) || (f == 5 && !eq);
 }
 /* Words of host data a width x height operation takes: packed pixels (type 3) or mono bits by 32-bit row. */
 static size_t host_words(unsigned w, unsigned h, unsigned type, unsigned bytes) {
@@ -162,9 +173,17 @@ static int draw(PtGui2d *s, PtGui2dMemory m, PtGui2dRect *dirty, int host_ready)
              rop = (s->mix >> 16) & 255;
     unsigned select = (s->cmp >> 24) & 3, sf = s->cmp & 7, df = (s->cmp >> 8) & 7;
     int src_cmp = (select == 1 || select == 2) && sf, dst_cmp = (select == 0 || select == 2) && df;
+    /* Select 3: the destination is compared with both keys, the source key under the source function and the
+     * destination key under the destination function. A pixel that matches the destination key takes the source key,
+     * one that matches the source key takes the destination key, any other stays. Mac OS 9's ATI Accelerator draws
+     * QuickDraw's highlight mode with it: one solid fill, CLR_CMP_CNTL 03000505, the highlight colour as the source key
+     * and the background as the destination key; the same operation selects a row and deselects it again, and the
+     * text keeps its colour. */
+    int both_cmp = select == 3 && (sf || df);
     int use_s = ((rop ^ (rop >> 2)) & 0x33) || src_cmp, use_p = ((rop ^ (rop >> 4)) & 15) != 0;
     int mem = use_s && source == 2, host = source == 3;
-    if (!bytes || s->dst.tile || (s->direction & 0x18) || (mem && s->src.tile) || (select == 3 && (sf || df)) ||
+    if (!bytes || s->dst.tile || (s->direction & 0x18) || (mem && s->src.tile) ||
+        (both_cmp && (!supported_cmp(sf) || !supported_cmp(df))) ||
         (src_cmp && !supported_cmp(sf)) || (dst_cmp && !supported_cmp(df)) || (use_s && !mem && !host) ||
         (mem && type != 3) || (host && type != 0 && type != 1 && type != 3) ||
         (use_p && brush != 0 && brush != 1 && brush != 10 && brush != 13 && brush != 15))
@@ -208,9 +227,20 @@ static int draw(PtGui2d *s, PtGui2dMemory m, PtGui2dRect *dirty, int host_ready)
             if (use_p)
                 p = brush_pixel(s, brush, dx, dy, bytes, &skip);
             unsigned cm = s->cmp_mask & (bytes == 1 ? 255u : bytes == 2 ? 65535u : UINT32_MAX);
+            /* 32 bpp is xRGB: the top byte is not a colour (QuickDraw's keys carry 0 there, the pixels need not) */
+            unsigned cm24 = bytes == 4 ? cm & 0x00ffffffu : cm;
             if (skip || (src_cmp && !passes(sf, src, s->cmp_src, cm)) || (dst_cmp && !passes(df, d, s->cmp_dst, cm)))
                 continue;
-            uint32_t result = (mix(rop, p, src, d) & mask) | (d & ~mask);
+            uint32_t result;
+            if (both_cmp) { /* the two keys swap; any other pixel stays */
+                if (!cmp_true(df, d, s->cmp_dst, cm24))
+                    result = (s->cmp_src & mask) | (d & ~mask);
+                else if (!cmp_true(sf, d, s->cmp_src, cm24))
+                    result = (s->cmp_dst & mask) | (d & ~mask);
+                else
+                    continue;
+            } else
+                result = (mix(rop, p, src, d) & mask) | (d & ~mask);
             if (result != d) {
                 put_pixel(dst, bytes, m.big_endian, result);
                 include_pixel(dirty, dx, dy);
@@ -276,6 +306,7 @@ int pt_gui2d_write(PtGui2d *s, PtGui2dMemory m, unsigned reg, uint32_t v, PtGui2
         break;
     case 0x15c0:
         s->cmp_reg = v;
+        s->cmp_live = 1;
         in_effect(s);
         break;
     case 0x15c4:
