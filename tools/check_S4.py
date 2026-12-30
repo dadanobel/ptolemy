@@ -8,7 +8,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-UNITS = ('platform block dma scsi atapi ata hid input usb_msc usb_uvc ohci audio audio_macos pmu i2c nvram board devices').split()
+UNITS = ('platform block dma scsi atapi ata hid input usb_msc usb_uvc ohci audio audio_macos pmu i2c nvram board screens devices').split()
 
 
 def anchor(text, s):  # the one span of text that s matches, whitespace aside (the sources are clang-formatted)

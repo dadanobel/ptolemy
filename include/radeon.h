@@ -6,6 +6,9 @@
 #include "dma.h"
 #include <stdio.h>
 typedef struct PtRadeon PtRadeon;
+enum {
+    PT_SCREENS_MAX = 3 /* the members of IONDRVSupport's interrupt set (guest/ndrv/display.c) */
+};
 typedef struct {
     uint64_t epoch, seq;
 } PtGpuTicket;
@@ -16,6 +19,11 @@ typedef struct {
     void (*irq)(void *, int);
     void *irq_opaque;
     unsigned width, height, vram_mb; /* Zero: 128 MiB. mac99 supports 64/128/256. */
+    /* Several screens (Mac OS X, with the display NDRV): how many, and the boot modes of the others, each its own CRTC and frame buffer in the one VRAM. 0 and 1: one screen. */
+    unsigned screens;
+    struct {
+        unsigned width, height;
+    } screen[PT_SCREENS_MAX]; /* [0] is not used: width, height */
     /* Experimental: CPU-owner hook, only while all CP/RQ/GPU work is idle.
      * Revoke finishes BEFORE publishing any new GPU command. NULL = trap all.
      * Interpreter aliases must be revoked together with the stage-2 mapping. */
@@ -66,11 +74,18 @@ int pt_radeon_reset(PtRadeon *);
  * offset in the VRAM BAR, which aperture the CPU draws through), set colour table entries. */
 int pt_radeon_display_mode(PtRadeon *, unsigned width, unsigned height, unsigned depth, uint32_t *fb_offset);
 int pt_radeon_palette(PtRadeon *, unsigned start, unsigned count, const uint32_t *rgb);
+/* The same for screen n (0: the calls above), and its boot geometry: address in the VRAM BAR, row bytes, width, height,
+ * depth. Nonzero: no such screen. */
+int pt_radeon_screen_mode(PtRadeon *, unsigned n, unsigned width, unsigned height, unsigned depth, uint32_t *fb_offset);
+int pt_radeon_screen_palette(PtRadeon *, unsigned n, unsigned start, unsigned count, const uint32_t *rgb);
+int pt_radeon_screen_size(PtRadeon *, unsigned n, unsigned *width, unsigned *height); /* its mode now; 0: off */
+int pt_radeon_screen_geometry(PtRadeon *, unsigned n, uint32_t geometry[5]);
 /* CPU owner: the VRAM BAR moved and the board withdrew its mapping; the CPU view (fast VRAM) is mapped anew. */
 void pt_radeon_remap(PtRadeon *);
 /* UI: acquire a completed immutable snapshot, release after its Metal read
  * completes. Never reuse a slot merely because a newer frame exists. */
 int pt_radeon_frame_acquire(PtRadeon *, PtRadeonFrame *);
+int pt_radeon_screen_acquire(PtRadeon *, unsigned n, PtRadeonFrame *); /* screen n's */
 /* CPU owner: a second card (Voodoo Graphics, which switches the monitor to itself) shows its picture - width x height
  * pixels, 0x00RRGGBB in host words, copied and published as one frame per call. NULL gives the monitor back to the
  * Radeon's scanout. */

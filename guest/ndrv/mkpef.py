@@ -27,10 +27,11 @@ CFLAGS = [
     '-Werror',
 ]
 DATE = 0xE706EB80  # 2026-10-28 in Mac OS seconds since 1904 (IONDRV refuses containers before March 2001)
-IMAGE_END = 400 + 64 * 64 * 4 + 8 + 256 * 4 + 4 + 256 * 4 + 780 + 4 + 64 + 320 + 20 + 40 + 4  # struct Data in display.c
+BASE_END = 400 + 64 * 64 * 4 + 8 + 256 * 4 + 4 + 256 * 4 + 780 + 4 + 64 + 320 + 20 + 40 + 4  # struct Data in display.c
 #                         (cursor, mode, depth, colour table, base, gamma, GammaTbl, the logical address map, a property
 #                         name, the VBL service, registers, handler TVector, interrupt set members, HOST_MODE's size)
-CLASSIC_END = IMAGE_END + 12 + 14 * 4 + 8 + 32 + 24 + 1024 + 2056 + 16  # three more imports and Mac OS 9's state
+IMAGE_END = BASE_END + 8 + 8 + 16 + 36 + 4  # two more imports and the several screens' state
+CLASSIC_END = BASE_END + 12 + 14 * 4 + 8 + 32 + 24 + 1024 + 2056 + 16  # three more imports and Mac OS 9's state
 
 
 def code_bytes(tmp, classic):
@@ -81,7 +82,7 @@ def data_bytes(classic):
     )
     data = bytes(8) + desc + bytes(24) + names + hw  # six import words
     assert len(data) == 320
-    return data + bytes(12 if classic else 0)  # Mac OS 9: three more import words
+    return data + bytes(12 if classic else 8)  # three more import words for Mac OS 9, two for Mac OS X
 
 
 def name_hash(name):
@@ -101,6 +102,8 @@ def loader(classic):
     if classic:  # the same six words first (Apple's own driver imports those two as well), then the three at 320
         libs[2][1].append('IOCommandIsComplete')
         libs.append(('InterfaceLib', ['InsXTime', 'PrimeTime']))
+    else:  # after the six; its symbols come last, so it has a second entry
+        libs.append(('NameRegistryLib', ['RegistryCStrEntryToName', 'RegistryPropertyDelete']))
     exports = [('DoDriverIO', 2, 0), ('TheDriverDescription', 1, 8)]  # name, class (TVector, data), data offset
     strings = b''
 
@@ -119,8 +122,8 @@ def loader(classic):
     export_names = [add(n) for n, _, _ in exports]
     # Data section relocations: the TVector at 0 (code, data), then 128 bytes on the six imports at 136.
     relocs = struct.pack('>3H', 0x23 << 9 | 0, 0x8000 | (128 - 1), 0x25 << 9 | 5)
-    if classic:  # from 160 on to 320, three imports
-        relocs += struct.pack('>2H', 0x8000 | (160 - 1), 0x25 << 9 | 2)
+    # from 160 on to 320, three imports or two
+    relocs += struct.pack('>2H', 0x8000 | (160 - 1), 0x25 << 9 | (2 if classic else 1))
     header_size, nsym = 56, sum(len(s) for _, s in libs)
     reloc_headers = struct.pack('>hhII', 1, 0, len(relocs) // 2, 0)
     reloc_at = header_size + len(lib_table) + len(sym_table) + len(reloc_headers)

@@ -5,6 +5,12 @@
 #include "audio.h"
 @interface PTGuestWindow () <NSMenuDelegate>
 @end
+void PTPlaceWindow(NSWindow *w, NSScreen *s) {
+    NSRect v = s.visibleFrame, f = w.frame;
+    f.size = NSMakeSize(fmin(f.size.width, v.size.width), fmin(f.size.height, v.size.height));
+    f.origin = NSMakePoint(round(NSMidX(v) - f.size.width / 2), round(NSMidY(v) - f.size.height / 2));
+    [w setFrame:f display:YES];
+}
 @implementation PTGuestWindow {
     __weak id<PTGuestWindowActions> _actions;
     PTDisplayView *_displayView;
@@ -149,6 +155,8 @@
             screen.keyEquivalentModifierMask = NSEventModifierFlagControl | NSEventModifierFlagCommand;
         }
         [self item:PTL(@"Move to Other Display") selector:@selector(moveDisplay:) menu:_viewMenu tag:0];
+        if (actions.guestScreens > 1) /* each on a display of the Mac's, as far as they go */
+            [self item:PTL(@"Full Screen on All Displays") selector:@selector(allFullScreen:) menu:_viewMenu tag:0];
         [_viewMenu addItem:[NSMenuItem separatorItem]];
         NSMenuItem *shot = [self item:PTL(@"Take Screenshot") selector:@selector(screenshot:) menu:_viewMenu tag:0];
         shot.keyEquivalent = @"s";
@@ -329,19 +337,25 @@
     (void)sender;
     [_actions exportExchangeFiles];
 }
+/* The window the View menu's commands are for: the key one, also when it shows another of the guest's screens. */
+- (PTDisplayView *)activeView {
+    NSView *v = NSApp.keyWindow.contentView;
+    return [v isKindOfClass:PTDisplayView.class] ? (PTDisplayView *)v : _displayView;
+}
 - (void)fullscreen:(id)sender {
-    [self.window toggleFullScreen:sender];
+    [self.activeView.window toggleFullScreen:sender];
 }
 - (void)capture:(id)sender {
     (void)sender;
     /* A menu key equivalent must not capture an inactive or modal window. */
     if (_displayView.inputPolicyEnabled &&
-        (!NSApp.isActive || !self.window.isKeyWindow || self.window.attachedSheet || NSApp.modalWindow))
+        (!NSApp.isActive || !self.activeView.window.isKeyWindow || self.window.attachedSheet || NSApp.modalWindow))
         return;
     if (_displayView.inputPolicyEnabled && NSApp.currentEvent.type == NSEventTypeKeyDown &&
         NSApp.currentEvent.isARepeat)
         return;
-    [_displayView setRelativeCapture:_displayView.inputPolicyEnabled ? !_displayView.isRelativeCaptured : YES];
+    PTDisplayView *view = self.activeView;
+    [view setRelativeCapture:view.inputPolicyEnabled ? !view.isRelativeCaptured : YES];
 }
 - (void)scaling:(NSMenuItem *)sender {
     if (sender.tag >= 0 && sender.tag < 3)
@@ -376,8 +390,10 @@
 }
 - (void)windowDidResignKey:(NSNotification *)note {
     (void)note;
-    if (!_stopped)
-        [_actions guestWindowFocused:NO];
+    dispatch_async(dispatch_get_main_queue(), ^{ /* not when another of the guest's screens takes over */
+        if (!self->_stopped && !([NSApp.keyWindow.contentView isKindOfClass:PTDisplayView.class]))
+            [self->_actions guestWindowFocused:NO];
+    });
 }
 /* The commands of Ptolemy's Machine menu for this machine (product/PtolemyApp.swift, machineCommand). */
 - (void)launcherCommand:(NSDictionary *)info {
@@ -512,23 +528,31 @@
 - (void)moveDisplay:(id)sender {
     (void)sender;
     NSScreen *to = nil;
+    NSWindow *active = self.activeView.window;
     for (NSScreen *s in NSScreen.screens)
-        if (!to && s != self.window.screen)
+        if (!to && s != active.screen)
             to = s;
     if (!to || _stopped)
         return;
+    if (active != self.window) { /* another of the guest's screens */
+        if (!(active.styleMask & NSWindowStyleMaskFullScreen))
+            PTPlaceWindow(active, to);
+        return;
+    }
     if (self.window.styleMask & NSWindowStyleMaskFullScreen) {
         _moveTo = to;
         [self.window toggleFullScreen:nil];
     } else
         [self placeOn:to];
 }
+- (void)allFullScreen:(id)sender {
+    (void)sender;
+    if (!_stopped)
+        [_actions fullScreenOnAllDisplays];
+}
 /* The window centred on screen s, no larger than its visible area. */
 - (void)placeOn:(NSScreen *)s {
-    NSRect v = s.visibleFrame, f = self.window.frame;
-    f.size = NSMakeSize(fmin(f.size.width, v.size.width), fmin(f.size.height, v.size.height));
-    f.origin = NSMakePoint(round(NSMidX(v) - f.size.width / 2), round(NSMidY(v) - f.size.height / 2));
-    [self.window setFrame:f display:YES];
+    PTPlaceWindow(self.window, s);
 }
 /* A display connected: a hint where to move the window. */
 - (void)screensChanged {

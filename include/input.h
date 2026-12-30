@@ -12,6 +12,7 @@ typedef struct {
     unsigned type, usage, pressed, buttons;
     int32_t x, y, wheel, pan; /* wheel and pan: scroll counts of the guest's mouse (vertical, horizontal) */
     uint16_t classic_axis_x, classic_axis_y; /* AppKit's exact guest pixel in normalized units + 1; zero if unknown */
+    unsigned screen; /* absolute: the guest's screen x and y are on, from 0 (screens.h) */
 } PtInputEvent;
 /* Main-thread producer. send must COPY the event; never retain the pointer. */
 typedef struct {

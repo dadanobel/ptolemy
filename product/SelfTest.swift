@@ -652,6 +652,16 @@ func productSelfTest() throws {
             && framed["PT_WINDOW_FRAME"] == "{{100, 120}, {900, 600}}"
             && away == windowed && custom["PT_FULLSCREEN_MODE"] == nil && custom["PT_EDID_MODE"] == "screen/1.5",
         "Window state: full screen or the frame comes back at the next start; off the screen or Custom it does not")
+    /* Several screens: Tiger and Leopard, when the machine runs (not its installer), each on a display of the Mac's */
+    var pair = item
+    try check(resources.environment(.ready, pair)["PT_SCREENS"] == nil && screenChoices(jaguar) == [1], "One screen unless asked")
+    pair.screens = 3
+    let both = resources.environment(.ready, pair, screen: air136, others: [air136])
+    try check(
+        both["PT_SCREENS"] == "3" && both["PT_SCREEN_MODES"]?.hasSuffix(",1280x800") == true
+            && resources.environment(.installer, pair)["PT_SCREENS"] == nil, "Three screens: the second on the other display")
+    pair.screenMode = "1920x1080"
+    try check(resources.environment(.ready, pair)["PT_SCREEN_MODES"] == "1920x1080,1920x1080", "A chosen size for the other screens")
     /* GitHub #17: Mac OS X's display driver offers the other profile's mode as well (PT_HOST_SCREEN) */
     var tigerWindow = item
     tigerWindow.profile = "window"

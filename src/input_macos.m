@@ -22,6 +22,7 @@
     BOOL _captured, _modernPointer, _previousCoalescing;
     CGPoint _captureOrigin;
     uint8_t _modifiers[8], _buttons;
+    BOOL _dragged;
     double _dx, _dy, _wheel, _pan, _scrollAt;
     int32_t _panOut;
     NSTrackingArea *_tracking;
@@ -645,9 +646,34 @@ static NSCursor *blank_cursor(void) {
         [self sendKey:usage pressed:_modifiers[index]];
     }
 }
+/* A drag over several windows: the view the pointer is over, else the nearest, with the pointer in its coordinates. */
+- (PTHidInputView *)dragView:(NSPoint *)p {
+    PTHidInputView *best = self;
+    NSPoint at = NSEvent.mouseLocation;
+    double nearest = INFINITY;
+    for (PTHidInputView *v in _siblings()) {
+        if (!v.window.isVisible || v.window.isMiniaturized)
+            continue;
+        NSPoint q = [v convertPoint:[v.window convertPointFromScreen:at] fromView:nil];
+        NSRect r = NSIsEmptyRect(v.guestRect) ? v.bounds : v.guestRect;
+        double dx = fmax(0, fmax(NSMinX(r) - q.x, q.x - NSMaxX(r))), dy = fmax(0, fmax(NSMinY(r) - q.y, q.y - NSMaxY(r)));
+        double d = dx * dx + dy * dy;
+        if (d == 0 && [NSWindow windowNumberAtPoint:at belowWindowWithWindowNumber:0] != v.window.windowNumber)
+            d = 1e-6; /* covered there by another window */
+        if (d < nearest) {
+            nearest = d;
+            best = v;
+            *p = q;
+        }
+    }
+    return best;
+}
 /* Keep fractional Retina/trackpad deltas; never round each tiny event away. */
 - (void)sendAbsolutePoint:(NSPoint)p wheel:(int32_t)wheel {
-    NSRect r = NSIsEmptyRect(_guestRect) ? self.bounds : _guestRect;
+    NSPoint own = p;
+    PTHidInputView *to = _siblings && (_buttons || _dragged) ? [self dragView:&p] : self;
+    _dragged = _buttons != 0; /* the release belongs where the drag ended */
+    NSRect r = NSIsEmptyRect(to.guestRect) ? to.bounds : to.guestRect;
     if (!_sink.send || r.size.width <= 0 || r.size.height <= 0)
         return;
     double x = (p.x - r.origin.x) / r.size.width, y = (p.y - r.origin.y) / r.size.height;
@@ -656,16 +682,17 @@ static NSCursor *blank_cursor(void) {
      * the outer 7.5% of 10.4 unreachable (Tiger's menu bar and Dock). Linear reaches
      * every edge on both; on 10.4.11 Tiger's cursor runs about 18% ahead of the Mac pointer until Ptolemy Tools
      * reports the guest's own mapping. */
-    BOOL calibrated = pt_env_flag("PT_R1_UX");
+    BOOL calibrated = pt_env_flag("PT_R1_UX") && !_siblings; /* several screens: the engine knows the mapping (screens.h) */
     int32_t ax = (calibrated ? pt_pointer_calibration_apply(&_calibration, 0, x) : fmax(0, fmin(1, x))) * 32767;
     int32_t ay = (calibrated ? pt_pointer_calibration_apply(&_calibration, 1, y) : fmax(0, fmin(1, y))) * 32767;
     _sentX = ax / 32767.0;
     _sentY = ay / 32767.0;
     _sentAt = pt_cursor_now();
-    _lastAbsolute = p;
+    _lastAbsolute = own;
     if (_sink.send) {
         PtInputEvent event = {
-                .type = PT_INPUT_ABSOLUTE, .buttons = _buttons, .x = ax, .y = ay, .wheel = wheel, .pan = _panOut};
+                .type = PT_INPUT_ABSOLUTE, .buttons = _buttons, .x = ax, .y = ay, .wheel = wheel, .pan = _panOut,
+                .screen = to.screen};
         if (_guestRasterSize.width > 0 && _guestRasterSize.height > 0) {
             event.classic_axis_x = 1 + pt_pointer_axis(x, (unsigned)_guestRasterSize.width);
             event.classic_axis_y = 1 + pt_pointer_axis(y, (unsigned)_guestRasterSize.height);

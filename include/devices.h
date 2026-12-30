@@ -9,6 +9,7 @@
 #include "audio.h"
 #include "pmu.h"
 #include "i2c.h"
+#include "screens.h"
 typedef struct PtDevices PtDevices;
 typedef struct {
     PtDevices *owner;
@@ -33,6 +34,7 @@ struct PtDevices {
     PtUsbUvc camera; /* PT_CAMERA=1: on the fifth port of the root hub; otherwise not attached */
     int camera_on;
     PtHid hid[3];
+    PtScreenPointer screens; /* several screens (Mac OS X) */
     PtOhci usb;
     PtPcm pcm;
     PtScreamer sound;

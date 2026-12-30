@@ -10,10 +10,15 @@ mkdir -p build/product/modules build/Ptolemy.app/Contents/MacOS build/Ptolemy.ap
 # About Ptolemy and its puzzle: Objective-C shared with the engine and Ptolemy Tools (guest/agent/about.h).
 clang -x objective-c -fobjc-arc -O2 -Wall -Wextra -Werror -target arm64-apple-macos15 -c guest/agent/about.h -o build/product/about.o
 swiftc -swift-version 5 -target arm64-apple-macos15 -O -module-cache-path "$PWD/build/product/modules" \
-    product/InstallCore.swift product/Launcher.swift product/PtolemyApp.swift product/SelfTest.swift product/Snapshot.swift \
+    product/InstallCore.swift product/Launcher.swift product/Network.swift product/PtolemyApp.swift product/SelfTest.swift \
+    product/Snapshot.swift \
     product/main.swift build/product/about.o \
-    -framework AppKit -framework CryptoKit -framework IOKit -framework DiskArbitration \
-    -o build/Ptolemy.app/Contents/MacOS/Ptolemy
+    -framework AppKit -framework CryptoKit -framework IOKit -framework DiskArbitration -framework SystemConfiguration \
+    -framework vmnet -o build/Ptolemy.app/Contents/MacOS/Ptolemy
+# The network helper for Bridged networking: started as root (with the user's password) for one machine at a time.
+clang -std=gnu11 -D_DARWIN_C_SOURCE -fobjc-arc -O2 -Wall -Wextra -Werror -Iinclude -target arm64-apple-macos15 \
+    tools/network-helper.m src/net_macos.m src/platform.c -pthread -framework Foundation -framework vmnet \
+    -o build/Ptolemy.app/Contents/Resources/ptolemy-network-helper
 cp -R product/Resources/*.lproj build/Ptolemy.app/Contents/Resources/
 cp product/Info.plist build/Ptolemy.app/Contents/Info.plist
 # The build's label in the launcher's title ("dev8", "rc1"), when given.

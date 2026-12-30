@@ -121,6 +121,7 @@ enum {
 enum {
     INT_VBLANK = 1u << 0,
     INT_VBLANK2 = 1u << 9,
+    INT_VBLANK3 = 1u << 28, /* Ptolemy's own: the third screen's (guest/ndrv/display.c) */
     INT_SW = 1u << 25,
     INT_SW_FIRE = 1u << 26,
     CRTC_VBLANK_NOW = 1u << 0,
@@ -139,6 +140,17 @@ typedef struct {
     unsigned refs;
     uint64_t seq;
 } Slot;
+/* One screen: its published frames and what they were taken from. ap: the aperture of its frame buffer. dac: the colour
+ * table of the screens after the first (the first's is the VGA DAC). crtc: the third screen's CRTC, which no register
+ * reaches (GEN_CNTL, H and V_TOTAL_DISP, PITCH, OFFSET). */
+typedef struct {
+    Slot slot[FRAME_SLOTS];
+    uint64_t frame_seq, published_writes;
+    uint32_t published_mode[5], crtc[5];
+    int frame_pending;
+    unsigned ap;
+    uint8_t dac[256][4];
+} Screen;
 enum {
     DEFER_MAX = 64
 };
@@ -173,7 +185,7 @@ struct PtRadeon {
         uint32_t offset, pitch, dx, dy, w, h, bytes, at, y, clip, left, top, right, bottom;
     } hd; /* host-data blit in progress */
     PtR2Ring ring;
-    int ring_ready, ring_stalled, frame_pending;
+    int ring_ready, ring_stalled;
     _Atomic int cp_wait;
     uint32_t ring_words; /* cp_wait: read by completion threads */
     uint32_t pio[PIO_WORDS], pio_wptr; /* cp_pio: the words written to PM4_FIFO_DATA; the ring object reads them */
@@ -206,16 +218,16 @@ struct PtRadeon {
     DeferredCompletion defer[DEFER_MAX];
     unsigned defer_head, defer_count;
     int held; /* the CP holds a completion packet (BUSY): counted once per packet as a fence wait */
-    uint64_t guest_ns, frame_seq, epoch, published_ns, vblank_ns, vram_writes, published_writes;
+    uint64_t guest_ns, epoch, published_ns, vblank_ns, vram_writes;
     uint32_t int_status, crtc_status;
     int irq_level;
     pthread_mutex_t frame_lock;
     pthread_t owner;
-    Slot slot[FRAME_SLOTS];
+    Screen screen[PT_SCREENS_MAX];
+    unsigned screens, publishing;
     const uint8_t *monitor; /* pt_radeon_monitor */
     uint32_t monitor_w, monitor_h;
     int monitor_new;
-    uint32_t published_mode[5];
     OpticsFrontendStats stats;
     unsigned logged;
     /* OPTICS_RATE=1 (development): per host second, CP time, draw build and executor, GPU work; CP thread: lock hand-overs */
@@ -930,6 +942,65 @@ static uint32_t screen_at(void) {
     return (uint32_t)at;
 }
 #define SCREEN_AT screen_at()
+/* The CRTC registers of screen n: GEN_CNTL, H_TOTAL_DISP, V_TOTAL_DISP, PITCH, OFFSET (radeon_reg.h: CRTC_*, CRTC2_*). */
+enum {
+    GEN,
+    H_DISP,
+    V_DISP,
+    PITCH,
+    OFFSET
+};
+static uint32_t *crtc(PtRadeon *d, unsigned n, unsigned r) {
+    static const uint16_t at[2][5] = {{CRTC_GEN_CNTL, CRTC_H_TOTAL_DISP, CRTC_V_TOTAL_DISP, CRTC_PITCH, CRTC_OFFSET},
+                                      {0x03f8, 0x0300, 0x0308, 0x032c, 0x0324}};
+    return n < 2 ? &d->reg[at[n][r] / 4] : &d->screen[n].crtc[r];
+}
+/* Row bytes of a mode the display NDRV sets on screen n (guest/ndrv/display.c, row_bytes). */
+static uint32_t screen_line(unsigned w, unsigned depth) {
+    return (w * (depth / 8) + 255) / 256 * 256;
+}
+static uint64_t screen_bytes(const PtRadeon *d, unsigned n) {
+    return (uint64_t)screen_line(d->config.screen[n].width, 32) * d->config.screen[n].height;
+}
+/* Where screen n's frame buffer lies in VRAM. The second's is at half of it, as ATI's cards have it: ATIRadeon9700's
+ * set_display_mode_and_vram (disassembly, 10.4.11) keeps the memory from there down to a multiple of half of the card
+ * free of its own buffers; with the frame buffer right behind the first one that was the first one too, its reservation
+ * failed and window textures went over the first screen. That driver takes two screens, no more, from the two CRTCs'
+ * registers. The third's lies at the end, which CONFIG_MEMSIZE leaves out (third_bytes). */
+static uint64_t third_bytes(const PtRadeon *d) {
+    return d->screens > 2 ? (screen_bytes(d, 2) + 0xfffff) & ~UINT64_C(0xfffff) : 0;
+}
+static uint64_t screen_base(const PtRadeon *d, unsigned n) {
+    return !n ? SCREEN_AT : n == 1 ? d->vram_bytes / 2 : d->vram_bytes - ((screen_bytes(d, 2) + 0xfffff) & ~UINT64_C(0xfffff));
+}
+/* The other screens' boot modes, black until the system draws there. */
+static void boot_screens(PtRadeon *d) {
+    d->screens = 1;
+    for (unsigned n = 1; n < d->config.screens && n < PT_SCREENS_MAX; n++) {
+        unsigned w = d->config.screen[n].width, h = d->config.screen[n].height;
+        uint64_t at = screen_base(d, n);
+        if (w < 320 || w > 4096 || w % 8 || h < 200 || h > 4096 || at + screen_bytes(d, n) > d->vram_bytes ||
+            (n == 2 && at < d->vram_bytes / 2 + screen_bytes(d, 1) + (32u << 20))) {
+            fprintf(stderr, "optics-frontend: screen %u (%ux%u) does not fit into the card; %u screens\n", n + 1, w, h, n);
+            break;
+        }
+        *crtc(d, n, GEN) = (1u << 25) | (6u << 8);
+        *crtc(d, n, H_DISP) = ((w / 8) - 1) << 16;
+        *crtc(d, n, V_DISP) = (h - 1) << 16;
+        *crtc(d, n, PITCH) = screen_line(w, 32) / 32;
+        *crtc(d, n, OFFSET) = (uint32_t)at;
+        d->screen[n].ap = 0;
+        for (unsigned i = 0; i < 256; i++) {
+            memset(d->screen[n].dac[i], (int)i, 3);
+            d->screen[n].dac[i][3] = 255;
+        }
+        d->screens = n + 1;
+        fprintf(stderr, "optics-frontend: screen %u: %ux%u at %#llx\n", n + 1, w, h, (unsigned long long)at);
+    }
+}
+unsigned optics_frontend_publishing(const PtRadeon *d) {
+    return d->publishing;
+}
 /* Boot display mode: linear at SCREEN_AT (pitch_pixels 0 = tight). The host sets it for Ptolemy's Open Firmware display
  * (ptolemy-radeon.fs ABI 1: XRGB32, CPU view big-endian through aperture 0, GPU storage native ARGB8888) at create and
  * reset; Bochs VBE register writes set it again through vbe_mode. */
@@ -972,60 +1043,81 @@ static void vbe_mode(PtRadeon *d) {
  * IONDRVFramebuffer takes the reported base as a kernel address (pmap_extract) and found aperture 1's physical address
  * mapped onto aperture 0: 16-bit pixels went through the 32-bit swap, every two exchanged (u758zzqz). */
 int pt_radeon_display_mode(PtRadeon *d, unsigned w, unsigned h, unsigned depth, uint32_t *fb_offset) {
+    return pt_radeon_screen_mode(d, 0, w, h, depth, fb_offset);
+}
+int pt_radeon_screen_mode(PtRadeon *d, unsigned n, unsigned w, unsigned h, unsigned depth, uint32_t *fb_offset) {
     unsigned one = depth >> 8 & 1;
     depth &= 0xff;
-    if (!d || (depth != 8 && depth != 16 && depth != 32))
+    if (!d || n >= d->screens || (depth != 8 && depth != 16 && depth != 32))
         return EINVAL;
     const char *driver = getenv("PT_DISPLAY_NDRV"), *fixed = getenv("PT_OS9_FIXED_FB");
     int keep = driver && !strcmp(driver, "classic") && fixed && !strcmp(fixed, "1") && d->r200 && !d->r100;
     if (keep)
         one = 1; /* open9 measures both addresses, so vpBaseOffset will be zero. */
-    unsigned pitch = depth == 32 && w == d->config.width && h == d->config.height
+    uint64_t base = screen_base(d, n), end = n + 1 < d->screens ? screen_base(d, n + 1) : d->vram_bytes;
+    unsigned pitch = !n && depth == 32 && w == d->config.width && h == d->config.height
                              ? w
                              : (w * (depth / 8) + 255) / 256 * 256 / (depth / 8); /* the boot mode keeps its pitch */
     if (w < 320 || w > 4096 || w % 8 || h < 200 || h > 4096 ||
-        SCREEN_AT + (uint64_t)pitch * (depth / 8) * h > d->vram_bytes)
+        base + (uint64_t)pitch * (depth / 8) * h > end)
         return EINVAL;
     enter(d);
     if (view_sync(d, 0, d->vram_bytes)) {
         leave(d);
         return EIO;
     } /* the CPU's bytes did not come back: no new lanes or mode */
-    d->reg[CRTC_GEN_CNTL / 4] = (d->reg[CRTC_GEN_CNTL / 4] & ~(7u << 8)) | (1u << 25) | (1u << 24) |
+    *crtc(d, n, GEN) = (*crtc(d, n, GEN) & ~(7u << 8)) | (1u << 25) | (1u << 24) |
                                 ((depth == 8    ? 2u
                                   : depth == 16 ? 3u
                                                 : 6u)
                                  << 8);
-    d->reg[CRTC_H_TOTAL_DISP / 4] = ((w / 8) - 1) << 16;
-    d->reg[CRTC_V_TOTAL_DISP / 4] = (h - 1) << 16;
-    d->reg[CRTC_PITCH / 4] = pitch / 8;
-    d->reg[CRTC_OFFSET / 4] = SCREEN_AT;
+    *crtc(d, n, H_DISP) = ((w / 8) - 1) << 16;
+    *crtc(d, n, V_DISP) = (h - 1) << 16;
+    *crtc(d, n, PITCH) = pitch / 8;
+    *crtc(d, n, OFFSET) = (uint32_t)base;
     unsigned ap = depth != 32 && !one, at = ap ? 22 : 20; /* 8 and 16 bits through aperture 1 (fb_ap), unless one */
     d->reg[SURFACE_CNTL / 4] = (d->reg[SURFACE_CNTL / 4] & ~(3u << at)) | (depth == 32   ? 2u
                                                                            : depth == 16 ? 1u
                                                                                          : 0u)
                                                                                   << at;
     d->surface_written = 1;
-    if (d->direct && d->fb_ap != ap)
-        view_unmap(d);
-    d->fb_ap = ap;
-    d->classic_bytes = keep && depth != 32 ? depth / 8 : 0;
+    d->screen[n].ap = ap;
+    if (!n) { /* the CPU's view follows the first screen; at another depth the others' pixels are trapped */
+        if (d->direct && d->fb_ap != ap)
+            view_unmap(d);
+        d->fb_ap = ap;
+        d->classic_bytes = keep && depth != 32 ? depth / 8 : 0;
+    }
     direct_update(d);
     leave(d);
     if (fb_offset)
-        *fb_offset = (ap ? (uint32_t)d->vram_bytes : 0) + SCREEN_AT;
+        *fb_offset = (ap ? (uint32_t)d->vram_bytes : 0) + (uint32_t)base;
     static unsigned shown;
     if (shown++ < 32)
-        fprintf(stderr, "optics-frontend: display mode %ux%u, %u bits, pitch %u, AP%u fixed %d\n", w, h, depth,
+        fprintf(stderr, "optics-frontend: screen %u display mode %ux%u, %u bits, pitch %u, AP%u fixed %d\n", n + 1, w, h, depth,
                 pitch, ap, keep);
     return 0;
 }
-int pt_radeon_palette(PtRadeon *d, unsigned start, unsigned count, const uint32_t *rgb) { /* rgb: 0x00RRGGBB */
-    if (!d || !rgb || start > 255 || count > 256 - start)
+/* The first mode of screen n, for the display NDRV on its node. */
+int pt_radeon_screen_geometry(PtRadeon *d, unsigned n, uint32_t g[5]) {
+    if (!d || n >= d->screens)
+        return EINVAL;
+    g[0] = (uint32_t)screen_base(d, n);
+    g[2] = n ? d->config.screen[n].width : d->config.width;
+    g[3] = n ? d->config.screen[n].height : d->config.height;
+    g[1] = n ? screen_line(g[2], 32) : g[2] * 4;
+    g[4] = 32;
+    return 0;
+}
+int pt_radeon_palette(PtRadeon *d, unsigned start, unsigned count, const uint32_t *rgb) {
+    return pt_radeon_screen_palette(d, 0, start, count, rgb);
+}
+int pt_radeon_screen_palette(PtRadeon *d, unsigned n, unsigned start, unsigned count, const uint32_t *rgb) { /* rgb: 0x00RRGGBB */
+    if (!d || n >= d->screens || !rgb || start > 255 || count > 256 - start)
         return EINVAL;
     enter(d);
     for (unsigned i = 0; i < count; i++) {
-        uint8_t *p = d->dac[start + i];
+        uint8_t *p = n ? d->screen[n].dac[start + i] : d->dac[start + i];
         p[0] = (uint8_t)(rgb[i] >> 16);
         p[1] = (uint8_t)(rgb[i] >> 8);
         p[2] = (uint8_t)rgb[i];
@@ -1037,16 +1129,26 @@ int pt_radeon_palette(PtRadeon *d, unsigned start, unsigned count, const uint32_
 }
 /* The scanout the CRTC shows: size, bits, pitch in bytes and VRAM offset from its registers. 0: off or outside
  * VRAM. */
-static int scanout_mode(const PtRadeon *d, uint32_t *w, uint32_t *h, uint32_t *bpp, uint32_t *line, uint32_t *offset) {
-    uint32_t gen = d->reg[CRTC_GEN_CNTL / 4];
+static int screen_scanout(const PtRadeon *card, unsigned n, uint32_t *w, uint32_t *h, uint32_t *bpp, uint32_t *line,
+                          uint32_t *offset) {
+    PtRadeon *d = (PtRadeon *)card; /* crtc: only read here */
+    uint32_t gen = *crtc(d, n, GEN);
     *bpp = crtc_bpp(gen);
     if (!(gen & (1u << 25)) || !*bpp)
         return 0; /* VRAM holds GPU-native bytes; the frame says which order */
-    *w = ((d->reg[CRTC_H_TOTAL_DISP / 4] >> 16 & 0x1ff) + 1) * 8;
-    *h = (d->reg[CRTC_V_TOTAL_DISP / 4] >> 16 & 0xfff) + 1;
-    *line = (d->reg[CRTC_PITCH / 4] & 0x7ff) * 8 * (*bpp / 8);
-    *offset = d->reg[CRTC_OFFSET / 4] & 0x7ffffff;
+    *w = ((*crtc(d, n, H_DISP) >> 16 & 0x1ff) + 1) * 8;
+    *h = (*crtc(d, n, V_DISP) >> 16 & 0xfff) + 1;
+    *line = (*crtc(d, n, PITCH) & 0x7ff) * 8 * (*bpp / 8);
+    *offset = *crtc(d, n, OFFSET) & 0xfffffff;
     return *line && (uint64_t)*w * (*bpp / 8) <= *line && (uint64_t)*offset + (uint64_t)*line * (*h) <= d->vram_bytes;
+}
+int pt_radeon_screen_size(PtRadeon *d, unsigned n, unsigned *width, unsigned *height) {
+    uint32_t bpp, line, offset;
+    return d && n < d->screens && screen_scanout(d, n, width, height, &bpp, &line, &offset);
+}
+/* The first screen's. */
+static int scanout_mode(const PtRadeon *d, uint32_t *w, uint32_t *h, uint32_t *bpp, uint32_t *line, uint32_t *offset) {
+    return screen_scanout(d, 0, w, h, bpp, line, offset);
 }
 
 /* ---- 2D engine: memory-to-memory copy and solid fill, CPU reference execution on VRAM/GART bytes. ---- */
@@ -1598,7 +1700,7 @@ static void cp_kick(PtRadeon *d) {
 }
 /* Raises or lowers the interrupt line from the pending and enabled sources (VBLANK, VBLANK2, software). */
 static void irq_update(PtRadeon *d) {
-    int level = (d->int_status & d->reg[GEN_INT_CNTL / 4] & (INT_VBLANK | INT_VBLANK2 | INT_SW)) != 0;
+    int level = (d->int_status & d->reg[GEN_INT_CNTL / 4] & (INT_VBLANK | INT_VBLANK2 | INT_VBLANK3 | INT_SW)) != 0;
     if (level != d->irq_level) {
         d->irq_level = level;
         if (d->config.irq)
@@ -1875,7 +1977,7 @@ static void reg_write(PtRadeon *d, uint32_t a, uint32_t v, int from_cp) {
     else if (a == WAIT_UNTIL) {
         d->stats.wait_untils++;
         d->stats.wait_until_bits |= v;
-    } else if (a == GEN_INT_STATUS && (v & (INT_VBLANK | INT_VBLANK2)))
+    } else if (a == GEN_INT_STATUS && (v & (INT_VBLANK | INT_VBLANK2 | INT_VBLANK3)))
         d->stats.vblank_acks++;
     if (d->r200 && a >= 0x1c00 && a < 0x5000 && d->reg[a / 4] != v && a != 0x2084 && !(a >= 0x2300 && a <= 0x24ac) &&
         !(a >= 0x20c8 && a < 0x2124 && (a - 0x20c4) % 12)) /* not VF_CNTL (the draw's key), vertex data, array addresses */
@@ -1936,7 +2038,7 @@ static void reg_write(PtRadeon *d, uint32_t a, uint32_t v, int from_cp) {
         irq_update(d);
         break;
     case GEN_INT_STATUS:
-        d->int_status &= ~(v & (INT_VBLANK | INT_VBLANK2 | INT_SW));
+        d->int_status &= ~(v & (INT_VBLANK | INT_VBLANK2 | INT_VBLANK3 | INT_SW));
         if (v & INT_SW_FIRE)
             d->int_status |= INT_SW;
         irq_update(d);
@@ -2097,7 +2199,7 @@ static uint32_t reg_read_value(PtRadeon *d, uint32_t a) {
         return d->pll[d->reg[CLOCK_CNTL_INDEX / 4] & 63];
     case CONFIG_MEMSIZE:
         return (uint32_t)(d->vram_bytes -
-                          (4u << 20)); /* Unverified: 4 MiB less than the VRAM, an observed value the driver accepts */
+                          (4u << 20) - third_bytes(d)); /* Unverified: 4 MiB less than the VRAM, an observed value the driver accepts */
     case 0x0100: /* CONFIG_APER_0_BASE, CONFIG_APER_1_BASE: where the two CPU apertures are in the GPU's space. A Mac's
                   * firmware puts the VRAM there at its PCI address, so the card's PCI address and this agree; here
                   * MC_FB_LOCATION starts at 0 until a driver moves it (Mac OS 9's classic NDRV does, to the PCI address),
@@ -2144,6 +2246,11 @@ static uint32_t reg_read_value(PtRadeon *d, uint32_t a) {
                       * a 0 here cost each glReadPixels 120 ms - Terminus' sun glare, 5 fps; b6-072a). */
         return reg_read_value(d, RBBM_STATUS) >> 31 ? 0 : 0x00030000u;
     case CRTC_VLINE_CRNT_VLINE:
+        d->stats.vblank_reads++;
+        return (uint32_t)vline(d) << 16;
+    case 0x0310: /* CRTC2_VLINE_CRNT_VLINE: both CRTCs run at the same 60 Hz */
+        if (d->screens < 2)
+            return d->reg[a / 4];
         d->stats.vblank_reads++;
         return (uint32_t)vline(d) << 16;
     case GEN_INT_STATUS:
@@ -3641,6 +3748,7 @@ int pt_radeon_create(PtRadeon **out, const PtRadeonConfig *c) {
     } /* direct VRAM stays off */
     if (c->width && c->height)
         boot_mode(d, c->width, c->height, 32, 0);
+    boot_screens(d);
     if (d->cp_async) {
         pthread_attr_t attr;
         int e = pthread_attr_init(&attr);
@@ -3852,15 +3960,15 @@ static void slot_free(Slot *s) {
 }
 /* A slot the UI does not hold and that is not the newest published frame (which stays available); unpublished while
  * it is refilled. NULL when the UI holds every other slot. */
-static Slot *slot_take(PtRadeon *d) {
+static Slot *slot_take(PtRadeon *d, Screen *sc) {
     Slot *best = NULL;
     uint64_t newest = 0;
     pthread_mutex_lock(&d->frame_lock);
     for (unsigned i = 0; i < FRAME_SLOTS; i++)
-        if (d->slot[i].seq > newest)
-            newest = d->slot[i].seq;
+        if (sc->slot[i].seq > newest)
+            newest = sc->slot[i].seq;
     for (unsigned i = 0; i < FRAME_SLOTS; i++) {
-        Slot *s = &d->slot[i];
+        Slot *s = &sc->slot[i];
         if (!s->refs && (!newest || s->seq != newest) && (!best || s->seq < best->seq))
             best = s;
     }
@@ -3871,13 +3979,15 @@ static Slot *slot_take(PtRadeon *d) {
 }
 /* force: a pixel copy now (CPU-owner screenshots), materializing GPU-owned scanout bytes if needed. Returns 1 when a
  * frame was published, -1 while a native frame is in flight (retry at the next service tick). */
-static int publish_scanout(PtRadeon *d, int force) {
+static int publish_screen(PtRadeon *d, unsigned n, int force) {
+    Screen *sc = &d->screen[n];
     uint32_t w = d->monitor_w, h = d->monitor_h, bpp = 32, line = w * 4, offset = 0;
-    const uint8_t *monitor = d->monitor; /* another card's picture (pt_radeon_monitor), published once as it comes */
+    const uint8_t *monitor = n ? NULL : d->monitor; /* another card's picture (pt_radeon_monitor), published once as it comes */
     if (monitor && !d->monitor_new)
         return 0;
-    d->monitor_new = 0;
-    if (!monitor && !scanout_mode(d, &w, &h, &bpp, &line, &offset))
+    if (!n)
+        d->monitor_new = 0;
+    if (!monitor && !screen_scanout(d, n, &w, &h, &bpp, &line, &offset))
         return 0;
     if (!monitor && view_sync(d, offset, (uint64_t)line * h))
         return 0; /* CPU pixels of the view, also for a native frame */
@@ -3885,7 +3995,7 @@ static int publish_scanout(PtRadeon *d, int force) {
     void *native = NULL, *texture = NULL;
     int kind = OPTICS_FRAME_NONE;
     if (!monitor && !force && exec_ops.frame && bpp == 32)
-        kind = exec_ops.frame(d->exec, d, offset, w, h, line, &native, &texture);
+        d->publishing = n, kind = exec_ops.frame(d->exec, d, offset, w, h, line, &native, &texture);
     if (kind == OPTICS_FRAME_PENDING)
         return -1;
     if (kind == OPTICS_FRAME_SAME)
@@ -3897,13 +4007,13 @@ static int publish_scanout(PtRadeon *d, int force) {
     if (kind == OPTICS_FRAME_NONE && !monitor) {
         /* CPU-drawn scanout: copy VRAM rows, only when something wrote VRAM since */
         /* (direct VRAM: CPU writes are not seen, copy at every display period) */
-        if (!force && !d->direct && d->frame_seq && d->published_writes == d->vram_writes &&
-            !memcmp(mode, d->published_mode, sizeof mode))
+        if (!force && !d->direct && sc->frame_seq && sc->published_writes == d->vram_writes &&
+            !memcmp(mode, sc->published_mode, sizeof mode))
             return 0;
         if (own_check(d, offset, (uint64_t)line * h, 0))
             return 0;
     }
-    Slot *s = slot_take(d);
+    Slot *s = slot_take(d, sc);
     if (!s) {
         if (native && exec_ops.frame_release)
             exec_ops.frame_release(native);
@@ -3933,23 +4043,27 @@ static int publish_scanout(PtRadeon *d, int force) {
         memcpy(s->bytes, monitor ? monitor : d->vram + offset, (size_t)line * h);
         r.metal_buffer = s->handle;
         r.pixels = s->bytes;
-        d->published_writes = d->vram_writes;
+        sc->published_writes = d->vram_writes;
         d->stats.copied_frames++;
     }
     r.width = w;
     r.height = h;
-    r.bpp = bpp == 16 && !monitor && (d->reg[CRTC_GEN_CNTL / 4] >> 8 & 7) == 3 ? 15 : bpp;
+    r.bpp = bpp == 16 && !monitor && (*crtc(d, n, GEN) >> 8 & 7) == 3 ? 15 : bpp;
     r.line = line; /* 15: 1555 */
-    memcpy(r.palette, d->dac, sizeof r.palette);
-    unsigned x = aperture_xor(d, (int)d->fb_ap);
+    memcpy(r.palette, n ? sc->dac : d->dac, sizeof r.palette);
+    unsigned x = aperture_xor(d, (int)(n ? sc->ap : d->fb_ap));
     r.big_endian = !monitor && !(bpp == 32 && x == 3) && !(bpp == 16 && x == 1);
-    memcpy(d->published_mode, mode, sizeof mode);
+    memcpy(sc->published_mode, mode, sizeof mode);
     pthread_mutex_lock(&d->frame_lock);
-    r.ticket = (PtGpuTicket){d->epoch, ++d->frame_seq};
-    r.slot = (unsigned)(s - d->slot);
+    r.ticket = (PtGpuTicket){d->epoch, ++sc->frame_seq};
+    r.slot = n * FRAME_SLOTS + (unsigned)(s - sc->slot);
     s->f = r;
-    s->seq = d->frame_seq;
+    s->seq = sc->frame_seq;
     pthread_mutex_unlock(&d->frame_lock);
+    if (n) {
+        d->stats.frames++;
+        return 1;
+    }
     /* pace: gaps while frames stream (the one before came within 100 ms); 100 ms or more is a stall the user sees */
     uint64_t now = mono_ns(), gap = now - d->pace_ns, v[8];
     d->pace_ns = now;
@@ -3976,9 +4090,18 @@ static int publish_scanout(PtRadeon *d, int force) {
     d->stats.frames++;
     return 1;
 }
+static int publish_scanout(PtRadeon *d, int force) { /* the first screen's */
+    return publish_screen(d, 0, force);
+}
 /* CPU owner, about every millisecond: VBL, a CP waiting on a completion fence (or with packets left by its budget),
  * and at the display period the scanout publication. */
 static void service(PtRadeon *d, uint64_t guest_ns);
+static int frames_pending(const PtRadeon *d) {
+    for (unsigned n = 0; n < d->screens; n++)
+        if (d->screen[n].frame_pending)
+            return 1;
+    return 0;
+}
 /* The CPU owner does not wait behind a long CP hold (a GPU wait): it skips the tick and runs the guest; VBL is latched
  * from guest time and the CP wake, scanout publication follow on a later tick. Between packets the CP lets go (want). */
 uint64_t pt_radeon_service(PtRadeon *d, uint64_t guest_ns) {
@@ -3997,7 +4120,7 @@ uint64_t pt_radeon_service(PtRadeon *d, uint64_t guest_ns) {
     uint64_t next = d->vblank_ns + 16666667u, publish = d->published_ns + 16666667u;
     if (publish > guest_ns && publish < next)
         next = publish;
-    if (cp_pending(d) || d->engaged || d->frame_pending || rate_on())
+    if (cp_pending(d) || d->engaged || frames_pending(d) || rate_on())
         next = guest_ns + 1000000;
     leave(d);
     return next;
@@ -4007,7 +4130,7 @@ static void service(PtRadeon *d, uint64_t guest_ns) {
     d->guest_ns = guest_ns;
     if (guest_ns - d->vblank_ns >= 16666667u) { /* vertical blank at 60 Hz guest time: latch and raise when unmasked */
         d->vblank_ns = guest_ns - guest_ns % 16666667u;
-        d->int_status |= INT_VBLANK;
+        d->int_status |= INT_VBLANK | (d->screens > 1 ? INT_VBLANK2 : 0) | (d->screens > 2 ? INT_VBLANK3 : 0);
         d->crtc_status |= CRTC_VBLANK_SAVE;
         irq_update(d);
         static unsigned shown;
@@ -4024,8 +4147,9 @@ static void service(PtRadeon *d, uint64_t guest_ns) {
         return; /* the executor is inside the CP's packet: statistics and the scanout publication follow on a later tick */
     if (rate_on())
         rate_tick(d);
-    if (d->frame_pending)
-        d->frame_pending = publish_scanout(d, 0) < 0;
+    for (unsigned n = 0; n < d->screens; n++)
+        if (d->screen[n].frame_pending)
+            d->screen[n].frame_pending = publish_screen(d, n, 0) < 0;
     uint32_t w, h, bpp, line, offset;
     if (guest_ns - d->published_ns >= 16666667u && scanout_mode(d, &w, &h, &bpp, &line, &offset)) {
         static uint32_t last[4];
@@ -4038,10 +4162,12 @@ static void service(PtRadeon *d, uint64_t guest_ns) {
             last[3] = h;
         }
         d->published_ns = guest_ns;
-        if (!d->frame_pending) {
-            d->frame_pending = publish_scanout(d, 0) < 0;
-            d->pending_since = d->frame_pending ? mono_ns() : 0;
-        }
+        for (unsigned n = 0; n < d->screens; n++)
+            if (!d->screen[n].frame_pending) {
+                d->screen[n].frame_pending = publish_screen(d, n, 0) < 0;
+                if (!n)
+                    d->pending_since = d->screen[0].frame_pending ? mono_ns() : 0;
+            }
         /* development: OPTICS_SURFACE_DUMP, by host seconds since the first service call (the input script's clock is the
          * host's; guest time runs at its own rate), from 55 s every 3 s, 12 dumps */
         static const char *dir;
@@ -4210,16 +4336,16 @@ static int reset(PtRadeon *d) {
     view_sync(d, 0, d->vram_bytes); /* the CPU's bytes go back before the registers (and lanes) are cleared */
     pthread_mutex_lock(&d->frame_lock);
     int held = 0;
-    for (unsigned i = 0; i < FRAME_SLOTS; i++)
-        held |= d->slot[i].refs != 0;
+    for (unsigned i = 0; i < PT_SCREENS_MAX * FRAME_SLOTS; i++)
+        held |= d->screen[i / FRAME_SLOTS].slot[i % FRAME_SLOTS].refs != 0;
     if (!held)
-        for (unsigned i = 0; i < FRAME_SLOTS; i++)
-            d->slot[i].seq = 0; /* no frame of the previous run is shown again */
+        for (unsigned i = 0; i < PT_SCREENS_MAX * FRAME_SLOTS; i++)
+            d->screen[i / FRAME_SLOTS].slot[i % FRAME_SLOTS].seq = 0; /* no frame of the previous run is shown again */
     pthread_mutex_unlock(&d->frame_lock);
     if (held)
         return EBUSY;
-    for (unsigned i = 0; i < FRAME_SLOTS; i++)
-        slot_drop(&d->slot[i]);
+    for (unsigned i = 0; i < PT_SCREENS_MAX * FRAME_SLOTS; i++)
+        slot_drop(&d->screen[i / FRAME_SLOTS].slot[i % FRAME_SLOTS]);
     /* GPU-owned results go back to VRAM and every executor resource of the old run is dropped (its epoch ends). */
     int executor_failed = exec_ops.reset && exec_ops.reset(d->exec, d);
     if (executor_failed)
@@ -4238,7 +4364,8 @@ static int reset(PtRadeon *d) {
     d->draw_wait = 0;
     d->cp_kicked = 0;
     d->ring_stalled = 0;
-    d->frame_pending = 0;
+    for (unsigned n = 0; n < PT_SCREENS_MAX; n++)
+        d->screen[n].frame_pending = 0;
     if (d->stream)
         optics_stream_reset(d->stream);
     optics_r300_state_reset(d->r300);
@@ -4257,23 +4384,28 @@ static int reset(PtRadeon *d) {
         boot_mode(d, d->config.width, d->config.height, 32, 0);
     else
         direct_update(d);
+    boot_screens(d);
     return d->stats.failed ? EIO : 0;
 }
 /* UI (any thread): the newest published immutable frame, leased until pt_radeon_frame_release. On the CPU owner (screen
  * shots) a pixel copy of the current scanout is published first. */
 int pt_radeon_frame_acquire(PtRadeon *d, PtRadeonFrame *f) {
-    if (!d || !f)
+    return pt_radeon_screen_acquire(d, 0, f);
+}
+int pt_radeon_screen_acquire(PtRadeon *d, unsigned n, PtRadeonFrame *f) {
+    if (!d || !f || n >= d->screens)
         return 0;
+    Screen *sc = &d->screen[n];
     if (pthread_equal(pthread_self(), d->owner)) {
         enter(d);
-        publish_scanout(d, 1);
+        publish_screen(d, n, 1);
         leave(d);
     }
     pthread_mutex_lock(&d->frame_lock);
     Slot *best = NULL;
     for (unsigned i = 0; i < FRAME_SLOTS; i++)
-        if (d->slot[i].seq && (!best || d->slot[i].seq > best->seq))
-            best = &d->slot[i];
+        if (sc->slot[i].seq && (!best || sc->slot[i].seq > best->seq))
+            best = &sc->slot[i];
     if (best) {
         best->refs++;
         *f = best->f;
@@ -4294,11 +4426,12 @@ void pt_radeon_monitor(PtRadeon *d, const uint32_t *pixels, unsigned width, unsi
     leave(d);
 }
 void pt_radeon_frame_release(PtRadeon *d, const PtRadeonFrame *f) {
-    if (!d || !f || f->slot >= FRAME_SLOTS)
+    if (!d || !f || f->slot >= PT_SCREENS_MAX * FRAME_SLOTS)
         return;
     pthread_mutex_lock(&d->frame_lock);
-    if (d->slot[f->slot].refs)
-        d->slot[f->slot].refs--;
+    Slot *s = &d->screen[f->slot / FRAME_SLOTS].slot[f->slot % FRAME_SLOTS];
+    if (s->refs)
+        s->refs--;
     pthread_mutex_unlock(&d->frame_lock);
 }
 /* CPU stopped, UI detached and its last presentation drained (radeon.h): the executor drains its GPU work first. */
@@ -4337,8 +4470,8 @@ void pt_radeon_close(PtRadeon *d) {
     pt_r2_io_destroy(d->io);
     pt_r2_guard_destroy(d->guards);
     pt_r2_timeline_destroy(d->tl);
-    for (unsigned i = 0; i < FRAME_SLOTS; i++)
-        slot_free(&d->slot[i]);
+    for (unsigned i = 0; i < PT_SCREENS_MAX * FRAME_SLOTS; i++)
+        slot_free(&d->screen[i / FRAME_SLOTS].slot[i % FRAME_SLOTS]);
     if (d->ring_ready)
         pt_r2_ring_destroy(&d->ring);
     pthread_mutex_destroy(&d->frame_lock);

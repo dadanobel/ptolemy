@@ -35,10 +35,11 @@ typedef struct {
     PtCursorMailbox *cursor;
     struct PtAgent **agent;
     int (*media)(const char *path, int slot);
-    PtHwCursor *hw_cursor;
+    PtHwCursor *hw_cursor; /* one for each screen */
     PtShotRequest *shot;
     _Atomic unsigned *watch; /* event number and reason, zero when clear */
     unsigned (*cpu_speed)(unsigned); /* 0 reads, 1..100 sets the live CPU budget */
+    const unsigned *screens; /* the guest's screens, 1..PT_SCREENS_MAX; machine() sets it before pt_stand_window_ready */
 } PtStandWindow; /* any thread but the CPU owner; path NULL ejects slot 0 CD/DVD, 1 USB disk */
 /* Exit status of a machine that asked to restart (guest reset or the window's menu); in window mode main() re-executes. */
 #define PT_EXIT_RESTART 95

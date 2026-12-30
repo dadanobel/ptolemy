@@ -375,14 +375,14 @@ static uint64_t async_wait_ns() {
     }
     return (uint64_t)ms * 1000000u;
 }
+enum { PT_SCANS = 3 }; /* PT_SCREENS_MAX (radeon.h) */
 struct Exec {
     OpticsRenderOwner owner;
     PtRadeon *dev = nullptr;
     PtR2Renderer *renderer = nil;
     dispatch_semaphore_t completed = nil;
     std::vector<Surface> owned;
-    uint64_t committed = 0, finished = 0, next_version = 1,
-             published_version = 0; /* renderer ticket sequences; surface versions */
+    uint64_t committed = 0, finished = 0, next_version = 1; /* renderer ticket sequences; surface versions */
     bool busy = false; /* re-entry guard: our own write-back reaches VRAM through the frontend */
     bool broken = false; /* a GPU batch or export failed: every later request fails until reset */
     unsigned since_commit = 0; /* draws batched since the last commit */
@@ -416,8 +416,16 @@ struct Exec {
     uint64_t depth_reads_refused = 0, depth_drops = 0;
     unsigned depth_alias_reports = 0;
     std::vector<Big> big;
-    PtR2Texture *snap = nil;
-    uint64_t snap_version = 0; /* scanout snapshot in flight */
+    struct Scan { /* one screen's scanout: its geometry, the snapshot in flight, the surface version published last */
+        PtR2Texture *snap = nil;
+        uint64_t snap_version = 0, published_version = 0, start = 0;
+        uint32_t w = 0, h = 0, line = 0;
+        bool valid = false;
+    } scans[PT_SCANS];
+    void drop_scans() {
+        for (auto &c : scans)
+            c = Scan{};
+    }
     pthread_t adopted{}; /* the renderer's current encoding owner (CP thread or CPU thread, under the device lock) */
     Exec *adopt() {
         pthread_t t = pthread_self();
@@ -427,9 +435,6 @@ struct Exec {
         }
         return this;
     }
-    uint64_t scan_start = 0;
-    uint32_t scan_w = 0, scan_h = 0, scan_line = 0;
-    bool scan_valid = false;
 
     bool ensure(NSError **e) { /* renderer on first use, on the CPU owner thread */
         if (renderer)
@@ -1853,35 +1858,36 @@ struct Exec {
             }
     }
     /* Native scanout: an immutable GPU copy of the owned surface that holds the scanout, published after it completed. */
-    int frame(uint64_t start, uint32_t w, uint32_t h, uint32_t line, void **handle, void **texture) {
+    int frame(unsigned screen, uint64_t start, uint32_t w, uint32_t h, uint32_t line, void **handle, void **texture) {
         if (broken)
             return OPTICS_FRAME_FAILED;
         if (!renderer)
             return OPTICS_FRAME_NONE;
-        if (!scan_valid || scan_start != start || scan_w != w || scan_h != h || scan_line != line) {
+        Scan &c = scans[screen < PT_SCANS ? screen : 0];
+        if (!c.valid || c.start != start || c.w != w || c.h != h || c.line != line) {
             /* The batch retains its old snapshot until completion; it must not be labelled as the new mode. */
-            snap = nil;
-            published_version = 0;
-            scan_valid = true;
-            scan_start = start;
-            scan_w = w;
-            scan_h = h;
-            scan_line = line;
+            c.snap = nil;
+            c.published_version = 0;
+            c.valid = true;
+            c.start = start;
+            c.w = w;
+            c.h = h;
+            c.line = line;
         }
-        if (snap) {
+        if (c.snap) {
             NSError *e = nil;
-            PtR2Frame *f = owner.on([&] { return [renderer frame:snap error:&e]; });
+            PtR2Frame *f = owner.on([&] { return [renderer frame:c.snap error:&e]; });
             if (!f && e.code == 2) {
                 poll();
                 return broken ? OPTICS_FRAME_FAILED : OPTICS_FRAME_PENDING;
             } /* copy not completed yet */
-            snap = nil;
+            c.snap = nil;
             if (!f) {
                 NSLog(@"optics-frontend: scanout frame failed: %@", e.localizedDescription);
                 broken = true;
                 return OPTICS_FRAME_FAILED;
             }
-            published_version = snap_version;
+            c.published_version = c.snap_version;
             *texture = (__bridge void *)f.texture;
             *handle = (__bridge_retained void *)f;
             return OPTICS_FRAME_READY;
@@ -1912,21 +1918,21 @@ struct Exec {
         }
         if (!s)
             return OPTICS_FRAME_NONE; /* not GPU-owned (or another geometry): the frontend copies VRAM after materialize */
-        if (s->version == published_version)
+        if (s->version == c.published_version)
             return OPTICS_FRAME_SAME;
         if (!apply_clear(*s))
             return OPTICS_FRAME_FAILED;
         NSError *e = nil;
         uint64_t version = s->version;
         PtR2Target *target = s->target;
-        snap = retry([&] { return owner.on([&] { return [renderer snapshot:target resolveControl:1 error:&e]; }); },
+        c.snap = retry([&] { return owner.on([&] { return [renderer snapshot:target resolveControl:1 error:&e]; }); },
                      &e);
-        if (!snap) {
+        if (!c.snap) {
             NSLog(@"optics-frontend: scanout snapshot failed: %@", e.localizedDescription);
             broken = true;
             return OPTICS_FRAME_FAILED;
         }
-        snap_version = version;
+        c.snap_version = version;
         commit(&e);
         return OPTICS_FRAME_PENDING;
     }
@@ -1946,13 +1952,11 @@ struct Exec {
         depths.clear();
         drop_cache();
         pending.clear();
-        snap = nil;
+        drop_scans();
         programs.clear();
         last_valid = false;
         last_program = nil;
         tokens.clear();
-        published_version = 0;
-        scan_valid = false;
         if (renderer) {
             NSError *e = nil;
             if (!owner.on([&] { return [renderer reset:&e]; })) {
@@ -2009,7 +2013,7 @@ struct Exec {
         depths.clear();
         drop_cache();
         pending.clear();
-        snap = nil;
+        drop_scans();
         programs.clear();
         last_valid = false;
         last_program = nil;
@@ -3242,10 +3246,10 @@ int x_poll(void *o, PtRadeon *) {
     }
     return x->broken ? -1 : 0;
 }
-int x_frame(void *o, PtRadeon *, uint64_t start, uint32_t w, uint32_t h, uint32_t line, void **handle, void **texture) {
+int x_frame(void *o, PtRadeon *d, uint64_t start, uint32_t w, uint32_t h, uint32_t line, void **handle, void **texture) {
     int r;
     @autoreleasepool {
-        r = at(o)->frame(start, w, h, line, handle, texture);
+        r = at(o)->frame(optics_frontend_publishing(d), start, w, h, line, handle, texture);
     }
     return r;
 }
