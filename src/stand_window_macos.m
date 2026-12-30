@@ -349,6 +349,18 @@ static BOOL leopard_srgb(NSString *profile) {
     return [name isEqualToString:@"sRGB IEC61966-2.1"] || [name isEqualToString:@"sRGB Profile"];
 }
 
+@class PTStandActions;
+@interface PTScreenWindow : NSObject <NSWindowDelegate>
+@property(nonatomic, readonly) NSWindow *window;
+@property(nonatomic, readonly) PTDisplayView *view;
+@property(nonatomic, readonly) unsigned screen;
+@property(nonatomic, readonly) BOOL full; /* placeBeside: it was full screen */
+- (instancetype)initWithScreen:(unsigned)n mode:(NSSize)mode input:(PtInputSink)sink actions:(PTStandActions *)actions;
+- (void)placeBeside:(NSWindow *)first;
+- (NSString *)state; /* its frame, or "full " and the display's: for the next start */
+- (NSString *)stateFile;
+- (void)stop;
+@end
 @interface PTStandActions : NSObject <PTGuestWindowActions, NSApplicationDelegate>
 @property(atomic) unsigned scaling; /* 0 fit, 1 integer, 2 stretch */
 @property(atomic) BOOL upscale; /* View > MetalFX Upscaling (PT_UPSCALE=1 at the start) */
@@ -365,6 +377,122 @@ static BOOL leopard_srgb(NSString *profile) {
 - (void)useSRGBProfile;
 @property(nonatomic, weak) PTGuestWindow *window;
 @property(nonatomic, weak) CAMetalLayer *displayLayer;
+@property(nonatomic) NSArray<PTScreenWindow *> *others; /* the guest's other screens */
+@end
+/* The window of one of the guest's screens after the first: its picture and its share of the pointer. The machine's menus
+ * and state belong to the first one's (PTGuestWindow). It has no close button: the screen is there while the guest runs. */
+@implementation PTScreenWindow {
+    PTStandActions *_actions;
+    unsigned _retries;
+}
+- (instancetype)initWithScreen:(unsigned)n mode:(NSSize)mode input:(PtInputSink)sink actions:(PTStandActions *)actions {
+    if (!(self = [super init]))
+        return nil;
+    _screen = n;
+    _actions = actions;
+    _window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, mode.width, mode.height)
+                                          styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskMiniaturizable |
+                                                    NSWindowStyleMaskResizable
+                                            backing:NSBackingStoreBuffered
+                                              defer:NO];
+    _window.title = [NSString stringWithFormat:PTL(@"Ptolemy — Screen %u"), n + 1];
+    _window.delegate = self;
+    _window.releasedWhenClosed = NO;
+    _window.contentMinSize = NSMakeSize(320, 200);
+    _window.collectionBehavior |= NSWindowCollectionBehaviorFullScreenPrimary;
+    _window.acceptsMouseMovedEvents = YES;
+    _view = [[PTDisplayView alloc] initWithFrame:_window.contentView.bounds eventSink:sink];
+    _view.screen = n;
+    __weak PTStandActions *weak = actions;
+    _view.filesDropped = ^(NSArray<NSURL *> *files) {
+        [weak dropFiles:files];
+    };
+    NSString *title = _window.title;
+    __weak NSWindow *w = _window;
+    _view.captureChanged = ^(BOOL captured) {
+        w.title = captured ? [title stringByAppendingString:PTL(@" — Mouse captured (⌃⌘Esc to release)")] : title;
+    };
+    _window.contentView = _view;
+    return self;
+}
+- (NSString *)stateFile {
+    const char *path = getenv("PT_WINDOW_STATE");
+    return path ? [NSString stringWithFormat:@"%s.%u", path, _screen + 1] : nil;
+}
+/* Where it was at the last stop, else on a display of the Mac's own, else beside the first window (over it, moved down). */
+- (void)placeBeside:(NSWindow *)first {
+    NSString *key = [NSString stringWithFormat:@"PT_SCREEN_STATE_%u", _screen + 1], *file = self.stateFile;
+    const char *handed = getenv(key.UTF8String); /* a restart */
+    NSString *state = handed ? @(handed) : file ? [NSString stringWithContentsOfFile:file encoding:NSUTF8StringEncoding error:NULL] : nil;
+    _full = [state hasPrefix:@"full "];
+    NSRect r = NSRectFromString(_full ? [state substringFromIndex:5] : state ?: @"");
+    for (NSScreen *s in NSScreen.screens)
+        if (r.size.width >= 320 && r.size.height >= 200 && NSPointInRect(NSMakePoint(NSMidX(r), NSMidY(r)), s.frame)) {
+            [_window setFrame:r display:NO];
+            return;
+        }
+    _full = NO;
+    NSArray<NSScreen *> *all = NSScreen.screens;
+    NSMutableArray<NSScreen *> *free = [NSMutableArray array];
+    for (NSScreen *s in all)
+        if (s != first.screen)
+            [free addObject:s];
+    if (_screen - 1 < free.count) {
+        PTPlaceWindow(_window, free[_screen - 1]);
+        return;
+    }
+    NSRect v = (first.screen ?: NSScreen.mainScreen).visibleFrame, f = _window.frame;
+    double k = fmin(1, fmin(v.size.width * 0.6 / f.size.width, v.size.height * 0.6 / f.size.height));
+    f.size = NSMakeSize(round(f.size.width * k), round(f.size.height * k));
+    f.origin = NSMakePoint(NSMaxX(v) - f.size.width - 24.0 * (_screen - 1), NSMinY(v) + 24.0 * (_screen - 1));
+    [_window setFrame:f display:NO];
+}
+- (NSString *)state {
+    BOOL full = !!(_window.styleMask & NSWindowStyleMaskFullScreen);
+    NSRect r = full ? _window.screen.visibleFrame : _window.frame;
+    return [full ? @"full " : @"" stringByAppendingString:NSStringFromRect(r)];
+}
+- (void)windowDidBecomeKey:(NSNotification *)note {
+    (void)note;
+    [_window makeFirstResponder:_view];
+    if ([_view pointerInsideImage])
+        [_actions guestWindowFocused:YES]; /* the Mac's clipboard, as in the first window */
+}
+- (void)windowDidResignKey:(NSNotification *)note {
+    (void)note;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (![NSApp.keyWindow.contentView isKindOfClass:PTDisplayView.class])
+            [self->_actions guestWindowFocused:NO];
+    });
+}
+- (NSApplicationPresentationOptions)window:(NSWindow *)window
+        willUseFullScreenPresentationOptions:(NSApplicationPresentationOptions)proposed { /* as PTGuestWindow */
+    (void)window;
+    return (proposed & ~(NSApplicationPresentationAutoHideDock | NSApplicationPresentationAutoHideMenuBar)) |
+           NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar;
+}
+- (void)windowDidEnterFullScreen:(NSNotification *)note {
+    (void)note;
+    [_window makeFirstResponder:_view];
+}
+- (void)windowDidExitFullScreen:(NSNotification *)note {
+    (void)note;
+    [_window makeFirstResponder:_view];
+}
+- (void)windowDidFailToEnterFullScreen:(NSWindow *)window {
+    if (_actions && _retries++ < 6)
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), dispatch_get_main_queue(), ^{
+            if (window.isVisible)
+                [window toggleFullScreen:nil];
+        });
+}
+- (void)stop {
+    _actions = nil;
+    [_view detach];
+    _view.filesDropped = nil;
+    _view.siblings = nil;
+    [_window close];
+}
 @end
 @implementation PTStandActions
 - (unsigned)guestCPUSpeed:(unsigned)percent {
@@ -1011,6 +1139,8 @@ static BOOL update_file_ok(NSURL *file, const char *sha1) {
             state = rc ? 0 : 2;
             if (!rc && !self.stopped && self.displayLayer && leopard_srgb(out)) {
                 tag_srgb(self.displayLayer);
+                for (PTScreenWindow *s in self.others)
+                    tag_srgb(s.view.metalLayer);
                 fprintf(stderr, "display: Leopard sRGB profile confirmed, layer tagged sRGB\n");
             }
         });
@@ -1323,6 +1453,36 @@ static BOOL update_file_ok(NSURL *file, const char *sha1) {
         self.upscale = !self.upscale;
     return self.upscale;
 }
+- (unsigned)guestScreens {
+    return config && config->screens ? *config->screens : 1;
+}
+/* Every window on a display of its own - the first on the one it is on - and full screen there; more windows than
+ * displays: the rest stay windows. A window already in full screen stays where it is. */
+- (void)fullScreenOnAllDisplays {
+    NSMutableArray<NSWindow *> *windows = [NSMutableArray arrayWithObject:self.window.window];
+    for (PTScreenWindow *s in self.others)
+        [windows addObject:s.window];
+    NSMutableArray<NSScreen *> *displays = [NSScreen.screens mutableCopy];
+    for (NSWindow *w in windows)
+        if (w.styleMask & NSWindowStyleMaskFullScreen && w.screen)
+            [displays removeObject:w.screen];
+    double wait = 0;
+    for (NSWindow *w in windows) {
+        if (w.styleMask & NSWindowStyleMaskFullScreen)
+            continue;
+        NSScreen *to = w.screen && [displays containsObject:w.screen] ? w.screen : displays.firstObject;
+        if (!to)
+            break;
+        [displays removeObject:to];
+        if (w.screen != to)
+            PTPlaceWindow(w, to);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(wait * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (w.isVisible && !(w.styleMask & NSWindowStyleMaskFullScreen))
+                [w toggleFullScreen:nil];
+        });
+        wait += 1.2; /* one transition after the other: AppKit refuses a second one meanwhile */
+    }
+}
 - (NSInteger)guestVoodoo5Screen:(BOOL)toggle {
     return pt_voodoo5_screen(toggle);
 }
@@ -1359,16 +1519,19 @@ static BOOL update_file_ok(NSURL *file, const char *sha1) {
     PtGpuTicket _shownTicket;
     uint32_t _shownCursorGen, _shownGammaGen;
     CGSize _shownSize;
+    unsigned _screen;
 }
 - (instancetype)initWithView:(PTDisplayView *)view actions:(PTStandActions *)actions {
     if (!(self = [super init]))
         return nil;
     _gameModes = pt_env_flag("PT_GAME_MODES");
     _view = view;
+    _screen = view.screen;
     _actions = actions;
     _dev = MTLCreateSystemDefaultDevice();
     _queue = [_dev newCommandQueue];
-    actions.displayLayer = view.metalLayer;
+    if (!_screen)
+        actions.displayLayer = view.metalLayer;
     if (pt_env_flag("PT_COLOR_SRGB"))
         tag_srgb(view.metalLayer);
     view.metalLayer.device = _dev;
@@ -1452,8 +1615,32 @@ static BOOL update_file_ok(NSURL *file, const char *sha1) {
           (unsigned long)oh, _fx ? "" : ": not available");
     return _fx != nil;
 }
+/* The keyboard and the pointer go to the window under the pointer, as from one display to the next on a Mac: the
+ * machine's windows pass the focus on among themselves. Not while a button is held, the mouse is captured, or a sheet or
+ * another app's window is there. */
+- (void)followPointer {
+    if (!_view.siblings || !NSApp.isActive || NSEvent.pressedMouseButtons || NSApp.modalWindow)
+        return;
+    NSWindow *key = NSApp.keyWindow;
+    if (![key.contentView isKindOfClass:PTDisplayView.class] || key.attachedSheet || ((PTDisplayView *)key.contentView).isRelativeCaptured)
+        return;
+    NSInteger at = [NSWindow windowNumberAtPoint:NSEvent.mouseLocation belowWindowWithWindowNumber:0];
+    for (PTHidInputView *v in _view.siblings())
+        if (v.window != key && v.window.windowNumber == at && [v pointerInsideImage]) {
+            [v.window makeKeyWindow];
+            return;
+        }
+}
 - (void)frame:(NSTimer *)timer {
+    if (_screen) {
+        if (config->cursor)
+            [_view observeGuestCursor:pt_cursor_read(config->cursor, pt_cursor_now())];
+        [_view pollPointer];
+        [self present];
+        return;
+    }
     (void)timer;
+    [self followPointer];
     if (config->cursor)
         [_view observeGuestCursor:pt_cursor_read(config->cursor, pt_cursor_now())];
     if (config->agent && *config->agent) {
@@ -1469,9 +1656,12 @@ static BOOL update_file_ok(NSURL *file, const char *sha1) {
     [_actions offerSystemUpdate];
     [_actions useSRGBProfile];
     [_view pollPointer];
+    [self present];
+}
+- (void)present {
     PtRadeonFrame rf = {0};
     PtRadeon *card = *config->radeon;
-    if (!card || !pt_radeon_frame_acquire(card, &rf))
+    if (!card || !pt_radeon_screen_acquire(card, _screen, &rf))
         return;
     const BOOL leased = YES;
     const struct {
@@ -1479,7 +1669,7 @@ static BOOL update_file_ok(NSURL *file, const char *sha1) {
         unsigned width, height, bpp, line, start;
         int big_endian;
     } m = {1, rf.width, rf.height, rf.bpp, rf.line, 0, rf.big_endian};
-    { /* a game's display mode (not the desktop's geometry at 32 bits) held for a second: the view captures the mouse */
+    if (!_screen) { /* a game's display mode (not the desktop's geometry at 32 bits) held for a second: the view captures the mouse */
         if (!_desktopW) {
             const PtBootMode *bm = pt_boot_mode(getenv("PT_EDID_MODE"));
             _desktopW = bm ? bm->width : 1024;
@@ -1521,10 +1711,10 @@ static BOOL update_file_ok(NSURL *file, const char *sha1) {
         p.line = m.line;
         p.start = m.start;
         p.be = m.big_endian;
-        static char last[128];
-        char now[128];
-        snprintf(now, sizeof now, "drawable %.0fx%.0f, guest %ux%u, scale %.3f/%.3f, offset %.1f/%.1f, fill %d",
-                 ds.width, ds.height, m.width, m.height, p.sx, p.sy, p.ox, p.oy, fill ? 1 : 0);
+        static char lasts[PT_SCREENS_MAX][160];
+        char now[160], *last = lasts[_screen];
+        snprintf(now, sizeof now, "screen %u, drawable %.0fx%.0f, guest %ux%u, scale %.3f/%.3f, offset %.1f/%.1f, fill %d",
+                 _screen + 1, ds.width, ds.height, m.width, m.height, p.sx, p.sy, p.ox, p.oy, fill ? 1 : 0);
         if (strcmp(now, last)) {
             strcpy(last, now);
             NSLog(@"Present: %s", now);
@@ -1560,7 +1750,7 @@ static BOOL update_file_ok(NSURL *file, const char *sha1) {
     BOOL whole = internal == 2 && iw && ih && ow % iw == 0 && oh % ih == 0;
     BOOL fx = _actions.upscale && !_view.inLiveResize && p.sx >= 1 && p.sy >= 1 && (ow > iw || oh > ih) && !whole &&
               [self scalerWidth:iw height:ih outputWidth:ow outputHeight:oh];
-    PtHwCursor *hc = config->hw_cursor;
+    PtHwCursor *hc = &config->hw_cursor[_screen];
     uint64_t pos = atomic_load(&hc->pos); /* read at every presentation, not per frame */
     pthread_mutex_lock(&hc->lock); /* a new image gets a new buffer: frames in flight keep the old one */
     if (hc->gen != _cursorGen) {
@@ -1582,7 +1772,8 @@ static BOOL update_file_ok(NSURL *file, const char *sha1) {
     /* The guest's cursor is the pointer only while this window takes the Mac's input. Over an inactive window the Mac
      * shows its own pointer (an app cannot blank it while another app is frontmost), and the guest's, left where it
      * was, made a second one until a click (GitHub report, 1.0b4). */
-    p.visible = (pos >> 32 & 1) && _cursorW && ((NSApp.isActive && _view.window.isKeyWindow) || _view.isRelativeCaptured);
+    BOOL ours = _view.window.isKeyWindow || (_view.siblings && [NSApp.keyWindow.contentView isKindOfClass:PTDisplayView.class]);
+    p.visible = (pos >> 32 & 1) && _cursorW && ((NSApp.isActive && ours) || _view.isRelativeCaptured);
     p.gamma = _gammaOn;
     /* Automatic capture follows the agent's CGCursorIsVisible only: the hardware cursor is also hidden while typing. */
     _view.guestCursorHidden = YES;
@@ -1880,9 +2071,37 @@ int pt_stand_window_main(PtStandWindow *w) {
         app.helpMenu = help;
         app.mainMenu = bar;
         PTStandPresenter *presenter = [[PTStandPresenter alloc] initWithView:win.displayView actions:actions];
+        /* The guest's other screens: a window each, with a presenter of its own */
+        NSMutableArray<PTScreenWindow *> *others = [NSMutableArray array];
+        NSMutableArray<PTStandPresenter *> *presenters = [NSMutableArray array];
+        for (unsigned n = 1; presenter && n < actions.guestScreens; n++) {
+            unsigned mw = 1024, mh = 768;
+            (void)pt_radeon_screen_size(*w->radeon, n, &mw, &mh);
+            PTScreenWindow *s = [[PTScreenWindow alloc] initWithScreen:n mode:NSMakeSize(mw, mh) input:sink actions:actions];
+            PTStandPresenter *p = [[PTStandPresenter alloc] initWithView:s.view actions:actions];
+            if (!p)
+                break;
+            [others addObject:s];
+            [presenters addObject:p];
+        }
+        actions.others = others;
+        if (others.count) {
+            NSMutableArray<PTHidInputView *> *views = [NSMutableArray arrayWithObject:win.displayView];
+            for (PTScreenWindow *s in others)
+                [views addObject:s.view];
+            NSArray *all = views;
+            for (PTHidInputView *v in views)
+                v.siblings = ^NSArray<PTHidInputView *> *{
+                    return all;
+                };
+        }
         if (getenv("PT_HIDE")) /* tests while the Mac is in use: not activated, behind the other windows (hidden below) */
             [win.window orderBack:nil];
         else {
+            for (PTScreenWindow *s in others) {
+                [s placeBeside:win.window];
+                [s.window orderFront:nil];
+            }
             [win showWindow:nil];
             [app activateIgnoringOtherApps:YES];
         }
@@ -1895,16 +2114,35 @@ int pt_stand_window_main(PtStandWindow *w) {
                                        repeats:YES];
             [[NSRunLoop mainRunLoop] addTimer:t forMode:NSRunLoopCommonModes];
         }
+        NSMutableArray<NSTimer *> *timers = [NSMutableArray array];
+        for (PTStandPresenter *p in presenters) {
+            NSTimer *more = [NSTimer timerWithTimeInterval:1.0 / 60 target:p selector:@selector(frame:) userInfo:nil repeats:YES];
+            [[NSRunLoop mainRunLoop] addTimer:more forMode:NSRunLoopCommonModes];
+            [timers addObject:more];
+        }
         /* A restart hands the window's mode to the next process; read before guestStopped closes the window. */
         __block BOOL wasFullScreen = NO;
         __block NSRect lastFrame = NSZeroRect;
         quiesce = ^{
             actions.stopped = YES;
             [t invalidate];
+            for (NSTimer *more in timers)
+                [more invalidate];
+            for (PTScreenWindow *s in others) { /* for a restart, and for the next start */
+                setenv([NSString stringWithFormat:@"PT_SCREEN_STATE_%u", s.screen + 1].UTF8String, s.state.UTF8String, 1);
+                if (s.stateFile && !getenv("PT_HIDE"))
+                    [s.state writeToFile:s.stateFile atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+            }
             wasFullScreen = !!(win.window.styleMask & NSWindowStyleMaskFullScreen);
             lastFrame = win.window.frame;
             [win guestStopped];
             [presenter stop];
+            for (PTScreenWindow *s in others)
+                [s stop];
+            for (PTStandPresenter *p in presenters)
+                [p stop];
+            win.displayView.siblings = nil;
+            actions.others = nil;
         };
         if (!presenter)
             [actions forceStopGuest:NO];
@@ -1947,6 +2185,24 @@ int pt_stand_window_main(PtStandWindow *w) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, start_delay), dispatch_get_main_queue(), ^{
                 [win.window toggleFullScreen:nil];
             });
+        /* The other screens as they were: full screen, after the first one's transition */
+        double wait = getenv("PT_FULLSCREEN") ? 1.5 : 0;
+        BOOL fresh = YES; /* no state of theirs yet: a machine set to full screen takes every display */
+        for (PTScreenWindow *s in others)
+            fresh &= !getenv([NSString stringWithFormat:@"PT_SCREEN_STATE_%u", s.screen + 1].UTF8String) &&
+                     !(s.stateFile && [NSFileManager.defaultManager fileExistsAtPath:s.stateFile]);
+        if (others.count && fresh && getenv("PT_FULLSCREEN"))
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, start_delay + (int64_t)(wait * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [actions fullScreenOnAllDisplays];
+            });
+        for (PTScreenWindow *s in others)
+            if (s.full) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, start_delay + (int64_t)(wait * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    if (!actions.stopped && s.window.isVisible)
+                        [s.window toggleFullScreen:nil];
+                });
+                wait += 1.2;
+            }
         if (getenv("PT_HIDE"))
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, start_delay), dispatch_get_main_queue(), ^{
                 [NSApp hide:nil];

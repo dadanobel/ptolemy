@@ -36,8 +36,11 @@ static inline void PTSetRecentImages(NSArray<NSString *> *paths) {
 - (NSInteger)guestVoodoo5Screen:(BOOL)toggle; /* View > Voodoo5 Screen as guestUpscale; -1: no such screen */
 - (void)resizeGuestLayer:(CAMetalLayer *)layer points:(CGSize)points scale:(CGFloat)scale fullscreen:(BOOL)fullscreen;
 - (void)guestWindowFocused:(BOOL)focused; /* YES = key with the pointer over it, NO = key lost (clipboard sync) */
+- (unsigned)guestScreens; /* how many screens the guest has, a window each */
+- (void)fullScreenOnAllDisplays; /* those windows, each on a display of the Mac's */
 - (void)takeScreenshot; /* View > Take Screenshot: a PNG of the frame on the Desktop */
 @end
+void PTPlaceWindow(NSWindow *, NSScreen *); /* centred on a display, no larger than its visible area */
 @interface PTGuestWindow : NSWindowController <NSWindowDelegate>
 @property(nonatomic, readonly) PTDisplayView *displayView;
 @property(nonatomic, readonly) NSMenu *machineMenu, *mediaMenu, *viewMenu;

@@ -18,6 +18,7 @@
 #include <unordered_map>
 #include <pthread.h>
 #include <time.h>
+#include <unistd.h>
 #include <vector>
 #include <cmath>
 
@@ -1216,7 +1217,8 @@ void store_add(const std::string &rec) {
             NSString *dir = [@(path.c_str()) stringByDeletingLastPathComponent];
             [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
             store_file = fopen(path.c_str(), store_fresh ? "wb" : "ab");
-            if (store_file && store_fresh && fwrite(&STORE_HEAD, sizeof STORE_HEAD, 1, store_file) != 1) {
+            if (store_file && store_fresh &&
+                (fwrite(&STORE_HEAD, sizeof STORE_HEAD, 1, store_file) != 1 || fflush(store_file))) {
                 fclose(store_file);
                 store_file = NULL;
             }
@@ -1228,8 +1230,9 @@ void store_add(const std::string &rec) {
     uint32_t n = (uint32_t)rec.size();
     std::string out((const char *)&n, 4);
     out += rec;
-    if (fwrite(out.data(), 1, out.size(), store_file) == out.size()) /* one write: concurrent engines append whole records */
-        fflush(store_file);
+    /* One write(2) on the O_APPEND descriptor: machines running at once append whole records, never interleaved ones
+     * (stdio may split a large fwrite into several writes). */
+    (void)!write(fileno(store_file), out.data(), out.size());
 }
 /* Once per process: the files' records are known (so they are not written again), and their libraries compile in the
  * background into Metal's cache. */

@@ -30,7 +30,7 @@ done
 D=$O/dev
 mkdir -p "$D"
 dev=""
-for unit in platform block dma scsi atapi ata hid input usb_msc usb_uvc ohci audio audio_macos pmu i2c nvram board devices net_rtl net_gem net_user web voodoo1 vsa100 vsa100_2d vsa100_3d vsa100_fifo vsa100_gpu vsa100_pair vsa100_pixel vsa100_texture; do
+for unit in platform block dma scsi atapi ata hid input usb_msc usb_uvc ohci audio audio_macos pmu i2c nvram board screens devices net_rtl net_gem net_user web voodoo1 vsa100 vsa100_2d vsa100_3d vsa100_fifo vsa100_gpu vsa100_pair vsa100_pixel vsa100_texture; do
     clang -std=c11 -D_DARWIN_C_SOURCE -O2 -Wall -Wextra -Werror -Iinclude -c "src/$unit.c" -o "$D/$unit.o" -pthread
     dev="$dev $D/$unit.o"
 done
@@ -94,6 +94,8 @@ if [ -z "${OPTICS_NO_TESTS:-}" ]; then
     ASAN_OPTIONS=halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 build/test-ptdsp-levels
     # Device protocol contracts are permanent product checks; no guest or GPU is started.
     PYTHONDONTWRITEBYTECODE=1 python3 tools/check_S4.py
+    clang -std=c11 -D_DARWIN_C_SOURCE -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -Iinclude tests/screens.c src/screens.c -o build/test-screens
+    ASAN_OPTIONS=halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 build/test-screens
     clang -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -Iinclude tests/pointer-math.c -o build/test-pointer-math
     ASAN_OPTIONS=halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 build/test-pointer-math
     clang -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -Iinclude tests/gamma-target.c -o build/test-gamma-target

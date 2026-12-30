@@ -919,6 +919,7 @@ extension NetworkMode {
         case .off: return PT("Off · No network adapter")
         case .direct: return PT("On · Web gateway off")
         case .gateway: return PT("On · Web gateway on")
+        case .bridged: return PT("Bridged · On the Mac’s network")
         }
     }
 }
@@ -928,7 +929,7 @@ private func networkPicker(_ mode: NetworkMode) -> NSPopUpButton {
     picker.addItems(withTitles: NetworkMode.allCases.map { $0.title })
     picker.selectItem(at: mode.rawValue)
     picker.setAccessibilityLabel(PT("Network:"))
-    picker.toolTip = PT("Off removes Ethernet and disables update offers. Both online modes allow network access. Only the web gateway adapts pages for old browsers. File transfers and the clipboard work independently.")
+    picker.toolTip = PT("Off removes Ethernet and disables update offers. Both online modes allow network access. Only the web gateway adapts pages for old browsers. Bridged puts the machine on your Mac's own network with its own address (asks for your password when it starts; no web gateway). File transfers and the clipboard work independently.")
     return picker
 }
 
@@ -1135,10 +1136,23 @@ final class ProfilePopUp: NSPopUpButton {
     @objc func changed() { custom?.isEnabled = indexOfSelectedItem == displayProfiles.firstIndex(of: "custom") }
 }
 
+/* Settings: the number of screens; the size counts only for more than one. */
+final class ScreensPopUp: NSPopUpButton {
+    var size: NSControl?
+    @objc func changed() { size?.isEnabled = indexOfSelectedItem > 0 }
+}
+
 /* The Mac's screen for the display profiles (profileMode): the display of that name, else the main one; a titled
  * window's title bar on it. */
 func hostScreen(_ name: String? = nil) -> HostScreen? {
-    guard let s = NSScreen.screens.first(where: { $0.localizedName == name }) ?? NSScreen.main else { return nil }
+    (NSScreen.screens.first(where: { $0.localizedName == name }) ?? NSScreen.main).map(hostScreen)
+}
+/// The displays the machine's other screens open on, in the engine's order (placeBeside).
+func otherHostScreens(_ name: String? = nil) -> [HostScreen] {
+    let first = NSScreen.screens.first(where: { $0.localizedName == name }) ?? NSScreen.main
+    return NSScreen.screens.filter { $0 != first }.map(hostScreen)
+}
+func hostScreen(_ s: NSScreen) -> HostScreen {
     let f = s.frame, i = s.safeAreaInsets, v = s.visibleFrame, c = NSRect(x: 0, y: 0, width: 100, height: 100)
     let title = NSWindow.frameRect(forContentRect: c, styleMask: [.titled, .closable, .miniaturizable, .resizable]).height - 100
     return HostScreen(
@@ -1158,7 +1172,8 @@ final class SpeedSlider: NSSlider {  // CPU Speed's steps (cpuSpeedSteps): the p
 func settingsAlert(_ item: Installation) -> (
     alert: NSAlert, profile: NSPopUpButton, screen: NSPopUpButton, cpu: NSPopUpButton, gpu: NSPopUpButton, vram: NSPopUpButton,
     ram: NSPopUpButton, disk: NSTextField,
-    display: NSPopUpButton, upscale: NSButton, scale: NSPopUpButton, network: NSPopUpButton, speed: SpeedSlider
+    display: NSPopUpButton, upscale: NSButton, scale: NSPopUpButton, network: NSPopUpButton, speed: SpeedSlider,
+    bridge: NSPopUpButton, screens: NSPopUpButton, screenMode: NSPopUpButton
 ) {
     let alert = NSAlert()
     alert.messageText = PT("Settings for %@", item.name)
@@ -1199,6 +1214,24 @@ func settingsAlert(_ item: Installation) -> (
     profile.target = profile
     profile.action = #selector(ProfilePopUp.changed)
     profile.changed()
+    /* Tiger and Leopard: several screens, a window each; the row is hidden for the other systems (screenChoices). */
+    let screens = ScreensPopUp(), screenMode = NSPopUpButton()
+    screens.addItems(withTitles: screenChoices(item).map { $0 == 1 ? PT("One") : $0 == 2 ? PT("Two") : PT("Three (3D on the first two)") })
+    screens.selectItem(at: item.screenCount - 1)
+    screens.toolTip = PT("One desktop over all of them. Each screen has its own window, which can go full screen on its own display. Arrange them in the machine’s System Preferences, Displays.")
+    screenMode.addItem(withTitle: PT("Automatic Size"))
+    for m in displayModes where m != "screen" {
+        screenMode.addItem(withTitle: displayName(m))
+        screenMode.lastItem?.representedObject = m
+    }
+    if let m = item.screenMode { screenMode.selectItem(at: max(0, screenMode.indexOfItem(withRepresentedObject: m))) }
+    screenMode.toolTip = PT("The largest size of the screens after the first. Automatic: by the Mac display each opens on.")
+    screens.size = screenMode
+    screens.target = screens
+    screens.action = #selector(ScreensPopUp.changed)
+    screens.changed()
+    let several = NSStackView(views: [screens, screenMode])
+    several.spacing = 6
     /* With a second display connected: which one it shows on (the main one: where Ptolemy is). */
     let screen = NSPopUpButton()
     screen.addItems(withTitles: NSScreen.screens.map { $0.localizedName })
@@ -1209,6 +1242,20 @@ func settingsAlert(_ item: Installation) -> (
     scale.addItems(withTitles: renderScales.map { $0 == "1" ? PT("As the System Draws") : PT("%@× Sharper", $0.replacingOccurrences(of: ".", with: Locale.current.decimalSeparator ?? ".")) })
     scale.selectItem(at: renderScales.firstIndex(of: item.renderScale ?? defaultRenderScale) ?? 0)
     let network = networkPicker(item.networkMode)
+    /* Bridged: which of the Mac's interfaces (first item: the one with the default route at each start). */
+    let bridge = NSPopUpButton()
+    bridge.addItem(withTitle: PT("Automatic (the Mac’s current connection)"))
+    var interfaces = bridgeInterfaces()
+    if let chosen = item.bridgeInterface, !interfaces.contains(where: { $0.name == chosen }) {
+        interfaces.append(BridgeInterface(name: chosen, label: PT("%@ (not connected)", chosen)))
+    }
+    for i in interfaces {
+        bridge.addItem(withTitle: i.label)
+        bridge.lastItem?.representedObject = i.name
+    }
+    if let chosen = item.bridgeInterface { bridge.selectItem(at: max(0, bridge.indexOfItem(withRepresentedObject: chosen))) }
+    bridge.setAccessibilityLabel(PT("The Mac network interface a Bridged machine joins"))
+    bridge.toolTip = PT("Used when Network is Bridged. Wired Ethernet bridges most reliably; some Wi-Fi networks allow only one address per device.")
     let speed = SpeedSlider()
     speed.steps = cpuSpeedSteps(item.cpu)
     speed.minValue = 0
@@ -1241,8 +1288,8 @@ func settingsAlert(_ item: Installation) -> (
     let grid = NSGridView(views: [
         [head(PT("Profile:")), profile], [head(PT("Show On:")), screen], [head(PT("Processor:")), cpu],
         [head(PT("CPU Speed:")), pace], [head(PT("Graphics:")), gpu],
-        [head(PT("Video Memory:")), vram], [head(PT("Memory:")), memory], [head(PT("Display:")), display], [head(PT("Picture:")), upscale],
-        [head(PT("3D Graphics:")), scale], [head(PT("Network:")), network],
+        [head(PT("Video Memory:")), vram], [head(PT("Memory:")), memory], [head(PT("Display:")), display], [head(PT("Screens:")), several], [head(PT("Picture:")), upscale],
+        [head(PT("3D Graphics:")), scale], [head(PT("Network:")), network], [head(PT("Bridge To:")), bridge],
         [head(PT("Disk:")), size],
     ])
     grid.rowSpacing = 10
@@ -1252,7 +1299,10 @@ func settingsAlert(_ item: Installation) -> (
     // By the control, not the row's index: rows above may come and go (c425 put CPU Speed above Video Memory).
     grid.cell(for: screen)?.row?.isHidden = NSScreen.screens.count < 2
     grid.cell(for: vram)?.row?.isHidden = vramChoices(item).isEmpty  // Video Memory: Tiger and Leopard
+    grid.cell(for: several)?.row?.isHidden = screenChoices(item).count < 2
     grid.frame = NSRect(origin: .zero, size: grid.fittingSize)
+    screens.setAccessibilityLabel(PT("How many screens the machine has"))
+    screenMode.setAccessibilityLabel(PT("Size of the screens after the first"))
     profile.setAccessibilityLabel(PT("Display profile"))
     screen.setAccessibilityLabel(PT("The Mac display the machine shows on"))
     cpu.setAccessibilityLabel(PT("Processor"))
@@ -1264,7 +1314,7 @@ func settingsAlert(_ item: Installation) -> (
     upscale.setAccessibilityLabel(PT("Smooth a picture shown larger than the guest draws it, with MetalFX"))
     scale.setAccessibilityLabel(PT("How much larger than the system asks its 3D graphics are drawn"))
     alert.accessoryView = grid
-    return (alert, profile, screen, cpu, gpu, vram, ram, disk, display, upscale, scale, network, speed)
+    return (alert, profile, screen, cpu, gpu, vram, ram, disk, display, upscale, scale, network, speed, bridge, screens, screenMode)
 }
 
 /* The menu bar: the commands of the window with their shortcuts, and the standard application, edit, view and window menus. */

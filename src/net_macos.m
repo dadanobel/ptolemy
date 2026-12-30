@@ -6,6 +6,7 @@
 #include "net_stream.h"
 #include <vmnet/vmnet.h>
 #include <xpc/xpc.h>
+#include <uuid/uuid.h>
 #include <net/ethernet.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -230,12 +231,31 @@ PtNetIo pt_net_host_io(PtNetHost *h) {
 }
 /* Starts a vmnet interface in shared mode (the network-shared option) and learns its MAC address. */
 PtNetHost *pt_net_host_open(PtEvent *wake, _Atomic uint32_t *kick, uint8_t mac[6], int *status) {
+    return pt_net_host_open_bridged(NULL, NULL, wake, kick, mac, status);
+}
+/* Starts a vmnet interface: bridged to the host interface `bridge` (en0...) when given, else in shared mode. `uuid`
+ * (an RFC 4122 string) keeps the interface's MAC address the same from one start to the next. Both need root. */
+PtNetHost *pt_net_host_open_bridged(const char *bridge, const char *uuid, PtEvent *wake, _Atomic uint32_t *kick,
+                                    uint8_t mac[6], int *status) {
     PTNetBackend *h = [PTNetBackend new];
     h->wake = wake;
     h->kick = kick;
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     xpc_object_t desc = xpc_dictionary_create(NULL, NULL, 0);
-    xpc_dictionary_set_uint64(desc, vmnet_operation_mode_key, VMNET_SHARED_MODE);
+    if (bridge && *bridge) {
+        xpc_dictionary_set_uint64(desc, vmnet_operation_mode_key, VMNET_BRIDGED_MODE);
+        xpc_dictionary_set_string(desc, vmnet_shared_interface_name_key, bridge);
+    } else
+        xpc_dictionary_set_uint64(desc, vmnet_operation_mode_key, VMNET_SHARED_MODE);
+    if (uuid && *uuid) {
+        uuid_t id;
+        if (uuid_parse(uuid, id)) {
+            if (status)
+                *status = EINVAL;
+            return NULL;
+        }
+        xpc_dictionary_set_uuid(desc, vmnet_interface_id_key, id);
+    }
     dispatch_sync(h->queue, ^{
         h->iface = vmnet_start_interface(desc, h->queue, ^(vmnet_return_t result, xpc_object_t info) {
             h->started = YES;

@@ -64,6 +64,8 @@ typedef struct PtNetHost PtNetHost;
 /* Control thread opens/closes; worker never touches guest RAM. status is a
  * vmnet status for direct mode, or errno for the local helper connection. */
 PtNetHost *pt_net_host_open(PtEvent *, _Atomic uint32_t *kick, uint8_t mac[6], int *status);
+PtNetHost *pt_net_host_open_bridged(const char *bridge, const char *uuid, PtEvent *, _Atomic uint32_t *kick,
+                                    uint8_t mac[6], int *status);
 PtNetHost *pt_net_host_socket(const char *path, PtEvent *, _Atomic uint32_t *kick, uint8_t mac[6], int *status);
 PtNetIo pt_net_host_io(PtNetHost *);
 /* Optional helper wakeup; callback runs on the backend queue, never touches guest RAM. */

@@ -20,6 +20,8 @@ typedef struct {
      * "Mouse" (CreateIOHIDeviceNub), which its IOUSBHIDDriver has for that interface alone; IOHIDPointing then takes
      * absolute X and Y from the report descriptor. The reports stay the absolute ones: there is no boot protocol. */
     int as_mouse;
+    /* The absolute pointer over several screens (screens.h): a signed logical range of -4096..4095 and values beyond it. */
+    int wide;
     uint8_t down[256], buttons;
     int32_t x, y;
     PtHidEvent events[64];

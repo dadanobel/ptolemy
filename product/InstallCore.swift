@@ -1261,10 +1261,23 @@ func maxDiskGiB(_ identity: InstallerIdentity) -> Int { identity.classic ? 128 :
 func vramChoices(_ item: Installation) -> [Int] {
     ["Tiger", "Leopard"].contains(item.installerIdentity.system) ? [128, 256] : []
 }
+/// How many screens a machine of this system may have: Tiger and Leopard on the Radeon 9700, whose driver makes 3D on two;
+/// the third is drawn without it. A desktop over all of them (Displays preferences), a window each.
+func screenChoices(_ item: Installation) -> [Int] {
+    ["Tiger", "Leopard"].contains(item.installerIdentity.system) && item.card == "9700" ? [1, 2, 3] : [1]
+}
+/// The mode of a screen after the first when none is chosen: a window's on the Mac display it opens on, the whole of it
+/// for a full screen machine; without another display 1280 x 800, a window beside the first.
+func otherScreenMode(_ s: HostScreen?, fullScreen: Bool) -> String {
+    guard let s else { return "1280x800" }
+    let (w, h) = fullScreen ? (s.safeW, s.safeH) : (s.visibleW * 0.8, (s.visibleH - s.title) * 0.8)
+    return "\(max(640, min(2560, Int(w / 64) * 64)))x\(max(480, min(1600, Int(h / 8) * 8)))"
+}
 /// Mac OS 9's machine identity for Open Firmware: "compatible" PowerMac3,1 first (the Mac OS ROM file knows no PowerBook5,8).
 let os9Compatible =
     #"" /" find-device " PowerMac3,1" encode-string " MacRISC" encode-string encode+ " MacRISC2" encode-string encode+ " Power Macintosh" encode-string encode+ " compatible" property device-end "#
-enum NetworkMode: Int, CaseIterable { case off, direct, gateway }
+/// bridged: the guest is on the Mac's own network through vmnet (a root helper started with the user's password).
+enum NetworkMode: Int, CaseIterable { case off, direct, gateway, bridged }
 
 struct Installation: Codable {
     var schema = 1, id = UUID(), name = "Tiger", cpu = "7447a", ram = 2048, diskGiB = 40, phase = InstallPhase.installer
@@ -1282,17 +1295,24 @@ struct Installation: Codable {
     var vram: Int? = nil  // Tiger and Leopard: the Radeon's memory in MB, one of vramChoices; nil: videoMemory's default
     var webGateway: Bool? = nil  // the web gateway for old browsers (PT_WEB, Antikythera; GitHub #27); nil: gateway's default
     var cpuSpeed: Int? = nil  // CPU Speed from the start, 1-99 percent (PT_CPU_SPEED; owner 15.12: Zork Nemesis plays at about 35); nil: full
+    var screens: Int? = nil  // Tiger and Leopard: how many screens the machine has, one of screenChoices; nil: one
+    var screenMode: String? = nil  // the size of those after the first, one of displayModes; nil: by the Mac's displays (otherScreenMode)
+    var screenCount: Int { min(screens ?? 1, screenChoices(self).last ?? 1) }
     var displayProfile: String { profile ?? (display == nil ? "window" : "custom") }
     var card: String { gpu ?? gpuChoices(self)[0].id }
     /// The web gateway: on for the Mac systems, whose old browsers it serves; off for a machine without a system.
     var networkDisabled: Bool? = nil  // Missing in existing machines. A direct connection still has Ethernet.
+    var networkBridged: Bool? = nil  // Bridged networking (vmnet); nil: the user-mode NAT
+    var bridgeInterface: String? = nil  // the Mac interface bridged to (en0...); nil: the one with the default route
     var networkMode: NetworkMode {
         get {
             if networkDisabled == true { return .off }
+            if networkBridged == true { return .bridged }
             return (webGateway ?? !installerIdentity.bios) ? .gateway : .direct
         }
         set {
             networkDisabled = newValue == .off ? true : nil
+            networkBridged = newValue == .bridged ? true : nil
             let web = newValue == .gateway
             webGateway = web == !installerIdentity.bios ? nil : web
         }
@@ -1318,6 +1338,8 @@ struct Installation: Codable {
         try check(
             gpu.map { g in gpuChoices(self, all: true).contains { $0.id == g } } ?? true,
             PT("This graphics card does not run %@ here", installerIdentity.system))
+        try check(screens.map { (1...3).contains($0) } ?? true, PT("Invalid number of screens"))
+        try check(screenMode.map { displayModes.contains($0) } ?? true, PT("Invalid display mode"))
         try check(vram.map { vramChoices(self).contains($0) } ?? true, PT("Invalid video memory size"))
     }
     static func load(_ folder: URL) throws -> Installation {
@@ -1389,14 +1411,17 @@ struct ProductResources {
         for p in [engine, rom, tools] { try regular(p) }
         try check(FileManager.default.isExecutableFile(atPath: engine.path), PT("The bundled engine is not executable"))
     }
-    func arguments(_ item: Installation, _ folder: URL, cd: String?) -> [String] {
+    /// Bridged networking's root helper (Network.swift).
+    var networkHelper: URL { rom.deletingLastPathComponent().appendingPathComponent("ptolemy-network-helper") }
+    func arguments(_ item: Installation, _ folder: URL, cd: String?, networkSocket: String? = nil) -> [String] {
         var a = [
             "--rom", item.installerIdentity.classic ? v5Firmware.path : rom.path, "--radeon-fast", "--disk", folder.appendingPathComponent("Tiger.sparsebundle").path,
             "--ram-mb", String(min(item.ram, maxRAM(item.installerIdentity))), "--audio", "--nvram", folder.appendingPathComponent("nvram.bin").path, "--of",
             "auto-boot?=true", "--window", "--seconds", "0",
         ]
         if item.networkMode != .off {
-            a.append("--network-user")
+            if item.networkMode == .bridged, let socket = networkSocket { a += ["--network-socket", socket] }
+            else { a.append("--network-user") }
             if item.installerIdentity.classic { a.append("--network-gmac") }
         }
         // Explicit model selection leaves the engine's optimization policy independent.
@@ -1441,8 +1466,15 @@ struct ProductResources {
         return e
     }
     /// screen: the Mac's screen, for the recommended display profiles; nil: the display mode of the settings, full screen.
-    func environment(_ phase: InstallPhase, _ item: Installation, screen: HostScreen? = nil) -> [String: String] {
+    /// others: the Mac's other displays, for a machine with several screens.
+    func environment(_ phase: InstallPhase, _ item: Installation, screen: HostScreen? = nil, others: [HostScreen] = []) -> [String: String] {
         var e = environment(phase)
+        if phase == .ready && item.screenCount > 1 {
+            e["PT_SCREENS"] = String(item.screenCount)
+            e["PT_SCREEN_MODES"] = (0..<item.screenCount - 1).map { n in
+                item.screenMode ?? otherScreenMode(n < others.count ? others[n] : nil, fullScreen: item.displayProfile != "window")
+            }.joined(separator: ",")
+        }
         if item.cpu == "7447a-dual" { e["PT_CPUS"] = "2" }
         /* Mac OS 9's games are tried by the owner, not by scripts (7.12): the session log (Logs) keeps a snapshot of the
          * JIT, the VM and the graphics every 10 s for the reading afterwards. */

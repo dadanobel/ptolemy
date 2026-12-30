@@ -10,7 +10,7 @@
  * The relative pointer is an Apple Mighty Mouse (05ac:0304) with its wheel and AC Pan: Tiger's and Leopard's AppleUSBHIDMouse
  * give it 43 scroll counts per inch and its own acceleration, so the host's fine trackpad deltas scroll smoothly (u237);
  * every scroll goes through it, also while the tablet points. */
-static unsigned nd_hid_report(unsigned kind, int as_mouse, uint8_t *out) {
+static unsigned nd_hid_report(unsigned kind, int as_mouse, int wide, uint8_t *out) {
     static const uint8_t keys[] = {0x05, 1,    0x09, 6,    0xa1, 1,    0x05, 7,    0x19, 0xe0, 0x29, 0xe7, 0x15,
                                    0,    0x25, 1,    0x75, 1,    0x95, 8,    0x81, 2,    0x75, 8,    0x95, 1,
                                    0x81, 1,    0x05, 8,    0x19, 1,    0x29, 5,    0x75, 1,    0x95, 5,    0x91,
@@ -42,6 +42,13 @@ static unsigned nd_hid_report(unsigned kind, int as_mouse, uint8_t *out) {
                             : as_mouse              ? sizeof jaguar
                                                     : sizeof tablet);
     memcpy(out, p, n);
+    if (p == tablet && wide) /* X and Y: Logical Minimum -4096 takes two bytes more, Logical Maximum 4095 */
+        for (unsigned i = 0; i + 5 <= n; i++)
+            if (!memcmp(out + i, (const uint8_t[]){0x15, 0, 0x26, 0xff, 0x7f}, 5)) {
+                memmove(out + i + 6, out + i + 5, n - i - 5);
+                memcpy(out + i, (const uint8_t[]){0x16, 0x00, 0xf0, 0x26, 0xff, 0x0f}, 6);
+                return n + 1;
+            }
     return n;
 }
 /* USB GET_DESCRIPTOR for a HID device: device, configuration, HID report descriptor and the name strings (Apple-
@@ -49,7 +56,7 @@ static unsigned nd_hid_report(unsigned kind, int as_mouse, uint8_t *out) {
 static int nd_hid_descriptor(PtHid *h, unsigned type, unsigned value, unsigned index, uint8_t *b) {
     unsigned descriptor = value >> 8, number = value & 255;
     uint8_t report_bytes[128];
-    unsigned report_size = nd_hid_report(h->kind, h->as_mouse, report_bytes);
+    unsigned report_size = nd_hid_report(h->kind, h->as_mouse, h->wide, report_bytes);
     if (type == 0x80 && descriptor == 1 && !number && !index) {
         uint8_t device[] = {18, 1, 0x10, 1, 0, 0, 0, 8, 0, 0, 0, 0, 0, 1, 1, 2, 0, 1};
         /* The tablet's VID/PID is private-test-only, not globally unique; replace before distribution. */
@@ -202,8 +209,9 @@ void pt_hid_pointer(PtHid *h, uint8_t buttons, int32_t x, int32_t y, int32_t whe
     pthread_mutex_lock(&h->lock);
     h->buttons = buttons & (h->kind == PT_HID_MOUSE ? 31 : 7);
     if (h->kind == PT_HID_TABLET) {
-        x = x < 0 ? 0 : x > 32767 ? 32767 : x;
-        y = y < 0 ? 0 : y > 32767 ? 32767 : y;
+        int32_t least = h->wide ? -32768 : 0;
+        x = x < least ? least : x > 32767 ? 32767 : x;
+        y = y < least ? least : y > 32767 ? 32767 : y;
         h->x = x;
         h->y = y;
     }
@@ -277,8 +285,8 @@ static unsigned report(PtHid *h, uint8_t *b, int consume, int force) {
         n = h->protocol ? 5 : 3;
     } else {
         b[0] = (uint8_t)(e.buttons | (h->as_mouse ? 8 : 0)); /* In Range for 10.2 (nd_hid_report) */
-        pt_write_le(b + 1, 2, e.x);
-        pt_write_le(b + 3, 2, e.y);
+        pt_write_le(b + 1, 2, (uint16_t)e.x);
+        pt_write_le(b + 3, 2, (uint16_t)e.y);
         b[5] = clamp(e.wheel);
         e.wheel -= clamp(e.wheel);
         n = 6;

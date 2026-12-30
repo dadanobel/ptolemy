@@ -38,6 +38,12 @@
 /* Once per presenter frame: host cursor and Tiger's position after the pointer returns from the Mac menu bar or Dock. */
 - (void)pollPointer;
 - (void)observeGuestPointerX:(int)x y:(int)y width:(unsigned)width height:(unsigned)height at:(uint64_t)at;
+/* Several guest screens, a window each (stand_window_macos.m). screen: the one this view shows, from 0. siblings: all of
+ * the machine's views, this one included; nil with one screen. While a button is held the view that got the click gets
+ * every movement (AppKit): it sends them for the view under the pointer, or the nearest one between two windows. */
+@property(nonatomic) unsigned screen;
+@property(nonatomic, copy) NSArray<PTHidInputView *> * (^siblings)(void);
+- (BOOL)pointerInsideImage;
 @property(nonatomic, readonly) BOOL captureSuggested;
 /* Presses the keys (USB usages) in order and releases them in reverse: a chord the Mac keeps for itself. */
 - (void)sendChord:(const unsigned *)usages count:(unsigned)count;

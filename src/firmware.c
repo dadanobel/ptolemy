@@ -576,7 +576,21 @@ static uint32_t classic_low(void *opaque) {
  * the driver built for it (display_ndrv_classic, PT_DISPLAY_NDRV=classic). */
 #include "display_ndrv.inc"
 #include "display_ndrv_classic.inc"
-static PtHwCursor hw_cursor = {.lock = PTHREAD_MUTEX_INITIALIZER};
+static PtHwCursor hw_cursors[PT_SCREENS_MAX] = {{.lock = PTHREAD_MUTEX_INITIALIZER},
+                                               {.lock = PTHREAD_MUTEX_INITIALIZER},
+                                               {.lock = PTHREAD_MUTEX_INITIALIZER}}; /* one for each screen */
+static unsigned screens = 1; /* PT_SCREENS: how many screens the guest's display driver gets (Mac OS X) */
+static int guest_store(CPU *c, uint32_t a, const uint32_t *in, uint32_t n) { /* n words, big-endian; 0 when written */
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t ra = a + 4 * i;
+        int wr = 1;
+        uint8_t *p;
+        if (((c->msr & MSR_DR) && (pt_xlate(c, a + 4 * i, 1, (c->msr & MSR_PR) != 0, &ra, &wr) || !wr)) || !(p = pmem(c, ra, 4)))
+            return 1;
+        pt_write_be(p, 4, in[i]);
+    }
+    return 0;
+}
 static int guest_words(CPU *c, uint32_t a, uint32_t *out, uint32_t n) { /* n bytes of big-endian words; 0 when read */
     for (uint32_t i = 0, k; i < n; i += k) { /* page by page, as the kernel maps it */
         uint32_t ra = a + i;
@@ -596,7 +610,8 @@ static int guest_words(CPU *c, uint32_t a, uint32_t *out, uint32_t n) { /* n byt
  * refused), 4 = colour table (r4 address of 0x00RRGGBB words, r5 first entry, r6 count) and 5 = output gamma (r4 address
  * of 256 0x00RRGGBB words, the output level of each input level; r6 256) and 6 = the Mac's screen in guest pixels,
  * width << 16 | height (PT_HOST_SCREEN, set by the window when the guest's own mode is smaller: screen/K), 0 unknown:
- * the Mac OS 9 driver offers it as a mode. */
+ * the Mac OS 9 driver offers it as a mode. With several screens the op's bits 15:8 are the screen's number, and 7 = its
+ * geometry, written to r4 (r6 5 words: address, row bytes, width, height, depth). */
 static unsigned gamma_curves; /* ramps that are not the identity (fades, calibration), reported at exit */
 static uint64_t now_ns(void);
 /* Hypercall from the guest's cursor code (Ptolemy's NDRV): passes the hardware cursor image and position to the
@@ -604,19 +619,31 @@ static uint64_t now_ns(void);
 static int cursor_call(CPU *c, uint32_t instruction) {
     if (instruction != 0x00005043u || c->gpr[0] != 0x50544355u)
         return 0;
-    uint32_t op = c->gpr[3], a = c->gpr[4], w = c->gpr[5], h = c->gpr[6], n = w * h * 4;
+    uint32_t op = c->gpr[3], a = c->gpr[4], w = c->gpr[5], h = c->gpr[6], n = w * h * 4, head = op >> 8;
     static uint32_t image[64 * 64];
     c->gpr[3] = 1;
     if ((c->msr & MSR_PR) && classic_low(c) == UINT32_MAX)
         return 1;
+    op &= 255;
+    if (head >= screens)
+        return 1;
+    PtHwCursor *hc = &hw_cursors[head];
+    if (op == 7) { /* this screen's address, row bytes, width, height and depth to a (5 words) */
+        uint32_t g[5];
+        if (h == 5 && !(a & 3) && radeon && !pt_radeon_screen_geometry(radeon, head, g)) {
+            g[0] += bars[2].base;
+            c->gpr[3] = guest_store(c, a, g, 5);
+        }
+        return 1;
+    }
     if (op == 6) {
-        const char *v = getenv("PT_HOST_SCREEN");
+        const char *v = head ? NULL : getenv("PT_HOST_SCREEN");
         unsigned sw = 0, sh = 0;
         c->gpr[3] = v && sscanf(v, "%ux%u", &sw, &sh) == 2 && sw < 65536 && sh < 65536 ? sw << 16 | sh : 0;
         return 1;
     }
     if (op == 2) {
-        atomic_store(&hw_cursor.pos, (uint64_t)(uint16_t)a | (uint64_t)(uint16_t)w << 16 | (uint64_t)(h != 0) << 32);
+        atomic_store(&hc->pos, (uint64_t)(uint16_t)a | (uint64_t)(uint16_t)w << 16 | (uint64_t)(h != 0) << 32);
         c->gpr[3] = 0;
         static int log = -1;
         static unsigned last = 9;
@@ -626,6 +653,9 @@ static int cursor_call(CPU *c, uint32_t instruction) {
             last = h != 0;
             fprintf(stderr, "cursor %.3f s: hardware cursor %s\n", (double)now_ns() / 1e9, last ? "shown" : "hidden");
         }
+        if (log && screens > 1)
+            fprintf(stderr, "cursor %.3f s: screen %u at %d,%d %s\n", (double)now_ns() / 1e9, head + 1, (int16_t)a, (int16_t)w,
+                    h ? "shown" : "hidden");
         return 1;
     }
     if (op == 5) {
@@ -637,11 +667,11 @@ static int cursor_call(CPU *c, uint32_t instruction) {
             int adapted = !keep && pt_gamma_target_18(t), linear = 1;
             for (uint32_t i = 0; i < 256; i++)
                 linear &= t[i] == i * 0x010101u;
-            pthread_mutex_lock(&hw_cursor.lock);
-            memcpy(hw_cursor.gamma, t, sizeof t);
-            hw_cursor.gamma_on = !linear;
-            hw_cursor.gamma_gen++;
-            pthread_mutex_unlock(&hw_cursor.lock);
+            pthread_mutex_lock(&hc->lock);
+            memcpy(hc->gamma, t, sizeof t);
+            hc->gamma_on = !linear;
+            hc->gamma_gen++;
+            pthread_mutex_unlock(&hc->lock);
             c->gpr[3] = 0;
             gamma_curves += !linear;
             if (getenv("PT_PALETTE_LOG"))
@@ -652,13 +682,13 @@ static int cursor_call(CPU *c, uint32_t instruction) {
     }
     if (op == 3) {
         uint32_t off;
-        c->gpr[3] = radeon && !pt_radeon_display_mode(radeon, a, w, h, &off) ? bars[2].base + off : 0;
+        c->gpr[3] = radeon && !pt_radeon_screen_mode(radeon, head, a, w, h, &off) ? bars[2].base + off : 0;
         return 1;
     } /* the framebuffer's address, 0 refused */
     if (op == 4) {
         uint32_t rgb[256];
         if (radeon && w < 256 && h && h <= 256 - w && !(a & 3) && !guest_words(c, a, rgb, h * 4)) {
-            c->gpr[3] = pt_radeon_palette(radeon, w, h, rgb) ? 1 : 0;
+            c->gpr[3] = pt_radeon_screen_palette(radeon, head, w, h, rgb) ? 1 : 0;
             static int log = -1;
             if (log < 0)
                 log = getenv("PT_PALETTE_LOG") != NULL; /* development: each colour table the display driver sets */
@@ -674,14 +704,27 @@ static int cursor_call(CPU *c, uint32_t instruction) {
     }
     if (op != 1 || w > 64 || h > 64 || (a & 3) || guest_words(c, a, image, n))
         return 1;
-    pthread_mutex_lock(&hw_cursor.lock);
-    memcpy(hw_cursor.image, image, n);
-    hw_cursor.w = w;
-    hw_cursor.h = h;
-    hw_cursor.gen++;
-    pthread_mutex_unlock(&hw_cursor.lock);
+    pthread_mutex_lock(&hc->lock);
+    memcpy(hc->image, image, n);
+    hc->w = w;
+    hc->h = h;
+    hc->gen++;
+    pthread_mutex_unlock(&hc->lock);
     c->gpr[3] = 0;
     return 1;
+}
+/* Where screen n shows its cursor, for the absolute pointer over several screens (screens.h). */
+static int screen_cursor(void *opaque, unsigned n, int *x, int *y, int *w, int *h) {
+    (void)opaque;
+    uint64_t pos = atomic_load(&hw_cursors[n].pos);
+    unsigned mw, mh;
+    if (!pt_radeon_screen_size(radeon, n, &mw, &mh))
+        return 0;
+    *w = (int)mw;
+    *h = (int)mh;
+    *x = (int16_t)pos;
+    *y = (int16_t)(pos >> 16);
+    return pos >> 32 & 1;
 }
 /* Dispatches the guest's private hypercalls: cursor, Optics diagnostics and the Tools agent protocol. */
 static int private_call(CPU *c, uint32_t instruction) {
@@ -798,7 +841,9 @@ static void script_run(void) {
                     fprintf(stderr, "media: %s: %s\n", p, strerror(e));
             }
         } else {
-            if (!strcmp(op, "abs"))
+            if (!strncmp(op, "abs", 3) && op[3] >= '1' && op[3] <= '9') /* abs2: on the second screen */
+                e = (PtInputEvent){.type = PT_INPUT_ABSOLUTE, .x = a, .y = b, .buttons = c, .screen = (unsigned)(op[3] - '1')};
+            else if (!strcmp(op, "abs"))
                 e = (PtInputEvent){.type = PT_INPUT_ABSOLUTE, .x = a, .y = b, .buttons = c};
             else if (!strcmp(op, "rel"))
                 e = (PtInputEvent){.type = PT_INPUT_RELATIVE, .x = (int32_t)a, .y = (int32_t)b, .buttons = c};
@@ -1332,9 +1377,10 @@ static void *ticker(void *p) {
     return 0;
 }
 /* Writes the current Radeon frame as a PPM screenshot (--shots and the input script's shot). */
-static void radeon_shot(void) {
+static void screen_shot(unsigned n) { /* shot-0000.ppm; the other screens' shot-0000-2.ppm, -3 */
+    PtHwCursor *hc = &hw_cursors[n];
     PtRadeonFrame f;
-    if (!pt_radeon_frame_acquire(radeon, &f))
+    if (!pt_radeon_screen_acquire(radeon, n, &f))
         return;
     if (!f.pixels) {
         pt_radeon_frame_release(radeon, &f);
@@ -1342,18 +1388,21 @@ static void radeon_shot(void) {
     } /* a native GPU frame without CPU pixels */
     static uint32_t cursor[64 * 64];
     uint32_t cw, ch;
-    uint64_t pos = atomic_load(&hw_cursor.pos); /* the hardware cursor on top */
+    uint64_t pos = atomic_load(&hc->pos); /* the hardware cursor on top */
     static uint32_t gamma[256];
     int gamma_on; /* and the display's output gamma, as the window shows it */
-    pthread_mutex_lock(&hw_cursor.lock);
-    cw = hw_cursor.w;
-    ch = hw_cursor.h;
-    memcpy(cursor, hw_cursor.image, sizeof cursor);
-    gamma_on = hw_cursor.gamma_on;
-    memcpy(gamma, hw_cursor.gamma, sizeof gamma);
-    pthread_mutex_unlock(&hw_cursor.lock);
+    pthread_mutex_lock(&hc->lock);
+    cw = hc->w;
+    ch = hc->h;
+    memcpy(cursor, hc->image, sizeof cursor);
+    gamma_on = hc->gamma_on;
+    memcpy(gamma, hc->gamma, sizeof gamma);
+    pthread_mutex_unlock(&hc->lock);
     char name[1024];
-    snprintf(name, sizeof name, "%s/shot-%04u.ppm", shot_dir, shot_n++);
+    if (n)
+        snprintf(name, sizeof name, "%s/shot-%04u-%u.ppm", shot_dir, shot_n - 1, n + 1);
+    else
+        snprintf(name, sizeof name, "%s/shot-%04u.ppm", shot_dir, shot_n++);
     FILE *out = fopen(name, "wb");
     if (out) {
         fprintf(out, "P6\n%u %u\n255\n", f.width, f.height);
@@ -1392,7 +1441,7 @@ static void radeon_shot(void) {
             }
         fclose(out);
     }
-    if (getenv("PT_SHOT_RAW")) { /* development: the scanout's bytes as published, with "w h bpp line big_endian" first */
+    if (!n && getenv("PT_SHOT_RAW")) { /* development: the scanout's bytes as published, with "w h bpp line big_endian" first */
         snprintf(name, sizeof name, "%s/shot-%04u.raw", shot_dir, shot_n - 1);
         FILE *raw = fopen(name, "wb");
         if (raw) {
@@ -1402,6 +1451,12 @@ static void radeon_shot(void) {
         }
     }
     pt_radeon_frame_release(radeon, &f);
+}
+static void radeon_shot(void) {
+    unsigned before = shot_n;
+    screen_shot(0);
+    for (unsigned n = 1; n < screens && shot_n != before; n++)
+        screen_shot(n);
 }
 static void shot(void) {
     if (voodoo_enabled && voodoo_shows())
@@ -2965,8 +3020,8 @@ int main(int argc, char **argv) {
             }
         }
         PtStandWindow w = {machine,      &peripherals.input, &stand_stop, &pause_request, &radeon,
-                           agent_socket, &pointer_mailbox,   &agent,      media_change,   &hw_cursor, &user_shot, &watch_event,
-                           cpu_speed};
+                           agent_socket, &pointer_mailbox,   &agent,      media_change,   hw_cursors, &user_shot, &watch_event,
+                           cpu_speed,    &screens};
         int rc = pt_stand_window_main(&w);
         if (rc != PT_EXIT_RESTART)
             return rc;
@@ -3027,6 +3082,25 @@ static const char ndrv_attach[] =
         ": ptd ptn \" screen\" find-package if >r encode-bytes \" driver,AAPL,MacOS,PowerPC\" r> encode-property "
         "else 2drop then ; "
         "ptd ";
+/* Several screens (PT_SCREENS), in place of ndrv_attach: the card's node as Apple's dual-head cards have it - not a
+ * "display" itself, with one child of that type per screen, which IONDRVSupport makes a frame buffer each (its
+ * IONDRVFramebuffer::start). The driver goes to every child, with its number in "ptolemy,head" (guest/ndrv/display.c);
+ * the first is the boot display. ptn runs first: its word is not found from inside a node. The card's node keeps its open
+ * method and geometry: BootX opens it through the "screen" alias. */
+static void ndrv_heads(char *out, size_t size, unsigned heads) {
+    size_t at = (size_t)snprintf(out, size, "%.*sptn \" screen\" find-device \" ATY,PtolemyParent\" device-type "
+                                            "1 encode-int \" #address-cells\" property 0 encode-int \" #size-cells\" property ",
+                                 (int)(strstr(ndrv_attach, ": ptd ") - ndrv_attach), ndrv_attach);
+    for (unsigned n = 0; n < heads && at < size; n++)
+        at += (size_t)snprintf(out + at, size - at, "new-device \" ATY,Ptolemy_%c\" device-name \" display\" device-type "
+                                                    "%u encode-int \" reg\" property %u encode-int \" ptolemy,head\" property "
+                                                    "2dup encode-bytes \" driver,AAPL,MacOS,PowerPC\" property %sfinish-device ",
+                               'A' + (int)n, n, n, n ? "" : "0 0 encode-bytes \" AAPL,boot-display\" property ");
+    if (at < size)
+        at += (size_t)snprintf(out + at, size - at, "device-end 2drop ");
+    if (at >= size)
+        fatal("display nodes");
+}
 /* Mac OS 9 (with ndrv_attach): Apple's ".AGP" ndrv (System file) binds to a node named uni-north-agp - the AGP host
  * bridge, device 11, which this Open Firmware folds into the bus node - and its init looks up a node with "AGP_Target"
  * (the bridge) and one with "AGP_Master", sizing the aperture by the master's "AGP_Address_Block". Without them AGPLib
@@ -3099,6 +3173,9 @@ static int machine(void) {
     const char *ndrv_kind = getenv("PT_DISPLAY_NDRV");
     int classic_display = RADEON_ON_BUS && ndrv_kind && !strcmp(ndrv_kind, "classic");
     classic_watch = vsa_enabled || classic_display;
+    const char *several = getenv("PT_SCREENS");
+    screens = several && RADEON_ON_BUS && !classic_display && !cpu970 ? (unsigned)atoi(several) : 1;
+    screens = screens < 1 ? 1 : screens > PT_SCREENS_MAX ? PT_SCREENS_MAX : screens;
     if (RADEON_ON_BUS) { /* with the Voodoo5 alone the Radeon is not in the machine */
         /* First the display NDRV (fw_cfg PT_FW_BLOB) into the screen node: the guest's display driver then has a
          * hardware cursor (guest/ndrv). */
@@ -3146,12 +3223,14 @@ static int machine(void) {
         static const char try_cd[] = "\" cd:,\\\\:tbxi\" pt-try \" cd:,\\ppc\\bootinfo.txt\" pt-try \" cd:,%BOOT\" pt-try ";
         const char *system_name = getenv("PT_GUEST_SYSTEM");
         int bare = system_name && !strcmp(system_name, "PtolemyBIOS") && !cpu970 && !classic_display;
-        char command[3072];
-        _Static_assert(sizeof ndrv_attach + sizeof usb_clock + sizeof bare_of + sizeof g4_root + sizeof try_hd + sizeof try_cd +
+        char command[3072], heads[1400];
+        if (screens > 1)
+            ndrv_heads(heads, sizeof heads, screens);
+        _Static_assert(sizeof heads + sizeof usb_clock + sizeof bare_of + sizeof g4_root + sizeof try_hd + sizeof try_cd +
                                sizeof ": pt-start pt-nosys ; pt-start" <=
                            sizeof command,
                        "boot-command exceeds buffer");
-        snprintf(command, sizeof command, "%s%s%s%s%s%s%s%s", ndrv_attach, devices_enabled && !cpu970 ? usb_clock : "",
+        snprintf(command, sizeof command, "%s%s%s%s%s%s%s%s", screens > 1 ? heads : ndrv_attach, devices_enabled && !cpu970 ? usb_clock : "",
                  bare ? bare_of : "", cpu970 ? "" : g4_root, bare ? ": pt-start " : "boot", !bare ? "" : boot_cd && cd_path ? try_cd : try_hd,
                  !bare ? "" : boot_cd && cd_path ? try_hd : cd_path ? try_cd : "", bare ? "pt-nosys ; pt-start" : "");
         int e = pt_nvram_set_of(&nvram, "boot-command", command);
@@ -3269,6 +3348,19 @@ static int machine(void) {
                             /* The CP on its own thread; diagnostic switch OPTICS_CP_THREAD=0 runs it on this thread */
                             .cp_thread =
                                     !cpu970 && (!getenv("OPTICS_CP_THREAD") || atoi(getenv("OPTICS_CP_THREAD")) != 0)};
+        /* PT_SCREEN_MODES=WxH,WxH: the other screens' modes (the last one given for the rest; the first screen's) */
+        const char *more = getenv("PT_SCREEN_MODES");
+        unsigned w = boot_w, h = boot_h;
+        r.screens = screens;
+        for (unsigned n = 1; n < screens; n++) {
+            unsigned x, y;
+            if (more && sscanf(more, "%ux%u", &x, &y) == 2)
+                w = x / 8 * 8, h = y;
+            if (more && (more = strchr(more, ',')))
+                more++;
+            r.screen[n].width = w;
+            r.screen[n].height = h;
+        }
         int e = pt_radeon_create(&radeon, &r);
         if (e) {
             errno = e;
@@ -3287,6 +3379,9 @@ static int machine(void) {
             fatal("device initialization");
         }
         peripherals.hid[PT_HID_TABLET].as_mouse = pointer_as_mouse;
+        pt_screens_init(&peripherals.screens, radeon ? screens : 1);
+        peripherals.screens.cursor = screen_cursor;
+        peripherals.hid[PT_HID_TABLET].wide = peripherals.screens.count > 1 && !pointer_as_mouse;
         peripherals.classic_low = classic_low;
         peripherals.classic_opaque = c;
         peripherals.classic_cursor = classic_cursor;
@@ -3511,8 +3606,8 @@ static int machine(void) {
             close(fd);
         fprintf(stderr, bad ? "stop: the RAM dump to %s failed\n" : "stop: RAM is in %s\n", stop_dump);
     }
-    if (hw_cursor.gamma_gen)
-        fprintf(stderr, "display: %u gamma ramps, %u not the identity\n", hw_cursor.gamma_gen, gamma_curves);
+    if (hw_cursors[0].gamma_gen)
+        fprintf(stderr, "display: %u gamma ramps, %u not the identity\n", hw_cursors[0].gamma_gen, gamma_curves);
     if (radeon && radeon_enabled) {
         unsigned shown = 0;
         fprintf(stderr, "radeon: BAR0 %08x BAR2 %08x; registers read/written (offset r/w):", bars[2].base, bars[3].base);

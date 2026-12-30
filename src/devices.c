@@ -551,17 +551,21 @@ void pt_devices_service(PtDevices *d, uint64_t now) {
         if (event.type == PT_INPUT_KEY)
             pt_hid_key(&d->hid[0], event.usage, event.pressed);
         else if (event.type == PT_INPUT_RELATIVE || event.type == PT_INPUT_ABSOLUTE) {
-            if (!nd_classic_take(d, &event, now))
+            if (d->screens.count > 1 && event.type == PT_INPUT_ABSOLUTE)
+                pt_screens_take(&d->screens, &d->hid[2], &event, now);
+            else if (!nd_classic_take(d, &event, now))
                 pt_hid_pointer(&d->hid[event.type == PT_INPUT_RELATIVE ? 1 : 2], event.buttons, event.x, event.y, 0);
             pt_hid_scroll(&d->hid[1], event.wheel, event.pan); /* the Mighty Mouse scrolls, also for the tablet */
         }
         else if (event.type == PT_INPUT_RELEASE) {
             nd_classic_reset(d);
+            pt_screens_release(&d->screens);
             for (unsigned k = 0; k < 3; k++)
                 pt_hid_release(&d->hid[k]);
         }
     }
     nd_classic_pointer(d, now);
+    uint64_t screens_at = d->screens.count > 1 ? pt_screens_service(&d->screens, &d->hid[2], now) : UINT64_MAX;
     pt_pmu_service(&d->pmu, now);
     int retry = pt_ata_service(&d->ata[0]) | pt_ata_service(&d->ata[1]) | pt_usb_msc_service(&d->storage);
     /* Control descriptors (NOP, STORE/LOAD QUAD, STOP, waits) run on every active channel, not only inside an ATA transfer
@@ -607,6 +611,8 @@ void pt_devices_service(PtDevices *d, uint64_t now) {
     d->service_at = retry ? now + 100000 : input_at;
     if (d->classic_on && d->service_at > now + 4000000)
         d->service_at = now + 4000000; /* the next step of the classic pointer */
+    if (screens_at < d->service_at)
+        d->service_at = screens_at > now ? screens_at : now + 1000000;
     d->service_requested = 0;
 }
 uint64_t pt_devices_deadline(PtDevices *d) {

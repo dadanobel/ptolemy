@@ -10,6 +10,10 @@
  * Vertical blanking: at open it creates the VSL 'vbl ' service and installs an interrupt handler on the device's
  * interrupt (driver-ist) that acknowledges CRTC_VBLANK and runs the service - IOFramebuffer's VBL clients (Panther's
  * display fades) wait on it; without the service their registration fails.
+ * Several screens (PT_SCREENS): the card's node then has one child node of type "display" per screen, as Apple's dual-head
+ * cards have, each with this driver and its number in "ptolemy,head". Every instance passes its number with each hypercall
+ * (op | head << 8), asks the engine for its geometry (op 7) and finds the card's properties on the parent node; the
+ * instances share the card's interrupt through the members of its set, each acknowledging its own vertical blank.
  * Kernel code: clang, powerpc SVR4, no globals or literals. r2 (the PEF TOC) is the data section, given to C as d.
  *
  * -DCLASSIC builds the same driver for Mac OS 9 (mkpef.py: src/display_ndrv_classic.inc), whose Device Manager and
@@ -62,8 +66,10 @@ struct Data {
     u32 hw[25]; /* 220 HardwareCursorDescriptor: 64x64, 32 bits, inverting pixel 0x00ffffff */
 #ifdef CLASSIC
     u32 complete, instime, primetime; /* 320 imports: IOCommandIsComplete, InsXTime, PrimeTime */
+#else
+    u32 up, del; /* 320 imports: RegistryCStrEntryToName (the parent node), RegistryPropertyDelete */
 #endif
-    u32 entry[4]; /* 320 RegEntryID of the display node */
+    u32 entry[4]; /* 328 RegEntryID of the display node */
     u32 geo[5]; /* 336 the five properties */
     u32 info[11]; /* 356 HardwareCursorInfo */
     u32 image[64 * 64]; /* 400 cursor pixels, filled by IOFramebuffer */
@@ -94,6 +100,12 @@ struct Data {
     u32 enc[256]; /* colour encodings for VSLPrepareCursorForHardwareCursor: 0x80000000 | entry */
     u8 cmap[8 + 256 * 8]; /* the ColorTable it fills: the colour of each encoding */
     u32 rm[4]; /* ATI's Resource Manager: Control 80h's routine and refcon, Control 84h's routine and index */
+#else
+    u32 heads; /* nonzero: this is one of several screens */
+    u32 head; /* its number, from 0 */
+    u32 parent[4]; /* RegEntryID of the card's node */
+    char node[36]; /* a node name (RegistryCStrEntryToName) */
+    u32 member; /* the member of the card's interrupt set this instance took, from 1; 0 none */
 #endif
 };
 #ifdef CLASSIC
@@ -103,9 +115,8 @@ _Static_assert(__builtin_offsetof(struct Data, complete) == 320 && __builtin_off
 #else
 _Static_assert(__builtin_offsetof(struct Data, prepare) == 136 && __builtin_offsetof(struct Data, get) == 148 &&
                        __builtin_offsetof(struct Data, name) == 160 && __builtin_offsetof(struct Data, hw) == 220 &&
-                       __builtin_offsetof(struct Data, entry) == 320 && __builtin_offsetof(struct Data, image) == 400 &&
-                       __builtin_offsetof(struct Data, gamma) == 17820 &&
-                       sizeof(struct Data) == 17820 + 1024 + 780 + 4 + 64 + 320 + 20 + 40 + 4,
+                       __builtin_offsetof(struct Data, up) == 320 && __builtin_offsetof(struct Data, entry) == 328 &&
+                       sizeof(struct Data) == 20076 + 8 + 8 + 16 + 36 + 4,
                "mkpef.py layout");
 #endif
 
@@ -144,6 +155,12 @@ static u32 host(u32 op, u32 a, u32 b, u32 c) {
     return r3;
 }
 
+#ifdef CLASSIC
+#define HEAD(d) 0
+#else
+#define HEAD(d) ((d)->head << 8)
+#endif
+
 /* Mac OS records are 2-byte packed (mac68k): byte access. */
 static u32 get(const u8 *p) {
     return (u32)p[0] << 24 | (u32)p[1] << 16 | (u32)p[2] << 8 | p[3];
@@ -165,11 +182,45 @@ static u32 get16(const u8 *p) {
     return (u32)p[0] << 8 | p[1];
 }
 
+/* Several bytes of a property name, written at run time (no literals). */
+static void name_of(char *p, u32 w0, u32 w1, u32 w2, u32 w3, u32 w4) {
+    put((u8 *)p, w0);
+    put((u8 *)p + 4, w1);
+    put((u8 *)p + 8, w2);
+    put((u8 *)p + 12, w3);
+    put((u8 *)p + 16, w4);
+}
+/* A property (its name in d->prop) of the card's node: this node, or its parent when there are several screens. */
+static u32 card_get(struct Data *d, void *to, u32 *size) {
+#ifdef CLASSIC
+    return call_tv(d->get, (u32)d->entry, (u32)d->prop, (u32)to, (u32)size, 0, 0);
+#else
+    return call_tv(d->get, (u32)(d->heads ? d->parent : d->entry), (u32)d->prop, (u32)to, (u32)size, 0, 0);
+#endif
+}
+
 /* kInitializeCommand: keeps the display node's RegEntryID and reads the firmware's geometry (address, linebytes,
  * width, height, depth). */
 static int init(struct Data *d, const u8 *info) {
     for (int i = 0; i < 4; i++)
         d->entry[i] = get(info + 2 + 4 * i); /* DriverInitInfo: refNum, RegEntryID */
+#ifndef CLASSIC
+    u32 four = 4, done = 0;
+    name_of(d->prop, 0x70746f6c, 0x656d792c, 0x68656164, 0, 0); /* "ptolemy,head" */
+    if (!call_tv(d->get, (u32)d->entry, (u32)d->prop, (u32)&d->head, (u32)&four, 0, 0)) {
+        int err = call_tv(d->up, (u32)d->entry, (u32)d->parent, (u32)d->node, (u32)&done, 0, 0);
+        if (err)
+            return err;
+        d->heads = 1;
+        /* BootX marks the card's node as the boot display. The window server looks for the mark on a frame buffer and the
+         * nodes above it (CoreGraphics' CGXMappedDisplayStart, disassembly), so every screen had it and the last one got
+         * the menu bar. It stays on the first screen's own node (firmware.c, ndrv_heads). */
+        name_of(d->prop, 0x4141504c, 0x2c626f6f, 0x742d6469, 0x73706c61, 0x79000000); /* "AAPL,boot-display" */
+        call_tv(d->del, (u32)d->parent, (u32)d->prop, 0, 0, 0, 0);
+        return host(7 | HEAD(d), (u32)d->geo, 0, 5) ? BAD_ARGUMENT : 0; /* address, linebytes, width, height, depth */
+    }
+    d->head = 0;
+#endif
     for (int i = 0; i < 5; i++) {
         u32 size = 4;
         int err = call_tv(d->get, (u32)d->entry, (u32)d->name[i], (u32)&d->geo[i], (u32)&size, 0, 0);
@@ -276,25 +327,18 @@ static u32 cur_depth(const struct Data *d) {
  * looks it up among the device's mappings, else uses it as physical). IONDRVSupport publishes AAPL,address, the
  * logical address of each assigned-addresses range: the physical address is translated through them, or kept when
  * they are missing. */
-static void name_of(char *p, u32 w0, u32 w1, u32 w2, u32 w3, u32 w4) {
-    put((u8 *)p, w0);
-    put((u8 *)p + 4, w1);
-    put((u8 *)p + 8, w2);
-    put((u8 *)p + 12, w3);
-    put((u8 *)p + 16, w4);
-}
 /* Logical address of the frame buffer: the AAPL,address property or the memory BAR in assigned-addresses. */
 static u32 logical(struct Data *d, u32 phys) {
     u32 i, size, n;
     if (!d->nmap) {
         name_of(d->prop, 0x4141504c, 0x2c616464, 0x72657373, 0, 0); /* "AAPL,address" */
         size = sizeof d->logical;
-        if (call_tv(d->get, (u32)d->entry, (u32)d->prop, (u32)d->logical, (u32)&size, 0, 0))
+        if (card_get(d, d->logical, &size))
             return phys;
         n = size / 4;
         name_of(d->prop, 0x61737369, 0x676e6564, 0x2d616464, 0x72657373, 0x65730000); /* "assigned-addresses" */
         size = sizeof d->assigned;
-        if (call_tv(d->get, (u32)d->entry, (u32)d->prop, (u32)d->assigned, (u32)&size, 0, 0))
+        if (card_get(d, d->assigned, &size))
             return phys;
         if (size / 20 < n)
             n = size / 20;
@@ -350,7 +394,7 @@ static int set_gamma(struct Data *d, const u8 *g) {
     put16(d->gtab + 6, 3);
     put16(d->gtab + 8, 256);
     put16(d->gtab + 10, 8);
-    return host(5, (u32)d->gamma, 0, 256) ? BAD_ARGUMENT : 0;
+    return host(5 | HEAD(d), (u32)d->gamma, 0, 256) ? BAD_ARGUMENT : 0;
 }
 
 /* Asks the engine for a mode and depth; on success it is the current one, with the framebuffer address the engine
@@ -368,7 +412,7 @@ static int set_mode(struct Data *d, u32 mode, u32 depth_mode) {
         if ((d->assigned[5 * i] & 0xff) == 0x10 && d->logical[i] == d->assigned[5 * i + 2])
             one = 0x100;
 #endif
-    u32 base = host(3, w, h, b | one); /* the engine picks the aperture: 8 and 16 bits are not in the 32-bit swap one */
+    u32 base = host(3 | HEAD(d), w, h, b | one); /* the engine picks the aperture: 8 and 16 bits are not in the 32-bit swap one */
     if (!base)
         return BAD_ARGUMENT;
     d->mode = mode;
@@ -401,7 +445,7 @@ static int control(struct Data *d, u32 code, u8 *p) {
             if (k < 256)
                 d->pal[k] = (u32)t[2] << 16 | (u32)t[4] << 8 | t[6];
         }
-        return host(4, (u32)d->pal, 0, 256) ? BAD_ARGUMENT : 0;
+        return host(4 | HEAD(d), (u32)d->pal, 0, 256) ? BAD_ARGUMENT : 0;
     case 4:
         return set_gamma(d, (const u8 *)get(p)); /* cscSetGamma: VDGammaRecord */
     case 22: /* cscSetHardwareCursor: IOFramebuffer converts the image */
@@ -409,13 +453,13 @@ static int control(struct Data *d, u32 code, u8 *p) {
         d->info[3] = 0;
         d->info[4] = (u32)d->image;
         if (!(u8)call_tv(d->prepare, get(p), (u32)d->hw, (u32)d->info, 0, 0, 0)) {
-            host(1, 0, 0, 0);
+            host(1 | HEAD(d), 0, 0, 0);
             return UNSUPPORTED;
         }
-        host(1, (u32)d->image, d->info[2], d->info[1]);
+        host(1 | HEAD(d), (u32)d->image, d->info[2], d->info[1]);
         return 0;
     case 23: /* cscDrawHardwareCursor: top-left x, y, visible */
-        host(2, get(p), get(p + 4), get(p + 8));
+        host(2 | HEAD(d), get(p), get(p + 4), get(p + 8));
         return 0;
     }
     return UNSUPPORTED;
@@ -508,49 +552,74 @@ static void wr(u32 a, u32 v) {
 enum {
     GEN_INT_CNTL = 0x40,
     GEN_INT_STATUS = 0x44,
-    CRTC_VBLANK = 1
+    CRTC_VBLANK = 1,
+    CRTC2_VBLANK = 1 << 9,
+    MEMBERS = 3 /* of the card's interrupt set (kIONDRVISTPropertyMemberCount) */
 };
+/* This screen's vertical blank in GEN_INT_*. The third screen's bit is Ptolemy's own (frontend.c). */
+static u32 vblank_bit(const struct Data *d) {
+    return !d->head ? CRTC_VBLANK : d->head == 1 ? CRTC2_VBLANK : 1u << 28;
+}
 /* The interrupt handler (isr_entry): a pending CRTC_VBLANK is acknowledged and the VBL service run. Returns
- * kIsrIsComplete. */
+ * kIsrIsComplete, or with several screens kIsrIsNotComplete, on which IONDRVSupport runs the set's next member. */
 u32 isr(u32 set, u32 member, u32 refcon, u32 count, struct Data *d) {
     (void)set;
     (void)member;
     (void)refcon;
     (void)count;
-    if (d->mmio && rd(d->mmio + GEN_INT_STATUS) & CRTC_VBLANK) {
-        wr(d->mmio + GEN_INT_STATUS, CRTC_VBLANK);
+    u32 bit = vblank_bit(d);
+    if (d->mmio && rd(d->mmio + GEN_INT_STATUS) & bit) {
+        wr(d->mmio + GEN_INT_STATUS, bit);
         if (d->vbl)
             call_tv(d->vdo, d->vbl, 0, 0, 0, 0, 0);
     }
+    if (d->heads && d->member < MEMBERS)
+        return (u32)-1;
     return 0;
 }
 /* At open: the VBL service, the handler on the first member of driver-ist (the device's interrupt 0), its default
  * enabler (IONDRVSupport's: registers with the PCI device and enables), then CRTC_VBLANK in GEN_INT_CNTL. Any step that
  * fails leaves the display without VBL, as before. */
 static void vbl_open(struct Data *d) {
-    u32 i, size = sizeof d->ist, refcon, handler, enabler, disabler;
-    if (d->vbl)
+    u32 i, size = sizeof d->ist, refcon = 0, handler, enabler = 0, disabler, bit = vblank_bit(d), *own = d->ist;
+    if (d->vbl) { /* opened again: close turned its interrupt off */
+        if (d->mmio && d->heads)
+            wr(d->mmio + GEN_INT_CNTL, rd(d->mmio + GEN_INT_CNTL) | bit);
         return;
+    }
     logical(d, 0); /* reads AAPL,address and assigned-addresses */
     for (i = 0; i < d->nmap && !d->mmio; i++)
         if ((d->assigned[5 * i] & 0xff) == 0x18 && d->logical[i] != d->assigned[5 * i + 2])
             d->mmio = d->logical[i]; /* BAR 2, the register aperture, where the kernel mapped it: IONDRVSupport 1.1
                                       * (Mac OS X 10.0, 10.1) publishes the unmapped physical address - no VBL there */
     name_of(d->prop, 0x64726976, 0x65722d69, 0x73740000, 0, 0); /* "driver-ist" */
-    if (!d->mmio || call_tv(d->get, (u32)d->entry, (u32)d->prop, (u32)d->ist, (u32)&size, 0, 0) || size < 8)
+    if (!d->mmio || card_get(d, d->ist, &size) || size < 8)
         return;
     if (call_tv(d->getint, d->ist[0], d->ist[1], (u32)&refcon, (u32)&handler, (u32)&enabler, (u32)&disabler) || !enabler)
         return;
+    d->member = 1;
+    if (d->heads) /* the first free member: a taken one has its driver's data section as refCon */
+        for (i = 0; i < size / 8 && i < MEMBERS; i++) {
+            u32 taken = 0, e, x;
+            own = d->ist + 2 * i;
+            d->member = i + 1;
+            if (call_tv(d->getint, own[0], own[1], (u32)&taken, (u32)&handler, (u32)&e, (u32)&x))
+                return;
+            if (!taken)
+                break;
+            if (i + 1 == MEMBERS)
+                return;
+        }
     d->isr[0] = d->tv[0] + (u32)isr_entry;
     d->isr[1] = (u32)d;
     if (call_tv(d->vnew, (u32)d->entry, 0x76626c20 /* 'vbl ' */, (u32)&d->vbl, 0, 0, 0)) {
         d->vbl = 0;
         return;
     }
-    if (call_tv(d->instint, d->ist[0], d->ist[1], (u32)d, (u32)d->isr, 0, 0))
+    if (call_tv(d->instint, own[0], own[1], (u32)d, (u32)d->isr, 0, 0))
         return;
-    wr(d->mmio + GEN_INT_STATUS, CRTC_VBLANK);
-    wr(d->mmio + GEN_INT_CNTL, rd(d->mmio + GEN_INT_CNTL) | CRTC_VBLANK);
+    wr(d->mmio + GEN_INT_STATUS, bit);
+    wr(d->mmio + GEN_INT_CNTL, rd(d->mmio + GEN_INT_CNTL) | bit);
     call_tv(enabler, d->ist[0], d->ist[1], (u32)d, 0, 0, 0);
 }
 #endif
@@ -614,7 +683,7 @@ void tick(u32 task, struct Data *d) {
  * 'eada', as Apple's frame buffer driver sets it before InsXTime. */
 static int open9(struct Data *d) {
     if (!d->opened) {
-        d->host = host(6, 0, 0, 0); /* an engine without the call answers 1, which is no size (mode_size) */
+        d->host = host(6 | HEAD(d), 0, 0, 0); /* an engine without the call answers 1, which is no size (mode_size) */
         u32 other = set_mode(d, BOOT_MODE, DEPTH8) ? 0 : d->base;
         set_mode(d, BOOT_MODE, DEPTH32);
         d->delta = other ? other - d->base : 0;
@@ -672,7 +741,7 @@ static int set_cursor(struct Data *d, u32 ref) {
     d->info[4] = (u32)d->image;
     d->cursor_set = 0;
     if (!(u8)call_tv(d->prepare, ref, (u32)d->hw, (u32)d->info, 0, 0, 0) || d->info[1] > 64 || d->info[2] > 64) {
-        host(1, 0, 0, 0);
+        host(1 | HEAD(d), 0, 0, 0);
         return CONTROL_ERR; /* the system draws this cursor itself */
     }
     n = d->info[1] * d->info[2];
@@ -683,7 +752,7 @@ static int set_cursor(struct Data *d, u32 ref) {
             d->image[i] = 0xff000000 | (u32)c[2] << 16 | (u32)c[4] << 8 | c[6];
         }
     }
-    host(1, (u32)d->image, d->info[2], d->info[1]);
+    host(1 | HEAD(d), (u32)d->image, d->info[2], d->info[1]);
     d->cursor_set = 1;
     return 0;
 }
@@ -923,12 +992,12 @@ int ndrv_io(u32 space, u32 id, u8 *contents, u32 code, u32 kind, struct Data *d)
     (void)kind;
     switch (code) {
     case 0:
-        d->host = host(6, 0, 0, 0); /* HOST_MODE's size; an engine without the call answers 1, no size (mode_size) */
+        d->host = host(6 | HEAD(d), 0, 0, 0); /* HOST_MODE's size; an engine without the call answers 1, no size (mode_size) */
         vbl_open(d);
         return 0; /* open */
     case 1:
         if (d->mmio)
-            wr(d->mmio + GEN_INT_CNTL, rd(d->mmio + GEN_INT_CNTL) & ~CRTC_VBLANK);
+            wr(d->mmio + GEN_INT_CNTL, rd(d->mmio + GEN_INT_CNTL) & ~vblank_bit(d));
         return 0; /* close: the service stays, its interrupt off */
     case 8:
     case 10:

@@ -12,6 +12,8 @@ cp tools/build-product.sh "$p/tools/"
 ln -sfn "$PWD/product" "$p/product"
 ln -sfn "$PWD/assets" "$p/assets"
 ln -sfn "$PWD/guest" "$p/guest"   # guest/agent/about.h: About Ptolemy
+ln -sfn "$PWD/src" "$p/src"; ln -sfn "$PWD/include" "$p/include"   # the network helper (Bridged networking)
+ln -sf "$PWD/tools/network-helper.m" "$p/tools/network-helper.m"
 PT_PRODUCT_ENGINE= PT_PRODUCT_ROM= PT_PRODUCT_TOOLS= sh "$p/tools/build-product.sh" --test
 CF='-std=c11 -D_DARWIN_C_SOURCE -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined'
 clang $CF -Iinclude tests/r1-input.c -framework CoreFoundation -o build/r1/test-input
