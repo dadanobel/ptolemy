@@ -104,8 +104,9 @@ enum {
     SC_TOP_LEFT = 0x16ec,
     SC_BOTTOM_RIGHT = 0x16f0,
     WAIT_UNTIL = 0x1720,
+    D1GRPH_PRIMARY_SURFACE_ADDRESS = 0x6110, /* X1600 */
     REG_BYTES = 0x10000,
-    FRAME_SLOTS = 3,
+    FRAME_SLOTS = 4, /* one held by the UI, its predecessor still in a command buffer, the newest, one to fill */
     RING_BUDGET = 4096,
     PIO_WORDS = 256, /* the command queue in the PIO modes: a power of two, at most 512 (CP_CSQ_CNTL's count) */
     IB_DEPTH = 4,
@@ -206,7 +207,8 @@ struct PtRadeon {
     DeferredCompletion defer[DEFER_MAX];
     unsigned defer_head, defer_count;
     int held; /* the CP holds a completion packet (BUSY): counted once per packet as a fence wait */
-    uint64_t guest_ns, frame_seq, epoch, published_ns, vblank_ns, vram_writes, published_writes;
+    uint64_t guest_ns, frame_seq, epoch, poll_ns, copied_vblank_ns, vblank_ns, vram_writes, published_writes;
+    uint64_t drain_draws; /* draws counted when the CP last tried a frame at a drained ring */
     uint32_t int_status, crtc_status;
     int irq_level;
     pthread_mutex_t frame_lock;
@@ -728,8 +730,21 @@ static uint8_t *ram_at(PtRadeon *d, uint64_t pa, size_t n) {
 }
 /* Translates a GPU address to guest memory: inside the frame-buffer window it is VRAM, inside the AGP window it
  * goes through the GART table to guest RAM. */
-static int translate(PtRadeon *d, uint64_t gpu, Span *s) {
+static int translate(PtRadeon *d, uint64_t gpu, int write, Span *s) {
     uint64_t base, len;
+    if (d->config.pcie_page) {
+        uint64_t offset;
+        int mapped = d->config.pcie_page(d->config.map_opaque, d->vram, d->vram_bytes, gpu, write, &offset);
+        if (mapped) {
+            if (mapped < 0 || (offset & 4095))
+                return 0;
+            uint8_t *page = ram_at(d, offset, 4096);
+            if (!page)
+                return 0;
+            *s = (Span){page + (gpu & 4095), 4096 - (gpu & 4095), 1};
+            return 1;
+        }
+    }
     if (window(d->reg[MC_FB_LOCATION / 4], &base, &len) && gpu >= base && gpu - base < len) {
         uint64_t off = gpu - base;
         if (off >= d->vram_bytes)
@@ -784,7 +799,7 @@ static int gpu_copy(PtRadeon *d, uint64_t gpu, void *buf, size_t n, int write) {
     if (write)
         for (size_t done = 0; done < n;) {
             Span span;
-            if (!translate(d, gpu + done, &span) || !span.n) {
+            if (!translate(d, gpu + done, 1, &span) || !span.n) {
                 d->stats.translate_faults++;
                 d->stats.last_fault_address = (uint32_t)(gpu + done);
                 return 0;
@@ -795,7 +810,7 @@ static int gpu_copy(PtRadeon *d, uint64_t gpu, void *buf, size_t n, int write) {
     uint8_t *b = buf;
     while (n) {
         Span s;
-        if (!translate(d, gpu, &s)) {
+        if (!translate(d, gpu, write, &s)) {
             d->stats.translate_faults++;
             d->stats.last_fault_address = (uint32_t)gpu;
             return 0;
@@ -838,13 +853,32 @@ static void writeback(PtRadeon *d, uint32_t gpu, uint32_t value) {
     if (!gpu_copy(d, gpu, b, 4, 1))
         return;
     d->stats.writebacks++;
-    if (wb_hook && translate(d, gpu, &s))
+    if (wb_hook && translate(d, gpu, 1, &s))
         wb_hook(wb_opaque, s.ram ? (uint64_t)(s.p - d->config.ram.bytes) : UINT64_MAX, value);
 }
 
 /* Reads GPU memory (VRAM, PCI GART or AGP) with GPU results exported first. 0: an address is not mapped. */
 int optics_frontend_gpu_read(PtRadeon *d, uint64_t gpu, void *buf, size_t n) {
     return gpu_copy(d, gpu, buf, n, 0);
+}
+/* Compare in place. Resolve every page afresh: the guest may replace a
+ * mapping or change one byte between draws without notifying the card.
+ * VRAM, mixed or unmapped ranges require the regular synchronized read. */
+int optics_frontend_ram_matches(PtRadeon *d, uint64_t gpu, const uint8_t *bytes, size_t n) {
+    if (!bytes || !n || n > UINT64_MAX - gpu)
+        return 0;
+    while (n) {
+        Span s;
+        if (!translate(d, gpu, 0, &s) || !s.ram || !s.n)
+            return 0;
+        size_t k = s.n < n ? s.n : n;
+        if (memcmp(s.p, bytes, k))
+            return 0;
+        gpu += k;
+        bytes += k;
+        n -= k;
+    }
+    return 1;
 }
 /* Writes GPU memory; nothing is written unless every page of it is mapped. 0: not written. */
 int optics_frontend_gpu_write(PtRadeon *d, uint64_t gpu, const void *buf, size_t n) {
@@ -1454,7 +1488,9 @@ static void blit(PtRadeon *d, int cp_rectangle) {
             for (uint32_t j = 0; j < w; j++) { /* brush colour is a register value; VRAM pixels are big-endian */
                 /* A Radeon 9000's fills land little-endian, as its 3D results do: Tiger's RV250 driver clears its colour
                  * targets with them and reads them back through a swapped region (u399: gl-features' clear colour). */
-                if (exact_2d() || d->r200)
+                /* The Intel X1600 also stores brush pixels in little-endian
+                 * order, independent of the diagnostic contract setting. */
+                if (exact_2d() || d->r200 || rd32le(d->pci) == 0x71c51002)
                     for (unsigned byte = 0; byte < bpp; byte++)
                         tmp[bpp * j + byte] = (uint8_t)(color >> (8 * byte));
                 else if (bpp == 4) {
@@ -1585,6 +1621,41 @@ static void cp_writeback_rptr(PtRadeon *d) {
         writeback(d, d->reg[CP_RB_RPTR_ADDR / 4] & ~3u, v);
     }
 }
+/* development: OPTICS_FRAME_TRACE=<file>. A line per published frame ("F host-µs guest-µs number native") and per event
+ * of a frame's life: V vertical blank latched, A the guest acknowledged it, K ring kicked, E ring drained (draws so far),
+ * S scanout snapshot started. */
+static FILE *frame_trace(void) {
+    static FILE *trace;
+    static int checked;
+    if (!checked) {
+        checked = 1;
+        const char *path = getenv("OPTICS_FRAME_TRACE");
+        if (path)
+            trace = fopen(path, "w");
+    }
+    return trace;
+}
+static void frame_event(PtRadeon *d, char what, uint64_t value) {
+    FILE *f = frame_trace();
+    if (f)
+        fprintf(f, "%c %llu %llu %llu\n", what, (unsigned long long)(mono_ns() / 1000),
+                (unsigned long long)(d->guest_ns / 1000), (unsigned long long)value);
+}
+static int publish_scanout(PtRadeon *d, int force);
+/* OPTICS_DRAIN_PUBLISH=0: publish native frames only at the display polls, as before (for comparison). */
+static int drain_publish(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("OPTICS_DRAIN_PUBLISH");
+        on = !(e && !strcmp(e, "0"));
+    }
+    return on;
+}
+/* For the machine around the card (the Intel experiment's display controller): its own events in the same trace. */
+void optics_frontend_trace_event(PtRadeon *d, char what, uint64_t value) {
+    if (d && frame_trace())
+        frame_event(d, what, value);
+}
 static void cp_run(PtRadeon *d, int kicked);
 /* New words for the command processor (a WPTR write, a word in the PIO queue): runs it, or wakes its thread. */
 static void cp_kick(PtRadeon *d) {
@@ -1592,6 +1663,7 @@ static void cp_kick(PtRadeon *d) {
         cp_run(d, 1);
         return;
     }
+    frame_event(d, 'K', d->cp_sleeping);
     d->cp_kicked = 1; /* a running CP sees cp_kicked before it sleeps */
     if (d->cp_sleeping)
         pt_event_signal(&d->cp_event);
@@ -1868,6 +1940,13 @@ static void reg_write(PtRadeon *d, uint32_t a, uint32_t v, int from_cp) {
                 view_sync(d, nlo, (uint64_t)nhi - nlo + 1);
         }
     }
+    uint64_t shown;
+    if (a == D1GRPH_PRIMARY_SURFACE_ADDRESS && from_cp && rd32le(d->pci) == 0x71c51002 &&
+        optics_frontend_vram_offset(d, v, &shown))
+        /* X1600: a full-screen game's page flip, in the command stream after the picture's draws. MMIO writes reach
+         * CRTC_OFFSET through the machine's display controller, which does not see this one: BioShock's window then
+         * showed one of its two buffers all the time, also while the game cleared and redrew it. */
+        reg_write(d, CRTC_OFFSET, (uint32_t)shown, from_cp);
     if (a == CRTC_OFFSET && d->reg[a / 4] != v) /* frontend.h: how the guest ends its frames */
         d->stats.flips++;
     else if ((a == 0x4e28 || a == 0x1c40) && d->reg[a / 4] != v) /* RB3D_COLOROFFSET0 (R300), RB3D_COLOROFFSET */
@@ -1875,8 +1954,10 @@ static void reg_write(PtRadeon *d, uint32_t a, uint32_t v, int from_cp) {
     else if (a == WAIT_UNTIL) {
         d->stats.wait_untils++;
         d->stats.wait_until_bits |= v;
-    } else if (a == GEN_INT_STATUS && (v & (INT_VBLANK | INT_VBLANK2)))
+    } else if (a == GEN_INT_STATUS && (v & (INT_VBLANK | INT_VBLANK2))) {
         d->stats.vblank_acks++;
+        frame_event(d, 'A', 0);
+    }
     if (d->r200 && a >= 0x1c00 && a < 0x5000 && d->reg[a / 4] != v && a != 0x2084 && !(a >= 0x2300 && a <= 0x24ac) &&
         !(a >= 0x20c8 && a < 0x2124 && (a - 0x20c4) % 12)) /* not VF_CNTL (the draw's key), vertex data, array addresses */
         optics_r200_changed(d->r200);
@@ -2048,7 +2129,9 @@ static void reg_write(PtRadeon *d, uint32_t a, uint32_t v, int from_cp) {
                     d->zpass_query = 1;
             } else if (a == ZB_ZPASS_ADDR)
                 zpass_end(d, v);
-            if (d->r300)
+            if (d->r300 && rd32le(d->pci) == 0x71c51002)
+                (void)optics_r500_write(d->r300, a, v);
+            else if (d->r300)
                 (void)optics_r300_write(d->r300, a, v);
             if (d->r100)
                 optics_r100_write(d->r100, a, v); /* the TCL ports under the R200's indices */
@@ -2094,6 +2177,9 @@ static uint32_t reg_read_value(PtRadeon *d, uint32_t a) {
                        ? reg_read_value(d, d->reg[MM_INDEX / 4] & ~3u)
                        : 0;
     case CLOCK_CNTL_DATA:
+        /* Snow Leopard chooses RV530 pipe setup via this indexed ID. */
+        if ((d->reg[CLOCK_CNTL_INDEX / 4] & 63) == 0x34 && rd32le(d->pci) == 0x71c51002)
+            return 0x71c5;
         return d->pll[d->reg[CLOCK_CNTL_INDEX / 4] & 63];
     case CONFIG_MEMSIZE:
         return (uint32_t)(d->vram_bytes -
@@ -2682,7 +2768,7 @@ static void defer_completion(PtRadeon *d, uint32_t a, uint32_t v) { /* capacity 
         uint64_t gpu = (uint64_t)d->reg[SCRATCH_ADDR / 4] + a - SCRATCH_REG0;
         for (size_t left = 4; left;) {
             Span s;
-            if (!translate(d, gpu, &s) || !s.n) {
+            if (!translate(d, gpu, 1, &s) || !s.n) {
                 failed(d, "completion write-back mapping");
                 return;
             }
@@ -2711,7 +2797,7 @@ static int defer_query(PtRadeon *d, uint32_t address, uint32_t query) {
     uint64_t gpu = address & ~3u;
     for (size_t left = 4; left;) {
         Span s;
-        if (!translate(d, gpu, &s) || !s.n)
+        if (!translate(d, gpu, 1, &s) || !s.n)
             return 1;
         if (s.n > left)
             s.n = left;
@@ -2865,6 +2951,7 @@ static int run_draw(PtRadeon *d, uint8_t opcode, const uint32_t *payload, uint32
      * registers, which the R200 driver never writes, are mirrored into the register file for what reads them after the build. */
     const uint32_t *reg3 = d->reg;
     const struct OpticsR300State *st3 = d->r300;
+    int r500 = rd32le(d->pci) == 0x71c51002;
     int built = 0;
     if (payload && d->r200) {
         const uint32_t *rv = d->reg; /* what the translator reads: the register file, or a Radeon 7500's as an R200's */
@@ -2892,7 +2979,7 @@ static int run_draw(PtRadeon *d, uint8_t opcode, const uint32_t *payload, uint32
              * seen), REPEAT_COUNT 23:16 = GL's factor, AUTO_RESET 29 (u423: e0020f35 for glLineStipple(2, 0x0F35)). As the
              * R300's line stuffing: one more varying whose t is the major-axis length / factor, restarted each line of a
              * list and each strip (the strip's packet). */
-            if (built && (rv[0x1c50 / 4] & 4) && draw.lines && !draw.stuff && draw.varyings < 8) {
+            if (built && (rv[0x1c50 / 4] & 4) && draw.lines && !draw.stuff && draw.varyings < OPTICS_DRAW_VARYINGS) {
                 uint32_t lp = rv[0x1cd0 / 4], k = draw.varyings++, repeat = lp >> 16 & 0xff;
                 draw.pvs_output[k] = (uint8_t)draw.position_output;
                 draw.us_input[k] = 0;
@@ -2908,7 +2995,8 @@ static int run_draw(PtRadeon *d, uint8_t opcode, const uint32_t *payload, uint32
         } else
             memset(&draw, 0, sizeof draw); /* freed below with the payload, as a failed build is (u371: abort) */
     } else
-        built = payload && optics_draw_build(&draw, d->reg, d->r300, opcode, payload, words, &aos, fetch_gpu, d, &why);
+        built = payload && optics_draw_build_family(&draw, d->reg, d->r300, opcode, payload, words, &aos, fetch_gpu, d,
+                                                    r500, &why);
     uint64_t t1 = t0 ? mono_ns() : 0;
     d->rate_build += t1 - t0;
     draw.query = d->zpass_open ? d->zpass_query : 0;
@@ -2921,7 +3009,7 @@ static int run_draw(PtRadeon *d, uint8_t opcode, const uint32_t *payload, uint32
         if (result == OPTICS_EXEC_DONE) {
             OpticsDraw back;
             aos.faces = 2;
-            if (optics_draw_build(&back, reg3, st3, opcode, payload, words, &aos, fetch_gpu, d, &why)) {
+            if (optics_draw_build_family(&back, reg3, st3, opcode, payload, words, &aos, fetch_gpu, d, r500, &why)) {
                 if (d->r200)
                     optics_draw_r200_sampler(&back, d->reg[0x1c54 / 4]);
                 back.query = draw.query;
@@ -3017,6 +3105,19 @@ static int run_draw(PtRadeon *d, uint8_t opcode, const uint32_t *payload, uint32
                     fprintf(f, " | t%u off %08x f0 %08x f1 %08x f2 %08x", u, d->reg[(0x4540 + 4 * u) / 4],
                             d->reg[(0x4480 + 4 * u) / 4], d->reg[(0x44c0 + 4 * u) / 4], d->reg[(0x4500 + 4 * u) / 4]);
             fputc('\n', f);
+            if (r500 && opcode == 0x35 && payload && en) {
+                static unsigned immediate_samples;
+                if (immediate_samples < 16) {
+                    immediate_samples++;
+                    fprintf(f, "rv530 immediate %u", words);
+                    for (unsigned i = 0; i < words && i < 33; ++i)
+                        fprintf(f, " %08x", payload[i]);
+                    fputc('\n', f);
+                    fflush(f);
+                }
+            }
+            if (!done && r500)
+                fflush(f); /* Preserve the failing upload even if the guest stops submitting. */
             static unsigned dumped[2]; /* the R200 state of the first 64 refused and 64 executed draws, non-zero registers */
             static const uint32_t span[][2] = {{0x1c00, 0x1e00}, {0x2000, 0x2400}, {0x2c00, 0x2e00}, {0x2f00, 0x3000}, {0x3200, 0x3300}};
             static long match[3] = {-1, 0, 0}; /* OPTICS_REG_LOG_MATCH=ADDR:MASK:VALUE (development): only such draws */
@@ -3159,6 +3260,28 @@ static int execute(PtRadeon *d, const PtR2Pm4Packet *p) {
     if (p->type != 3 || p->opcode != 0x33)
         d->indx_pending = 0; /* only the packet right after a 3D_DRAW_INDX_2 without indices is its INDX_BUFFER */
     if (p->type == 0) {
+        /* RV530 vector ports and shader/texture state have no completion,
+         * vertex FIFO, flip, query or blitter side effects. The PM4 decoder
+         * already validated the packet length and register alignment. Keep
+         * both register mirrors and the indexed port's per-word semantics. */
+        uint32_t base = p->reg[0], step = p->one_reg ? 0 : 4;
+        uint32_t last = base + (p->words - 1) * step;
+        if (last >= base && ((base >= 0x2200 && last <= 0x22dc) || (base >= 0x4000 && last < 0x4e00)) && d->r300 &&
+            !d->r200 && rd32le(d->pci) == 0x71c51002 && !diag_on() && !optics_trace()) {
+            static int logging = -1;
+            if (logging < 0)
+                logging = getenv("OPTICS_REG_LOG") != NULL;
+            if (!logging) {
+                for (uint32_t i = 0, a = base; i < p->words; ++i, a += step) {
+                    uint32_t v = rd32le(p->payload + 4 * i);
+                    d->reg[a / 4] = v;
+                    (void)optics_r500_write(d->r300, a, v);
+                }
+                d->stats.packets++;
+                d->stats.type0_words += p->words;
+                return 0;
+            }
+        }
         unsigned writes = 0;
         int defer = 0; /* early completion admits every packet at once: nothing to count (one pass, not two) */
         if (exec_ops.fence && (!early_completion() || d->defer_count))
@@ -3531,6 +3654,17 @@ static void cp_run_body(PtRadeon *d, int kicked) {
         note(d, "ring stopped (%u) at rptr %u", r, d->ring.rptr);
         break;
     }
+    if (d->ring.rptr != rptr && d->ring.rptr == d->ring.wptr && !optics_stream_pending(d->stream)) {
+        frame_event(d, 'E', d->stats.draws);
+        /* The guest's compositor ends a frame with the ring drained: the snapshot of a GPU-owned scanout starts here,
+         * not at the next poll up to a quarter of a display period later (which made frames 12 and 20 ms apart). */
+        if (d->config.publish_on_drain && drain_publish() && !d->frame_pending && !d->engaged &&
+            d->stats.draws != d->drain_draws) {
+            d->drain_draws = d->stats.draws;
+            d->frame_pending = publish_scanout(d, -1) < 0;
+            d->pending_since = d->frame_pending ? mono_ns() : 0;
+        }
+    }
     if (kicked || d->ring.rptr != rptr)
         cp_writeback_rptr(d);
 }
@@ -3739,6 +3873,21 @@ int pt_radeon_vram(PtRadeon *d, uint32_t off, uint8_t *b, unsigned n, int wr) {
     /* The checked copy: no GPU writer may remain, a write invalidates watched GPU copies (versions), lanes per aperture. */
     unsigned x = cpu_xor(d, ap1, off, wr);
     PtR2IoResult r = wr ? pt_r2_io_cpu_write(d->io, off, b, n, x) : pt_r2_io_cpu_read(d->io, off, b, n, x);
+    if (r == PT_R2_IO_BUSY) {
+        /* GPU ownership is per 4 KiB page, the export above per byte range: a surface that only shares the first or
+         * last page of this access still owns it. Its results go back as for a read (the surface stays), then the
+         * access is repeated. */
+        uint64_t lo = off & ~UINT64_C(4095), hi = ((uint64_t)off + n + 4095) & ~UINT64_C(4095);
+        if (hi > d->vram_bytes)
+            hi = d->vram_bytes;
+        int failed_export = own_check(d, lo, hi - lo, 0);
+        if (!failed_export)
+            r = wr ? pt_r2_io_cpu_write(d->io, off, b, n, x) : pt_r2_io_cpu_read(d->io, off, b, n, x);
+        static unsigned shown;
+        if (shown++ < 8)
+            fprintf(stderr, "optics-frontend: VRAM %s at %#x+%u shared a page with a GPU surface: %s\n",
+                    wr ? "write" : "read", off, n, failed_export ? "export failed" : pt_r2_io_result(r));
+    }
     d->stats.cpu_vram_accesses++;
     d->stats.cpu_vram_bytes += n;
     if (wr && x != aperture_xor(d, ap1)) {
@@ -3869,9 +4018,16 @@ static Slot *slot_take(PtRadeon *d) {
     pthread_mutex_unlock(&d->frame_lock);
     return best;
 }
-/* force: a pixel copy now (CPU-owner screenshots), materializing GPU-owned scanout bytes if needed. Returns 1 when a
- * frame was published, -1 while a native frame is in flight (retry at the next service tick). */
+/* force: a pixel copy now (CPU-owner screenshots), materializing GPU-owned scanout bytes if needed; -1: only a native
+ * frame of a GPU-owned scanout, for the CP as it finishes a batch. Returns 1 when a frame was published, -1 while a
+ * native frame is in flight (retry at the next service tick). */
 static int publish_scanout(PtRadeon *d, int force) {
+    int native_only = force < 0;
+    if (native_only) {
+        force = 0;
+        if (d->monitor || !exec_ops.frame)
+            return 0;
+    }
     uint32_t w = d->monitor_w, h = d->monitor_h, bpp = 32, line = w * 4, offset = 0;
     const uint8_t *monitor = d->monitor; /* another card's picture (pt_radeon_monitor), published once as it comes */
     if (monitor && !d->monitor_new)
@@ -3886,22 +4042,49 @@ static int publish_scanout(PtRadeon *d, int force) {
     int kind = OPTICS_FRAME_NONE;
     if (!monitor && !force && exec_ops.frame && bpp == 32)
         kind = exec_ops.frame(d->exec, d, offset, w, h, line, &native, &texture);
-    if (kind == OPTICS_FRAME_PENDING)
+    if (kind == OPTICS_FRAME_PENDING) {
+        if (!d->frame_pending)
+            frame_event(d, 'S', 0);
         return -1;
+    }
     if (kind == OPTICS_FRAME_SAME)
         return 0;
     if (kind == OPTICS_FRAME_FAILED) {
         failed(d, "native scanout frame");
         return 0;
     }
+    if (kind == OPTICS_FRAME_NONE && native_only)
+        return 0;
     if (kind == OPTICS_FRAME_NONE && !monitor) {
         /* CPU-drawn scanout: copy VRAM rows, only when something wrote VRAM since */
-        /* (direct VRAM: CPU writes are not seen, copy at every display period) */
+        /* (direct VRAM: CPU writes are not seen, copy at 60 Hz display period) */
+        if (!force && d->direct && d->frame_seq && d->copied_vblank_ns == d->vblank_ns &&
+            !memcmp(mode, d->published_mode, sizeof mode))
+            return 0;
         if (!force && !d->direct && d->frame_seq && d->published_writes == d->vram_writes &&
             !memcmp(mode, d->published_mode, sizeof mode))
             return 0;
         if (own_check(d, offset, (uint64_t)line * h, 0))
             return 0;
+    }
+    /* Only the publishing thread changes a slot's seq or bytes. A UI lease
+     * can read the latest slot concurrently. Compare after VRAM write-back,
+     * since direct mappings need not increment the trapped-write counter. */
+    if (!force && !monitor && kind == OPTICS_FRAME_NONE && d->direct && d->config.reuse_static_scanout && bpp == 32 &&
+        d->frame_seq && !memcmp(mode, d->published_mode, sizeof mode)) {
+        for (unsigned i = 0; i < FRAME_SLOTS; i++) {
+            const Slot *last = &d->slot[i];
+            if (last->seq != d->frame_seq || !last->f.pixels ||
+                last->f.big_endian != (aperture_xor(d, (int)d->fb_ap) != 3))
+                continue;
+            if (!memcmp(last->f.pixels, d->vram + offset, (size_t)line * h)) {
+                d->copied_vblank_ns = d->vblank_ns;
+                d->stats.reused_frames++;
+                d->pace_gap = 0; /* intentional idle period, not a renderer stall */
+                return 0;
+            }
+            break;
+        }
     }
     Slot *s = slot_take(d);
     if (!s) {
@@ -3922,7 +4105,7 @@ static int publish_scanout(PtRadeon *d, int force) {
             slot_free(s);
             if (storage.create)
                 s->handle = storage.create(storage.opaque, need, &s->bytes);
-            else
+            if (!s->handle)
                 s->bytes = malloc(need);
             if (!s->bytes) {
                 s->handle = NULL;
@@ -3934,6 +4117,7 @@ static int publish_scanout(PtRadeon *d, int force) {
         r.metal_buffer = s->handle;
         r.pixels = s->bytes;
         d->published_writes = d->vram_writes;
+        d->copied_vblank_ns = d->vblank_ns;
         d->stats.copied_frames++;
     }
     r.width = w;
@@ -3974,10 +4158,17 @@ static int publish_scanout(PtRadeon *d, int force) {
     }
     d->pace_gap = gap;
     d->stats.frames++;
+    if (frame_trace())
+        fprintf(frame_trace(), "F %llu %llu %llu %d\n", (unsigned long long)(now / 1000),
+                (unsigned long long)(d->guest_ns / 1000), (unsigned long long)d->frame_seq, kind == OPTICS_FRAME_READY);
     return 1;
 }
 /* CPU owner, about every millisecond: VBL, a CP waiting on a completion fence (or with packets left by its budget),
  * and at the display period the scanout publication. */
+enum {
+    VBLANK_NS = 16666667,
+    SCAN_POLL_NS = (VBLANK_NS + 3) / 4
+};
 static void service(PtRadeon *d, uint64_t guest_ns);
 /* The CPU owner does not wait behind a long CP hold (a GPU wait): it skips the tick and runs the guest; VBL is latched
  * from guest time and the CP wake, scanout publication follow on a later tick. Between packets the CP lets go (want). */
@@ -3994,7 +4185,7 @@ uint64_t pt_radeon_service(PtRadeon *d, uint64_t guest_ns) {
         }
     }
     service(d, guest_ns);
-    uint64_t next = d->vblank_ns + 16666667u, publish = d->published_ns + 16666667u;
+    uint64_t next = d->vblank_ns + VBLANK_NS, publish = d->poll_ns + SCAN_POLL_NS;
     if (publish > guest_ns && publish < next)
         next = publish;
     if (cp_pending(d) || d->engaged || d->frame_pending || rate_on())
@@ -4005,11 +4196,12 @@ uint64_t pt_radeon_service(PtRadeon *d, uint64_t guest_ns) {
 /* Periodic device work in guest time: 60 Hz vertical blank, interrupts, the CP, deferred completions. */
 static void service(PtRadeon *d, uint64_t guest_ns) {
     d->guest_ns = guest_ns;
-    if (guest_ns - d->vblank_ns >= 16666667u) { /* vertical blank at 60 Hz guest time: latch and raise when unmasked */
-        d->vblank_ns = guest_ns - guest_ns % 16666667u;
+    if (guest_ns - d->vblank_ns >= VBLANK_NS) { /* vertical blank at 60 Hz guest time: latch and raise when unmasked */
+        d->vblank_ns = guest_ns - guest_ns % VBLANK_NS;
         d->int_status |= INT_VBLANK;
         d->crtc_status |= CRTC_VBLANK_SAVE;
         irq_update(d);
+        frame_event(d, 'V', 0);
         static unsigned shown;
         if (d->reg[GEN_INT_CNTL / 4] && shown++ < 4)
             fprintf(stderr, "optics-frontend: vblank with GEN_INT_CNTL %08x\n", d->reg[GEN_INT_CNTL / 4]);
@@ -4027,7 +4219,11 @@ static void service(PtRadeon *d, uint64_t guest_ns) {
     if (d->frame_pending)
         d->frame_pending = publish_scanout(d, 0) < 0;
     uint32_t w, h, bpp, line, offset;
-    if (guest_ns - d->published_ns >= 16666667u && scanout_mode(d, &w, &h, &bpp, &line, &offset)) {
+    /* Poll native frames four times per blank, copying direct CPU scanout only once.
+     * Anchor to the display clock: restarting a 4.17 ms timer on 1 ms ticks made
+     * each poll take 5 ms and each copy take 20 ms. Skip missed polls after a stall. */
+    uint64_t poll = d->vblank_ns + (guest_ns - d->vblank_ns) / SCAN_POLL_NS * SCAN_POLL_NS;
+    if (poll != d->poll_ns && scanout_mode(d, &w, &h, &bpp, &line, &offset)) {
         static uint32_t last[4];
         static unsigned shown; /* development trace: scanout geometry changes */
         if (optics_trace() && (last[0] != offset || last[1] != line || last[2] != w || last[3] != h) && shown++ < 32) {
@@ -4037,7 +4233,7 @@ static void service(PtRadeon *d, uint64_t guest_ns) {
             last[2] = w;
             last[3] = h;
         }
-        d->published_ns = guest_ns;
+        d->poll_ns = poll;
         if (!d->frame_pending) {
             d->frame_pending = publish_scanout(d, 0) < 0;
             d->pending_since = d->frame_pending ? mono_ns() : 0;
@@ -4163,6 +4359,8 @@ void pt_radeon_stats(PtRadeon *d, FILE *f) {
                 "the longest stalls, ms (gap: CP executing/GPU wait/shader/fence/idle | other threads' GPU waits, entry "
                 "waits, frame copy in flight, draws):%s\n",
                 longest);
+    if (s.reused_frames)
+        fprintf(f, "unchanged CPU scanouts reused: %llu\n", (unsigned long long)s.reused_frames);
     fprintf(f,
             "frame pacing: %llu frames while streaming, %.1f s (%.1f fps); gaps <20 ms %llu, <34 %llu, <50 %llu, <100 %llu, stalls <250 ms %llu, <500 %llu, <1 s %llu, longest %.0f ms; "
             "device entries that waited 10 ms or more for the CP: %llu (%.2f s, longest %.0f ms); service ticks skipped behind the CP: %llu\n",
@@ -4281,6 +4479,32 @@ int pt_radeon_frame_acquire(PtRadeon *d, PtRadeonFrame *f) {
     pthread_mutex_unlock(&d->frame_lock);
     return best != NULL;
 }
+/* The frame that follows `after` (radeon.h): the oldest one published since, or the newest when none is newer or the
+ * device was reset meanwhile. For a display that shows one frame per refresh: two that arrive between two refreshes are
+ * shown one after the other instead of the first being lost. */
+int pt_radeon_frame_acquire_after(PtRadeon *d, PtGpuTicket after, PtRadeonFrame *f) {
+    if (!d || !f)
+        return 0;
+    pthread_mutex_lock(&d->frame_lock);
+    Slot *best = NULL, *next = NULL;
+    for (unsigned i = 0; i < FRAME_SLOTS; i++) {
+        Slot *s = &d->slot[i];
+        if (!s->seq)
+            continue;
+        if (!best || s->seq > best->seq)
+            best = s;
+        if (s->f.ticket.epoch == after.epoch && s->seq > after.seq && (!next || s->seq < next->seq))
+            next = s;
+    }
+    if (next)
+        best = next;
+    if (best) {
+        best->refs++;
+        *f = best->f;
+    }
+    pthread_mutex_unlock(&d->frame_lock);
+    return best != NULL;
+}
 /* CPU owner (radeon.h): the frames published are this picture's until NULL gives the monitor back. */
 void pt_radeon_monitor(PtRadeon *d, const uint32_t *pixels, unsigned width, unsigned height) {
     if (!d)
@@ -4292,6 +4516,18 @@ void pt_radeon_monitor(PtRadeon *d, const uint32_t *pixels, unsigned width, unsi
     d->monitor_new = 1;
     (void)publish_scanout(d, !pixels); /* back to the card's own scanout: a pixel copy now, whatever was published last */
     leave(d);
+}
+/* A second reference to a frame the caller already holds (radeon.h). 0: the slot no longer holds that frame. */
+int pt_radeon_frame_retain(PtRadeon *d, const PtRadeonFrame *f) {
+    if (!d || !f || f->slot >= FRAME_SLOTS)
+        return 0;
+    pthread_mutex_lock(&d->frame_lock);
+    Slot *s = &d->slot[f->slot];
+    int ok = s->refs && s->f.ticket.epoch == f->ticket.epoch && s->f.ticket.seq == f->ticket.seq;
+    if (ok)
+        s->refs++;
+    pthread_mutex_unlock(&d->frame_lock);
+    return ok;
 }
 void pt_radeon_frame_release(PtRadeon *d, const PtRadeonFrame *f) {
     if (!d || !f || f->slot >= FRAME_SLOTS)
@@ -4366,18 +4602,46 @@ uint32_t optics_frontend_register(const PtRadeon *d, uint32_t a) {
 int optics_frontend_r200(const PtRadeon *d) {
     return d && d->r200;
 }
+int optics_frontend_export(PtRadeon *d, unsigned width, unsigned height, void *opaque,
+                           int (*write)(void *, void *, unsigned, unsigned)) {
+    uint32_t w, h, bpp, line, offset;
+    if (!d || !write || !exec_ops.frame || !exec_ops.frame_release)
+        return 0;
+    void *handle = NULL, *texture = NULL;
+    int result = 0;
+    enter(d);
+    if (scanout_mode(d, &w, &h, &bpp, &line, &offset) && w == width && h == height && bpp == 32 &&
+        !view_sync(d, offset, (uint64_t)line * h)) {
+        int kind = exec_ops.frame(d->exec, d, offset, w, h, line, &handle, &texture);
+        if (kind == OPTICS_FRAME_READY) {
+            result = write(opaque, texture, w, h);
+            exec_ops.frame_release(handle);
+        } else if (kind == OPTICS_FRAME_PENDING)
+            result = -1;
+        else if (kind == OPTICS_FRAME_SAME)
+            result = 2;
+        else if (kind == OPTICS_FRAME_FAILED)
+            failed(d, "native scanout export");
+    }
+    leave(d);
+    return result;
+}
 size_t optics_frontend_scanout(PtRadeon *d, uint8_t *out, size_t cap, uint32_t *w, uint32_t *h, uint32_t *bpp,
                                uint32_t *line) {
     uint32_t offset;
-    if (!d || !scanout_mode(d, w, h, bpp, line, &offset))
+    if (!d)
         return 0;
-    if (own_check(d, offset, (uint64_t)*line * *h, 0))
-        return 0;
-    size_t row = (size_t)*w * (*bpp / 8), n = row * (*h);
-    if (n > cap)
-        return 0;
-    for (uint32_t y = 0; y < *h; y++)
-        memcpy(out + y * row, d->vram + offset + (size_t)y * (*line), row);
+    enter(d);
+    size_t n = 0;
+    if (scanout_mode(d, w, h, bpp, line, &offset) && !own_check(d, offset, (uint64_t)*line * *h, 0)) {
+        size_t row = (size_t)*w * (*bpp / 8), total = row * (*h);
+        if (total <= cap) {
+            for (uint32_t y = 0; y < *h; y++)
+                memcpy(out + y * row, d->vram + offset + (size_t)y * (*line), row);
+            n = total;
+        }
+    }
+    leave(d);
     return n;
 }
 unsigned optics_frontend_cpu_view_xor(const PtRadeon *d) {
@@ -4399,6 +4663,17 @@ void optics_frontend_timeline_complete(PtRadeon *d, PtR2TimelineToken t, int suc
     if (d && d->tl)
         (void)pt_r2_timeline_complete(d->tl, t, success);
 }
+/* Only sample readiness. The caller still performs a synchronized scan. */
+int optics_frontend_scan_ready(PtRadeon *d, int allow_queued) {
+    if (!d || !d->cp_async)
+        return d != NULL;
+    if (pthread_mutex_trylock(&d->lock))
+        return 0;
+    int ready = !d->engaged && !d->draw_wait && (allow_queued || !cp_busy(d));
+    pthread_mutex_unlock(&d->lock);
+    return ready;
+}
+
 /* Is the CP idle (no work queued or running)? */
 int optics_frontend_idle(PtRadeon *d) {
     if (!d)
@@ -4426,4 +4701,207 @@ int optics_frontend_vram_offset(const PtRadeon *d, uint64_t gpu, uint64_t *off) 
         return 0;
     *off = gpu - base;
     return 1;
+}
+
+typedef struct {
+    uint32_t magic, version;
+    uint64_t vram_bytes;
+    uint8_t pci[256];
+    PtAgp agp;
+    uint32_t reg[REG_BYTES / 4], pll[64];
+    uint16_t vbe[16];
+    unsigned vbe_index;
+    uint8_t dac[256][4];
+    unsigned dac_write, dac_read, dac_component;
+    uint32_t dst_offset, dst_pitch, src_offset, src_pitch;
+    unsigned boot_swap, fb_ap, macros;
+    int surface_written, direction_written;
+    int ring_ready, ring_stalled;
+    uint32_t ring_words, ring_rptr, ring_wptr;
+    uint32_t pio[PIO_WORDS], pio_wptr;
+    uint64_t guest_ns, vblank_ns;
+    uint32_t int_status, crtc_status;
+    int irq_level;
+    struct {
+        uint32_t base, pitch, end;
+    } macro[8];
+    PtGui2d g2d;
+} RadeonSnapState;
+
+static int page_nonzero(const uint8_t *p) {
+    for (size_t i = 0; i < 4096; i += 8) {
+        uint64_t w;
+        memcpy(&w, p + i, 8);
+        if (w)
+            return 1;
+    }
+    return 0;
+}
+
+int pt_radeon_snapshot_save(PtRadeon *d, FILE *f) {
+    if (!d || !f)
+        return -1;
+    enter(d);
+    if (own_check(d, 0, d->vram_bytes, 0)) {
+        leave(d);
+        return -1;
+    }
+    RadeonSnapState *st = calloc(1, sizeof *st);
+    if (!st) {
+        leave(d);
+        return -1;
+    }
+    st->magic = 0x52414431u; /* RAD1 */
+    st->version = 1;
+    st->vram_bytes = d->vram_bytes;
+    memcpy(st->pci, d->pci, sizeof st->pci);
+    st->agp = d->agp;
+    memcpy(st->reg, d->reg, sizeof st->reg);
+    memcpy(st->pll, d->pll, sizeof st->pll);
+    memcpy(st->vbe, d->vbe, sizeof st->vbe);
+    st->vbe_index = d->vbe_index;
+    memcpy(st->dac, d->dac, sizeof st->dac);
+    st->dac_write = d->dac_write;
+    st->dac_read = d->dac_read;
+    st->dac_component = d->dac_component;
+    st->dst_offset = d->dst_offset;
+    st->dst_pitch = d->dst_pitch;
+    st->src_offset = d->src_offset;
+    st->src_pitch = d->src_pitch;
+    st->boot_swap = d->boot_swap;
+    st->fb_ap = d->fb_ap;
+    st->macros = d->macros;
+    st->surface_written = d->surface_written;
+    st->direction_written = d->direction_written;
+    st->ring_ready = d->ring_ready;
+    st->ring_stalled = d->ring_stalled;
+    st->ring_words = d->ring_ready ? d->ring.words : d->ring_words;
+    st->ring_rptr = d->ring_ready ? d->ring.rptr : 0;
+    st->ring_wptr = d->ring_ready ? d->ring.wptr : 0;
+    memcpy(st->pio, d->pio, sizeof st->pio);
+    st->pio_wptr = d->pio_wptr;
+    st->guest_ns = d->guest_ns;
+    st->vblank_ns = d->vblank_ns;
+    st->int_status = d->int_status;
+    st->crtc_status = d->crtc_status;
+    st->irq_level = d->irq_level;
+    for (unsigned i = 0; i < 8; i++) {
+        st->macro[i].base = d->macro[i].base;
+        st->macro[i].pitch = d->macro[i].pitch;
+        st->macro[i].end = d->macro[i].end;
+    }
+    st->g2d = d->g2d;
+    st->g2d.host = NULL;
+    st->g2d.capacity = st->g2d.needed = st->g2d.used = 0;
+    int err = fwrite(st, sizeof *st, 1, f) != 1;
+    free(st);
+    if (!err)
+        err = optics_r300_snapshot_save(d->r300, f);
+    uint32_t pages = (uint32_t)(d->vram_bytes / 4096);
+    for (uint32_t p = 0; !err && p < pages; p++) {
+        const uint8_t *src = d->vram + (size_t)p * 4096;
+        if (!page_nonzero(src))
+            continue;
+        if (fwrite(&p, sizeof p, 1, f) != 1 || fwrite(src, 4096, 1, f) != 1)
+            err = -1;
+    }
+    uint32_t sentinel = UINT32_MAX;
+    if (!err && fwrite(&sentinel, sizeof sentinel, 1, f) != 1)
+        err = -1;
+    leave(d);
+    return err ? -1 : 0;
+}
+
+int pt_radeon_snapshot_load(PtRadeon *d, FILE *f) {
+    if (!d || !f)
+        return -1;
+    enter(d);
+    RadeonSnapState *st = calloc(1, sizeof *st);
+    if (!st) {
+        leave(d);
+        return -1;
+    }
+    if (fread(st, sizeof *st, 1, f) != 1 || st->magic != 0x52414431u || st->version != 1 ||
+        st->vram_bytes != d->vram_bytes) {
+        free(st);
+        leave(d);
+        return -1;
+    }
+    if (reset(d)) {
+        free(st);
+        leave(d);
+        return -1;
+    }
+    if (optics_r300_snapshot_load(d->r300, f)) {
+        free(st);
+        leave(d);
+        return -1;
+    }
+    memset(d->vram, 0, d->vram_bytes);
+    uint32_t pages = (uint32_t)(d->vram_bytes / 4096);
+    for (;;) {
+        uint32_t p = 0;
+        if (fread(&p, sizeof p, 1, f) != 1) {
+            free(st);
+            leave(d);
+            return -1;
+        }
+        if (p == UINT32_MAX)
+            break;
+        if (p >= pages || fread(d->vram + (size_t)p * 4096, 4096, 1, f) != 1) {
+            free(st);
+            leave(d);
+            return -1;
+        }
+    }
+    memcpy(d->pci, st->pci, sizeof d->pci);
+    d->agp = st->agp;
+    memcpy(d->reg, st->reg, sizeof d->reg);
+    memcpy(d->pll, st->pll, sizeof d->pll);
+    memcpy(d->vbe, st->vbe, sizeof d->vbe);
+    d->vbe_index = st->vbe_index;
+    memcpy(d->dac, st->dac, sizeof d->dac);
+    d->dac_write = st->dac_write;
+    d->dac_read = st->dac_read;
+    d->dac_component = st->dac_component;
+    d->dst_offset = st->dst_offset;
+    d->dst_pitch = st->dst_pitch;
+    d->src_offset = st->src_offset;
+    d->src_pitch = st->src_pitch;
+    d->boot_swap = st->boot_swap;
+    d->fb_ap = st->fb_ap;
+    d->macros = st->macros <= 8 ? st->macros : 8;
+    d->surface_written = st->surface_written;
+    d->direction_written = st->direction_written;
+    d->ring_stalled = st->ring_stalled;
+    memcpy(d->pio, st->pio, sizeof d->pio);
+    d->pio_wptr = st->pio_wptr < PIO_WORDS ? st->pio_wptr : 0;
+    d->guest_ns = st->guest_ns;
+    d->vblank_ns = st->vblank_ns;
+    d->int_status = st->int_status;
+    d->crtc_status = st->crtc_status;
+    d->irq_level = st->irq_level;
+    for (unsigned i = 0; i < 8; i++) {
+        d->macro[i].base = st->macro[i].base;
+        d->macro[i].pitch = st->macro[i].pitch;
+        d->macro[i].end = st->macro[i].end;
+    }
+    uint32_t *g2d_host = d->g2d.host;
+    size_t g2d_cap = d->g2d.capacity;
+    d->g2d = st->g2d;
+    d->g2d.host = g2d_host;
+    d->g2d.capacity = g2d_cap;
+    d->g2d.needed = d->g2d.used = 0;
+    if (st->ring_ready && st->ring_words >= 2 && (st->ring_words & (st->ring_words - 1)) == 0 &&
+        st->ring_words <= (1u << 20)) {
+        if (!pt_r2_ring_init(&d->ring, st->ring_words, st->ring_rptr % st->ring_words, optics_ring_read, cp_execute,
+                             d)) {
+            d->ring_ready = 1;
+            d->ring_words = st->ring_words;
+            (void)pt_r2_ring_wptr(&d->ring, st->ring_wptr % st->ring_words);
+        }
+    }
+    free(st);
+    leave(d);
+    return 0;
 }

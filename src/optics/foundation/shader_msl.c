@@ -41,6 +41,9 @@ static void operand(Writer *w, const PtR2ShaderOperand *r) {
         put(w, "pt_sign(");
         unsigned c = r->swizzle[k];
         switch (r->bank) {
+        case PT_R2_R500_INLINE:
+            put(w, "as_type<float>(%uu)", pt_r2_r500_inline_bits(r->index));
+            break;
         case PT_R2_ZERO:
             put(w, "0.0f");
             break;
@@ -51,7 +54,11 @@ static void operand(Writer *w, const PtR2ShaderOperand *r) {
             put(w, "0.5f");
             break;
         default:
-            if (c == 6)
+            if (c == 7)
+                put(w, "0.5f");
+            else if (c == 6 && r->bank == PT_R2_PRESUB_RGB)
+                put(w, "pa");
+            else if (c == 6)
                 put(w, "as%u.w", r->index);
             else if (c >= 4)
                 put(w, "%s", c == 5 ? "1.0f" : "0.0f");
@@ -138,12 +145,19 @@ static void arithmetic(Writer *w, unsigned op, unsigned lanes, const char *a, co
         else
             put(w, "select(pt_in(%s), pt_in(%s), pt_in(%s) %spt_in(%s))", b, a, a, op == PT_R2_OP_MIN ? "<" : ">", b);
         break;
+    case PT_R2_OP_MUX_EQ:
+        put(w, "select(pt_in(%s), pt_in(%s), pt_in(%s) == 0.0f)", c, b, a);
+        break;
     case PT_R2_OP_CND:
     case PT_R2_OP_CMP:
         if (lanes == 1)
             put(w, "pt_in(%s) %s ? pt_in(%s) : pt_in(%s)", c, op == PT_R2_OP_CND ? "> 0.5f" : ">= 0.0f", a, b);
         else
             put(w, "select(pt_in(%s), pt_in(%s), pt_in(%s) %s)", b, a, c, op == PT_R2_OP_CND ? "> 0.5f" : ">= 0.0f");
+        break;
+    case PT_R2_OP_DDX:
+    case PT_R2_OP_DDY:
+        put(w, "%s(%s)", op == PT_R2_OP_DDX ? "dfdx" : "dfdy", a);
         break;
     case PT_R2_OP_FRC:
         put(w, "pt_sub(%s, pt_floor(%s))", a, a);
@@ -296,6 +310,10 @@ static void us(Writer *w, const PtR2ShaderUS *u) {
         put(w, "io.output[%u].w = ar;\n", u->alpha_output);
     if (u->depth_mask)
         put(w, "io.depth = ar;\n");
+    if (u->result_write) {
+        static const char *compare[4] = {"==", "<", ">=", "!="};
+        put(w, "pt_result = %s %s 0.0f;\n", u->result_alpha ? "ar" : "rr.x", compare[u->result_op & 3]);
+    }
     put(w, "}\n");
 }
 static PtR2ShaderStatus emit(const PtR2ShaderIR *p, const PtR2ShaderInterface *i, char *text, size_t capacity,
@@ -307,6 +325,14 @@ static PtR2ShaderStatus emit(const PtR2ShaderIR *p, const PtR2ShaderInterface *i
     PtR2ShaderStatus s = pt_r2_shader_validate(p, i, error);
     if (s != PT_R2_SHADER_OK)
         return s;
+    if (!fragment && pt_r2_shader_needs_quad(p)) {
+        if (error) {
+            memset(error, 0, sizeof(*error));
+            error->status = PT_R2_SHADER_UNSUPPORTED;
+            snprintf(error->reason, sizeof(error->reason), "derivatives require a fragment quad");
+        }
+        return PT_R2_SHADER_UNSUPPORTED;
+    }
     Writer w = {text, text ? capacity : 0, 0, false, fragment};
     put(&w,
         "// Radeon2 P1a precision profile %u\n"
@@ -393,10 +419,12 @@ static PtR2ShaderStatus emit(const PtR2ShaderIR *p, const PtR2ShaderInterface *i
     }
     /* Absolute addressing permits scalar register locals. Do not impose a
      * dynamically indexed 128-vector private array on every GPU invocation. */
-    bool temp[128] = {false}, alt[20] = {false}, addr = false;
+    bool temp[128] = {false}, alt[20] = {false}, addr = false, result = false;
     for (unsigned k = 0; k < p->step_count; ++k) {
         const PtR2ShaderStep *st = &p->step[k];
-        if (st->kind == PT_R2_STEP_TEX) {
+        if (st->kind == PT_R2_STEP_FLOW)
+            result = true;
+        else if (st->kind == PT_R2_STEP_TEX) {
             temp[st->u.tex.src] = true;
             if (st->u.tex.op != 2)
                 temp[st->u.tex.dst] = true;
@@ -412,6 +440,7 @@ static PtR2ShaderStatus emit(const PtR2ShaderIR *p, const PtR2ShaderInterface *i
                 temp[u->rgb_temp] = true;
             if (u->alpha_mask)
                 temp[u->alpha_temp] = true;
+            result |= u->result_write != 0;
         } else {
             const PtR2ShaderPVS *v = &st->u.pvs;
             for (unsigned a = 0; a < 3; ++a) {
@@ -443,13 +472,23 @@ static PtR2ShaderStatus emit(const PtR2ShaderIR *p, const PtR2ShaderInterface *i
             put(&w, "float4 at%u = float4(0.0f);\n", t);
     if (addr || pt_r2_relative(p))
         put(&w, "int4 a0 = int4(0);\n");
+    if (result) /* the R500 ALU result, false until an instruction writes it */
+        put(&w, "bool pt_result = false;\n");
     /* A TEX on an input no ALU step has written takes the interpolated value whole: fp24 is the ALU's precision
      * (shader_fp.h), and a repeated texture at coordinate 64 would step a whole texel of 1024 at 16 mantissa bits. */
     bool written[128] = {false};
     for (unsigned k = 0; k < p->step_count; ++k) {
         const PtR2ShaderStep *st = &p->step[k];
         put(&w, "// decoded step %u, raw word %u\n", k, st->word);
-        if (st->kind == PT_R2_STEP_US) {
+        if (st->kind == PT_R2_STEP_FLOW) {
+            /* The decoder yields balanced IF/ELSE/ENDIF only, and the validation above decoded again. `written`
+             * below follows the program's order, whichever branch runs (shader_eval.c does the same). */
+            static const char *flow[] = {"", "if (pt_result) {\n", "if (!pt_result) {\n", "} else {\n", "}\n"};
+            if (st->u.flow.op < PT_R2_FLOW_IF || st->u.flow.op > PT_R2_FLOW_ENDIF)
+                w.failed = true;
+            else
+                put(&w, "%s", flow[st->u.flow.op]);
+        } else if (st->kind == PT_R2_STEP_US) {
             us(&w, &st->u.us);
             written[st->u.us.rgb_temp] |= st->u.us.rgb_mask != 0;
             written[st->u.us.alpha_temp] |= st->u.us.alpha_mask != 0;

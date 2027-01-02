@@ -9,7 +9,7 @@
 #include <stddef.h>
 enum {
     OPTICS_DRAW_INPUTS = 16,
-    OPTICS_DRAW_VARYINGS = 8,
+    OPTICS_DRAW_VARYINGS = 12, /* GL: eight texture coordinate sets and two colours */
     OPTICS_DRAW_TEXTURES = 16,
     OPTICS_DRAW_MAX_VERTICES = 65536
 }; /* 16-bit index range (Doom 3 meshes exceed 4096) */
@@ -24,10 +24,26 @@ typedef struct {
     uint8_t cube; /* six square faces, Face0..5 contiguous (R5xx Acceleration 4.6), level 0 */
     uint8_t levels; /* mip levels uploaded and sampled (1: level 0 only) */
     uint32_t depth; /* 3D: slices (TX_FORMAT0 [25:22] log2), stored one after another; 0: 2D */
-    uint8_t floating; /* float formats 0x18..0x1d: 1 + (format - 0x18) (I16, I16A16, RGBA16, I32, I32A32, RGBA32); 0 none */
+    uint8_t floating; /* float formats 0x18..0x1d: 1 + (format - 0x18) (I16, I16A16, RGBA16, I32, I32A32, RGBA32); 0 none;
+                       * 7: Y8X24, 8: X16 over a depth buffer, which keep all their bits the same way */
     uint8_t absent; /* a disabled unit the fragment program samples: (0, 0, 0, 1), no guest memory */
     uint8_t tile; /* TX_OFFSET [4:2]: macro tile (bit 0), micro tile (2:1) */
 } OpticsTexture;
+
+/* TX_FORMAT0 stores each size minus one. R500 supplies bit 11 of
+ * each dimension separately in TX_FORMAT2, above the explicit pitch. */
+static inline void optics_texture_dimensions(OpticsTexture *t, uint32_t f0, uint32_t f2, int r500) {
+    uint32_t width = f0 & 0x7ff, height = (f0 >> 11) & 0x7ff;
+    if (r500) {
+        if (f2 & (1u << 15))
+            width |= 0x800;
+        if (f2 & (1u << 16))
+            height |= 0x800;
+    }
+    t->width = width + 1;
+    t->height = height + 1;
+    t->pitch = f0 >> 31 ? (f2 & 0x3fff) + 1 : t->width;
+}
 typedef struct {
     uint16_t offset;
     uint8_t components, format;
@@ -38,6 +54,7 @@ typedef struct {
     uint32_t cb_offset, cb_pitch, width, height;
     uint8_t cb_bpp, cb_format, cb_select; /* 1, 2, 4 or 8 bytes per pixel; hand-built draws: 0, 0 */
     uint8_t cb_fp16; /* US_OUT_FMT_0 OUT_FMT is C4_16_FP (18): an ARGB16161616 target holds halves (GL_RGBA16F) */
+    uint8_t cb_out; /* US_OUT_FMT_0 OUT_FMT itself (4:0): the one- and two-component wide forms (frontend_metal.mm) */
     uint8_t cb_rgb10a2; /* OUT_FMT C_2_10_10_10 (13): a 32-bit target holds C0..C2 in 10 bits from bit 0, C3 in 31:30 */
     int32_t scissor[4]; /* x0,y0,x1,y1 exclusive, already clipped to the target */
     uint32_t vte;
@@ -46,8 +63,8 @@ typedef struct {
     PtR2ShaderInterface vi, fi; /* decoded programs, owned by the builder's cache */
     uint64_t pvs_id, us_id; /* program identity (same id = same decoded program) */
     uint32_t pvs_constants, pvs_inputs; /* PVS constant vectors and input vectors read (highest + 1) */
-    /* Initialized PVS prefix: max(1,pvs_constants); unused tail is not part of a snapshot. US is fully initialized. */
-    float pvs_constant[256][4], us_constant[32][4];
+    /* Initialized PVS prefix: max(1,pvs_constants); US prefix: fi.constant_count (32, or 256 for direct RV530). */
+    float pvs_constant[256][4], us_constant[256][4];
     uint32_t inputs; /* PVS input vectors per vertex */
     uint32_t vertices;
     float (*vertex)[OPTICS_DRAW_INPUTS][4];
@@ -140,7 +157,7 @@ typedef struct {
     float fog_color[3], fog_scale, fog_offset;
     uint8_t clip_planes;
     float clip_plane[6][4]; /* VAP_CLIP_CNTL [5:0] (0 with CLIP_DISABLE); clip-space planes, PVS vectors 1024+i */
-    uint8_t flat; /* varyings of colours that GA_COLOR_CONTROL shades FLAT (indices put the provoking vertex first) */
+    uint16_t flat; /* varyings of colours that GA_COLOR_CONTROL shades FLAT (indices put the provoking vertex first) */
     uint8_t rop; /* RB3D_ROPCNTL: 0 off, else 1 + ROP [11:8] (the GL logic op truth table) */
     uint8_t fill; /* GA_POLY_MODE: 0 fill, 1 both faces as lines */
     uint8_t poly_front, poly_back; /* GA_POLY_MODE per face: 0 points, 1 lines, 2 filled (also when off); faces in
@@ -195,6 +212,9 @@ struct OpticsR300State;
 int optics_draw_build(OpticsDraw *, const uint32_t *reg, const struct OpticsR300State *, uint8_t opcode,
                       const uint32_t *payload, uint32_t words, const OpticsAos *, OpticsFetch, void *fetch_context,
                       const char **reason);
+int optics_draw_build_family(OpticsDraw *, const uint32_t *reg, const struct OpticsR300State *, uint8_t opcode,
+                             const uint32_t *payload, uint32_t words, const OpticsAos *, OpticsFetch,
+                             void *fetch_context, int r500, const char **reason);
 /* Apply the R200 unit 0 anisotropic filter after building its translated draw. */
 void optics_draw_r200_sampler(OpticsDraw *, uint32_t txfilter);
 /* The R200 driver's clear quad: its rectangle completed from three corners (draw.c). vf: the packet's VF_CNTL. */

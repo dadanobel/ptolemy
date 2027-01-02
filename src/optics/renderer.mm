@@ -167,7 +167,7 @@ static bool blendValid(const PtR2Route &r) {
 static bool epilogueValid(const PtR2Route &r) {
     if (r.vte > 2 || r.selectVaryings > 1 || r.pad[0] || r.pad[1])
         return false;
-    for (unsigned j = 0; j < 8; j++)
+    for (unsigned j = 0; j < PT_R2_VARYINGS; j++)
         for (unsigned c = 0; c < 4; c++)
             if (r.select[j][c] > 5 || (!r.selectVaryings && !(r.generated >> j & 1) && r.select[j][c]))
                 return false;
@@ -226,7 +226,7 @@ static uint32_t constantBytes(const PtR2ShaderIR *ir) {
 static NSString *varyings(PtR2Route r, bool vertex) {
     NSMutableString *s = [NSMutableString stringWithString:@"struct PtVary {\n"
                                                             "    float4 position [[position]];\n"];
-    for (unsigned i = 0; i < 8; i++)
+    for (unsigned i = 0; i < std::max(8u, (unsigned)r.varyingCount); i++)
         [s appendFormat:@"float4 v%u [[user(v%u), %@]];\n", i, i, r.flat >> i & 1 ? @"flat" : @"center_perspective"];
     if (r.fog)
         [s appendString:@"float pt_fog [[user(fog)]];\n"];
@@ -402,7 +402,7 @@ static NSString *vertexSource(NSString *source, const PtR2ShaderInterface *vi, P
                          "o.position = io.output[%u];\n"
                          "o.position.z = (o.position.z + o.position.w) * 0.5f;\n",
                         r.positionOutput];
-    for (unsigned j = 0; j < 8; j++) {
+    for (unsigned j = 0; j < std::max(8u, (unsigned)r.varyingCount); j++) {
         if (j < r.varyingCount && r.selectVaryings) {
             [s appendFormat:@"o.v%u = float4(", j];
             for (unsigned c = 0; c < 4; c++) {
@@ -804,6 +804,10 @@ struct R2Slice {
     NSMutableArray<PtR2Texture *> *_exports;
     NSMutableDictionary<NSData *, PtR2Program *> *_programs;
     NSMutableDictionary<NSString *, id<MTLLibrary>> *_libraries;
+    // Snow Leopard boot warms a bounded set of pipelines from the last session.
+    // Only _libLock protects this staging table. _programs stays owner-only.
+    NSMutableDictionary<NSData *, id<MTLRenderPipelineState>> *_warmPipelines;
+    uint64_t _warmHits;
     uint64_t _libraryCompiles, _libraryNS, _libraryMaxNS,
             _librarySlow; /* MSL compiled once per source; slow: 50 ms or more */
     /* Libraries compiled in the background for a draw that waits (startLibrariesForPVS): _libLock guards _libraries and
@@ -930,7 +934,29 @@ struct R2Slice {
         }
         _ownerQueue = queue;
     }
-    store_start(device);
+    const char *snow = getenv("PT_RV_METAL");
+    if (snow && !strcmp(snow, "1"))
+        _warmPipelines = [NSMutableDictionary new];
+    __weak PtR2Renderer *weakRenderer = self;
+    store_start(
+            device, _warmPipelines != nil,
+            ^(NSString *source, id<MTLLibrary> library) {
+                PtR2Renderer *renderer = weakRenderer;
+                if (!renderer || !library)
+                    return;
+                std::lock_guard<std::mutex> lock(renderer->_libLock);
+                // Leave room for new libraries. Never evict a foreground compile.
+                if (renderer->_libraries.count < 768 && !renderer->_libraries[source] &&
+                    ![renderer->_pendingSources containsObject:source])
+                    renderer->_libraries[source] = library;
+            },
+            ^(NSData *key, id<MTLRenderPipelineState> pipeline) {
+                PtR2Renderer *renderer = weakRenderer;
+                if (renderer && pipeline) {
+                    std::lock_guard<std::mutex> lock(renderer->_libLock);
+                    renderer->_warmPipelines[key] = pipeline;
+                }
+            });
     return self;
 }
 - (void)adoptOwner {
@@ -1079,7 +1105,7 @@ struct R2Slice {
 static NSString *routeError(id<MTLDevice> device, const PtR2ShaderIR *pvs, const PtR2ShaderInterface *vi,
                             const PtR2ShaderIR *us, const PtR2ShaderInterface *fi, const PtR2Route &r) {
     if (!pvs || !us || !vi || !fi || pvs->stage != PT_R2_SHADER_PVS || us->stage != PT_R2_SHADER_US || pvs->textures ||
-        vi->input_count > 16 || r.vte > 2 || r.varyingCount > 8 || r.positionOutput >= vi->output_count ||
+        vi->input_count > 16 || r.vte > 2 || r.varyingCount > PT_R2_VARYINGS || r.positionOutput >= vi->output_count ||
         r.colorOutput >= fi->output_count || r.colorOutput > 3 || r.colorMask > 15 || r.blend > 3 ||
         (r.blendState && !blendValid(r)) || !epilogueValid(r) || (us->outputs & ~(1u << r.colorOutput)) ||
         !(pvs->outputs & (1u << r.positionOutput)) ||
@@ -1124,7 +1150,7 @@ static MTLCompileOptions *compileOptions() {
 /* The program store: every program Optics prepares is kept as its inputs - both stages' words (decoded again with
  * pt_r2_shader_decode), their interfaces and the route - in ~/Library/Application Support/Ptolemy/optics-programs.bin;
  * at the next start each one's MSL is compiled again in the background (4 at a time, utility QoS) and the libraries are
- * dropped: what stays is Metal's shader cache, so the guest's draw finds its library compiled. After an update of
+ * reused directly on the Snow Leopard Metal path, also warming recent pipeline combinations. After an update of
  * Ptolemy that changes the MSL text, the games played before do not wait for their first compiles again. A seed file
  * beside the engine (optics-programs.bin) adds programs shipped with Ptolemy. The draw path is unchanged. Off with
  * OPTICS_PROGRAM_CACHE=0 (=PATH: another file) and with OPTICS_SHADERS_COLD (first-use tests). */
@@ -1231,11 +1257,42 @@ void store_add(const std::string &rec) {
     if (fwrite(out.data(), 1, out.size(), store_file) == out.size()) /* one write: concurrent engines append whole records */
         fflush(store_file);
 }
+MTLRenderPipelineDescriptor *pipelineDescriptor(id<MTLLibrary> vl, id<MTLLibrary> fl, const PtR2Route &r) {
+    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+    d.label = @"Radeon2 direct US/PVS";
+    d.vertexFunction = [vl newFunctionWithName:@"pt_vertex"];
+    d.fragmentFunction = [fl newFunctionWithName:@"pt_fragment"];
+    d.rasterSampleCount = r.sampleCount;
+    d.depthAttachmentPixelFormat = d.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+    auto c = d.colorAttachments[0];
+    c.pixelFormat = MTLPixelFormatRGBA8Unorm;
+    c.writeMask = (MTLColorWriteMask)((r.colorMask & 1 ? MTLColorWriteMaskRed : 0) |
+                                      (r.colorMask & 2 ? MTLColorWriteMaskGreen : 0) |
+                                      (r.colorMask & 4 ? MTLColorWriteMaskBlue : 0) |
+                                      (r.colorMask & 8 ? MTLColorWriteMaskAlpha : 0));
+    c.blendingEnabled = r.blend != 0 && !r.rop;
+    c.sourceRGBBlendFactor = r.blend == 1 ? MTLBlendFactorSourceAlpha : MTLBlendFactorOne;
+    c.destinationRGBBlendFactor = r.blend == 3 ? MTLBlendFactorOne : MTLBlendFactorOneMinusSourceAlpha;
+    c.sourceAlphaBlendFactor = MTLBlendFactorOne;
+    c.destinationAlphaBlendFactor = c.destinationRGBBlendFactor;
+    if (r.blendState) {
+        uint32_t b = r.blendState;
+        c.blendingEnabled = !r.rop; /* a logic op replaces blending (GL) */
+        c.sourceRGBBlendFactor = (MTLBlendFactor)(b & 15);
+        c.destinationRGBBlendFactor = (MTLBlendFactor)(b >> 4 & 15);
+        c.rgbBlendOperation = (MTLBlendOperation)(b >> 8 & 7);
+        c.sourceAlphaBlendFactor = (MTLBlendFactor)(b >> 12 & 15);
+        c.destinationAlphaBlendFactor = (MTLBlendFactor)(b >> 16 & 15);
+        c.alphaBlendOperation = (MTLBlendOperation)(b >> 20 & 7);
+    }
+    return d;
+}
 /* Once per process: the files' records are known (so they are not written again), and their libraries compile in the
  * background into Metal's cache. */
-void store_start(id<MTLDevice> device) {
+void store_start(id<MTLDevice> device, bool warm, void (^remember)(NSString *, id<MTLLibrary>),
+                 void (^stage)(NSData *, id<MTLRenderPipelineState>)) {
     static std::once_flag once;
-    std::call_once(once, [device] {
+    std::call_once(once, [device, warm, remember, stage] {
         std::string path = store_path();
         if (path.empty()) {
             store_state = -1;
@@ -1263,6 +1320,8 @@ void store_start(id<MTLDevice> device) {
         }
         if (recs.empty())
             return;
+        if (warm)
+            std::reverse(recs.begin(), recs.end());
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
             @autoreleasepool {
                 uint64_t t0 = nowNS();
@@ -1272,6 +1331,11 @@ void store_start(id<MTLDevice> device) {
                 NSMutableSet<NSString *> *done = [NSMutableSet new];
                 std::unique_ptr<PtR2ShaderIR> pvs(new PtR2ShaderIR), us(new PtR2ShaderIR);
                 unsigned compiled = 0, skipped = 0;
+                // Newer records get first choice of the bounded cache. Keep
+                // sources for recent pairs until both libraries have finished.
+                NSMutableDictionary<NSString *, id<MTLLibrary>> *recent = [NSMutableDictionary new];
+                NSMutableArray<NSArray<NSString *> *> *pairs = [NSMutableArray new];
+                NSMutableArray<NSData *> *keys = [NSMutableArray new];
                 for (const std::string &rec : recs) {
                     PtR2Route r;
                     PtR2ShaderInterface vi, fi;
@@ -1281,7 +1345,13 @@ void store_start(id<MTLDevice> device) {
                         skipped++;
                         continue;
                     }
-                    for (NSString *source in @[ vertexSource(vb, &vi, r), fragmentSource(fb, us.get(), &fi, r) ]) {
+                    NSArray *pair = @[ vertexSource(vb, &vi, r), fragmentSource(fb, us.get(), &fi, r) ];
+                    bool candidate = warm && pairs.count < 256;
+                    if (candidate) {
+                        [pairs addObject:pair];
+                        [keys addObject:[NSData dataWithBytes:rec.data() length:rec.size()]];
+                    }
+                    for (NSString *source in pair) {
                         if ([done containsObject:source])
                             continue;
                         [done addObject:source];
@@ -1291,12 +1361,39 @@ void store_start(id<MTLDevice> device) {
                         [device newLibraryWithSource:source
                                              options:o
                                    completionHandler:^(id<MTLLibrary> l, NSError *e) {
-                                       (void)l;
+                                       if (warm && l) {
+                                           remember(source, l);
+                                           if (candidate) {
+                                               @synchronized(recent) {
+                                                   recent[source] = l;
+                                               }
+                                           }
+                                       }
                                        (void)e;
                                        dispatch_semaphore_signal(slots);
                                        dispatch_group_leave(g);
                                    }];
                     }
+                }
+                dispatch_group_wait(g, DISPATCH_TIME_FOREVER);
+                for (NSUInteger i = 0; i < pairs.count; ++i) {
+                    NSData *key = keys[i];
+                    PtR2Route r;
+                    memcpy(&r, key.bytes, sizeof r);
+                    id<MTLLibrary> vl = recent[pairs[i][0]], fl = recent[pairs[i][1]];
+                    if (!vl || !fl)
+                        continue;
+                    MTLRenderPipelineDescriptor *d = pipelineDescriptor(vl, fl, r);
+                    if (!d.vertexFunction || !d.fragmentFunction)
+                        continue;
+                    dispatch_semaphore_wait(slots, DISPATCH_TIME_FOREVER);
+                    dispatch_group_enter(g);
+                    [device newRenderPipelineStateWithDescriptor:d
+                                               completionHandler:^(id<MTLRenderPipelineState> pipeline, NSError *) {
+                                                   stage(key, pipeline);
+                                                   dispatch_semaphore_signal(slots);
+                                                   dispatch_group_leave(g);
+                                               }];
                 }
                 dispatch_group_wait(g, DISPATCH_TIME_FOREVER);
                 fprintf(stderr, "optics: program store: %zu programs (%zu of this machine), %u libraries compiled in the background in %.1f s, %u skipped\n",
@@ -1403,7 +1500,7 @@ void store_start(id<MTLDevice> device) {
     word(key, r.blendState);
     word(key, r.vte);
     word(key, r.selectVaryings);
-    for (unsigned j = 0; j < 8; j++)
+    for (unsigned j = 0; j < PT_R2_VARYINGS; j++)
         for (unsigned c = 0; c < 4; c++)
             word(key, r.select[j][c]);
     for (unsigned j = 0; j < r.varyingCount; j++) {
@@ -1417,8 +1514,9 @@ void store_start(id<MTLDevice> device) {
         word(key, r.attribute[j].format);
         word(key, r.vapSelect[j]);
     }
-    for (uint32_t v : {r.fog, r.fogSelect, r.fogOutput, r.clipPlanes, r.flat, r.rop, r.textureFixed, r.generated,
-                       r.generatedShift, r.discard, r.generatedScale, r.stipple})
+    for (uint32_t v : std::initializer_list<uint32_t>{r.fog, r.fogSelect, r.fogOutput, r.clipPlanes, r.flat, r.rop,
+                                                      r.textureFixed, r.generated, r.generatedShift, r.discard,
+                                                      r.generatedScale, r.stipple})
         word(key, v);
     PtR2Program *cached = _programs[key];
     if (cached)
@@ -1431,10 +1529,15 @@ void store_start(id<MTLDevice> device) {
     uint64_t begin = nowNS();
     os_signpost_id_t sid = os_signpost_id_generate(_log);
     os_signpost_interval_begin(_log, sid, "R2Compile");
-    NSString *vbody = body(pvs, vi, error), *fbody = body(us, fi, error);
-    if (!vbody || !fbody) {
-        os_signpost_interval_end(_log, sid, "R2Compile");
-        return nil;
+    std::string record = store_record(pvs, vi, us, fi, r);
+    id<MTLRenderPipelineState> ready = nil;
+    if (_warmPipelines) {
+        NSData *raw = [NSData dataWithBytes:record.data() length:record.size()];
+        std::lock_guard<std::mutex> lock(_libLock);
+        ready = _warmPipelines[raw];
+        if (ready) {
+            [_warmPipelines removeObjectForKey:raw];
+        }
     }
     PtR2Program *p = [PtR2Program new];
     p->runtime = _runtime;
@@ -1443,72 +1546,59 @@ void store_start(id<MTLDevice> device) {
     p->textureMask = us->textures;
     p->vertexConstantBytes = constantBytes(pvs);
     p->fragmentConstantBytes = constantBytes(us);
-    NSString *vertexMSL = vertexSource(vbody, vi, r), *fragmentMSL = fragmentSource(fbody, us, fi, r);
-    MTLCompileOptions *options = compileOptions();
-    /* Programs that differ only in blend, write mask or other pipeline state have the same vertex or fragment MSL
-     * (Halo compiled 888 programs in 38 s before this); each source is compiled once (a bounded table,
-     * dropped whole like the program cache). Here the caller waits for the compile (startLibrariesForPVS does not). */
-    auto library = [&](NSString *source) -> id<MTLLibrary> {
-        {
-            std::lock_guard<std::mutex> g(_libLock);
-            id<MTLLibrary> l = _libraries[source];
-            if (l)
-                return l;
+    p->pipeline = ready;
+    if (!ready) {
+        NSString *vbody = body(pvs, vi, error), *fbody = body(us, fi, error);
+        if (!vbody || !fbody) {
+            os_signpost_interval_end(_log, sid, "R2Compile");
+            return nil;
         }
-        uint64_t t = nowNS();
-        id<MTLLibrary> l = [_device newLibraryWithSource:source options:options error:error];
-        t = nowNS() - t;
-        _libraryNS += t;
-        _libraryCompiles++;
-        _libraryMaxNS = std::max(_libraryMaxNS, t);
-        _librarySlow += t >= 50000000u;
-        if (l) {
-            std::lock_guard<std::mutex> g(_libLock);
-            if (_libraries.count >= 1024)
-                [_libraries removeAllObjects];
-            _libraries[source] = l;
+        NSString *vertexMSL = vertexSource(vbody, vi, r), *fragmentMSL = fragmentSource(fbody, us, fi, r);
+        MTLCompileOptions *options = compileOptions();
+        /* Programs that differ only in blend, write mask or other pipeline state have the same vertex or fragment MSL
+         * (Halo compiled 888 programs in 38 s before this); each source is compiled once (a bounded table,
+         * dropped whole like the program cache). Here the caller waits for the compile (startLibrariesForPVS does not). */
+        auto library = [&](NSString *source) -> id<MTLLibrary> {
+            {
+                std::lock_guard<std::mutex> g(_libLock);
+                id<MTLLibrary> l = _libraries[source];
+                if (l)
+                    return l;
+            }
+            uint64_t t = nowNS();
+            id<MTLLibrary> l = [_device newLibraryWithSource:source options:options error:error];
+            t = nowNS() - t;
+            _libraryNS += t;
+            _libraryCompiles++;
+            _libraryMaxNS = std::max(_libraryMaxNS, t);
+            _librarySlow += t >= 50000000u;
+            if (l) {
+                std::lock_guard<std::mutex> g(_libLock);
+                if (_libraries.count >= 1024)
+                    [_libraries removeAllObjects];
+                _libraries[source] = l;
+            }
+            return l;
+        };
+        id<MTLLibrary> vl = library(vertexMSL);
+        id<MTLLibrary> fl = vl ? library(fragmentMSL) : nil;
+        if (fl) {
+            MTLRenderPipelineDescriptor *d = pipelineDescriptor(vl, fl, r);
+            p->pipeline = [_device newRenderPipelineStateWithDescriptor:d error:error];
         }
-        return l;
-    };
-    id<MTLLibrary> vl = library(vertexMSL);
-    id<MTLLibrary> fl = vl ? library(fragmentMSL) : nil;
-    if (fl) {
-        MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
-        d.label = @"Radeon2 direct US/PVS";
-        d.vertexFunction = [vl newFunctionWithName:@"pt_vertex"];
-        d.fragmentFunction = [fl newFunctionWithName:@"pt_fragment"];
-        d.rasterSampleCount = r.sampleCount;
-        d.depthAttachmentPixelFormat = d.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
-        auto c = d.colorAttachments[0];
-        c.pixelFormat = MTLPixelFormatRGBA8Unorm;
-        c.writeMask = (MTLColorWriteMask)((r.colorMask & 1 ? MTLColorWriteMaskRed : 0) |
-                                          (r.colorMask & 2 ? MTLColorWriteMaskGreen : 0) |
-                                          (r.colorMask & 4 ? MTLColorWriteMaskBlue : 0) |
-                                          (r.colorMask & 8 ? MTLColorWriteMaskAlpha : 0));
-        c.blendingEnabled = r.blend != 0 && !r.rop;
-        c.sourceRGBBlendFactor = r.blend == 1 ? MTLBlendFactorSourceAlpha : MTLBlendFactorOne;
-        c.destinationRGBBlendFactor = r.blend == 3 ? MTLBlendFactorOne : MTLBlendFactorOneMinusSourceAlpha;
-        c.sourceAlphaBlendFactor = MTLBlendFactorOne;
-        c.destinationAlphaBlendFactor = c.destinationRGBBlendFactor;
-        if (r.blendState) {
-            uint32_t b = r.blendState;
-            c.blendingEnabled = !r.rop; /* a logic op replaces blending (GL) */
-            c.sourceRGBBlendFactor = (MTLBlendFactor)(b & 15);
-            c.destinationRGBBlendFactor = (MTLBlendFactor)(b >> 4 & 15);
-            c.rgbBlendOperation = (MTLBlendOperation)(b >> 8 & 7);
-            c.sourceAlphaBlendFactor = (MTLBlendFactor)(b >> 12 & 15);
-            c.destinationAlphaBlendFactor = (MTLBlendFactor)(b >> 16 & 15);
-            c.alphaBlendOperation = (MTLBlendOperation)(b >> 20 & 7);
-        }
-        p->pipeline = [_device newRenderPipelineStateWithDescriptor:d error:error];
     }
     _compileNS += nowNS() - begin;
     os_signpost_interval_end(_log, sid, "R2Compile");
     if (!p->pipeline)
         return nil;
-    _compiled++;
+    if (ready) {
+        _warmHits++;
+        if (!(_warmHits & (_warmHits - 1)) && getenv("OPTICS_DRAW_LOG"))
+            fprintf(stderr, "optics: reused %llu prewarmed pipelines\n", (unsigned long long)_warmHits);
+    } else
+        _compiled++;
     _programs[[key copy]] = p;
-    store_add(store_record(pvs, vi, us, fi, r));
+    store_add(record);
     return p;
 }
 - (PtR2Target *)targetWidth:(uint32_t)w height:(uint32_t)h samples:(PtR2MsaaInput)input error:(NSError **)error {
@@ -3045,21 +3135,30 @@ void store_start(id<MTLDevice> device) {
     _batchBytes += bytes;
     return r;
 }
-- (NSData *)copyReadback:(PtR2Readback *)r error:(NSError **)error {
+- (const uint8_t *)readbackBytes:(PtR2Readback *)r stride:(size_t *)stride error:(NSError **)error {
     if (![self owner:error] || ![self valid:r ? r->lease : nil error:error])
-        return nil;
+        return NULL;
     if (r->depthPlanes) {
         fail(error, @"Depth readback requires an explicit integer format");
-        return nil;
+        return NULL;
     }
     if (r->status.load(std::memory_order_acquire) != 1) {
         fail(error, @"Readback not successfully completed", 2);
-        return nil;
+        return NULL;
     }
-    NSMutableData *data = [NSMutableData dataWithLength:(size_t)r.width * r.height * 4];
+    *stride = r->rowBytes;
+    return (const uint8_t *)r->lease->buffer.contents;
+}
+- (NSData *)copyReadback:(PtR2Readback *)r error:(NSError **)error {
+    size_t stride;
+    const uint8_t *pixels = [self readbackBytes:r stride:&stride error:error];
+    if (!pixels)
+        return nil;
+    const size_t row = (size_t)r.width * 4;
+    NSMutableData *data = [NSMutableData dataWithLength:row * r.height];
+    uint8_t *out = (uint8_t *)data.mutableBytes;
     for (unsigned y = 0; y < r.height; y++)
-        memcpy((uint8_t *)data.mutableBytes + (size_t)y * r.width * 4,
-               (const uint8_t *)r->lease->buffer.contents + y * r->rowBytes, (size_t)r.width * 4);
+        memcpy(out + y * row, pixels + y * stride, row);
     return data;
 }
 - (PtR2Ticket)commit:(NSError **)error {
@@ -3230,6 +3329,7 @@ void store_start(id<MTLDevice> device) {
         @"renderPasses" : @(_passes),
         @"backpressure" : @(_busy),
         @"programsCompiled" : @(_compiled),
+        @"programsPrewarmed" : @(_warmHits),
         @"compileNS" : @(_compileNS),
         @"librariesCompiled" : @(_libraryCompiles),
         @"libraryNS" : @(_libraryNS),

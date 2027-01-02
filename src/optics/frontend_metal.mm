@@ -29,7 +29,7 @@ extern "C" {
 #include <algorithm>
 #include <time.h>
 #include <cstddef>
-#include <deque>
+#include <list>
 #include <set>
 #include <unordered_map>
 #include <vector>
@@ -73,9 +73,29 @@ enum { COLOUR_FP16 = 26 };
 /* COLOUR_RGB10A2: a 32-bit target drawn with OUT_FMT C_2_10_10_10 - C0, C1, C2 in 10 bits from bit 0 and C3 in 31:30 of
  * a little-endian word (Tiger's GL_RGB10_A2 FBO: red read back as R = 255 of 1023, u195/u202 #22). */
 enum { COLOUR_RGB10A2 = 27 };
+/* The remaining OUT_FMTs of r300_reg.h with components wider than a byte: C_k one after another from byte 0, little-endian.
+ * Snow Leopard's driver draws them for float FBOs, glReadPixels of floats and copies of depth textures. As every other
+ * target they are RGBA8 in Metal: values outside [0,1] clamp. */
+enum {
+    COLOUR_WIDE = 28
+};
+static const struct {
+    uint8_t format, out, comps, kind;
+} colour_wide[] = {/* COLORFORMAT, OUT_FMT, components, kind: 0 unorm16, 1 half, 2 float */
+                   {13, 3, 1, 0}, {6, 4, 2, 0},   {13, 16, 1, 1}, {6, 17, 2, 1},
+                   {6, 19, 1, 2}, {10, 20, 2, 2}, {7, 21, 4, 2}};
+static unsigned colour_wide_size(unsigned f) {
+    return colour_wide[f - COLOUR_WIDE].kind == 2 ? 4 : 2;
+}
 /* Bytes per pixel of a colour format: 8 (the 64-bit ones), 4 (ARGB8888, RGB10A2), 1 (format 9), else 2. */
 static unsigned colour_bytes(unsigned f) {
+    if (f >= COLOUR_WIDE)
+        return colour_wide[f - COLOUR_WIDE].comps * colour_wide_size(f);
     return f == 10 || f == COLOUR_FP16 ? 8 : f == 6 || f == COLOUR_RGB10A2 ? 4 : f == 9 ? 1 : 2;
+}
+/* The same after wide_to_bytes. */
+static unsigned colour_compact(unsigned f) {
+    return f >= COLOUR_WIDE || colour_bytes(f) == 8 ? 4 : colour_bytes(f);
 }
 static unsigned colour_channel(unsigned sel, unsigned k) {
     unsigned s = (sel ? sel : 0x1b) >> (2 * k) & 3;
@@ -83,7 +103,12 @@ static unsigned colour_channel(unsigned sel, unsigned k) {
 } /* RGBA index of C_k */
 static OpticsPixelLayout colour_layout(unsigned f, unsigned sel) {
     OpticsPixelLayout l = {OPTICS_PIXEL_RGBA8, {2, 1, 0, 3}};
-    if (f == 6 || f == 10 || f == COLOUR_FP16 || f == COLOUR_RGB10A2)
+    if (f >= COLOUR_WIDE) {
+        for (unsigned k = 0; k < 4; k++)
+            l.component[k] = k == 3 ? 5 : 4;
+        for (unsigned k = colour_wide[f - COLOUR_WIDE].comps; k--;)
+            l.component[colour_channel(sel, k)] = (uint8_t)k;
+    } else if (f == 6 || f == 10 || f == COLOUR_FP16 || f == COLOUR_RGB10A2)
         for (unsigned k = 0; k < 4; k++)
             l.component[colour_channel(sel, k)] = (uint8_t)k; /* ARGB16161616: its high bytes, compacted first */
     else if (f == 3 || f == 4 || f == 15) {
@@ -103,9 +128,33 @@ static OpticsPixelLayout colour_layout(unsigned f, unsigned sel) {
     }
     return l;
 }
+/* Components the texture's format reads from a surface of colour format f when both mean the same numbers in the same
+ * bytes, else 0: such a texture is a view of the target. The float formats as well: their targets are RGBA8 in Metal
+ * like every other, so a float copy through VRAM holds nothing more (BioShock's scene, read back and expanded on the
+ * CPU several times a picture, ran at 8 pictures/s). */
+static unsigned colour_sampled(unsigned f, const OpticsTexture *t) {
+    if (f >= COLOUR_WIDE) {
+        unsigned kind = colour_wide[f - COLOUR_WIDE].kind, comps = colour_wide[f - COLOUR_WIDE].comps;
+        /* floating 1..6: one, two, four halves; one, two, four floats */
+        return kind && t->floating == (kind == 2 ? 3 : 0) + (comps == 4 ? 3 : comps) ? comps : 0;
+    }
+    return (f == 6 && t->format == 0xc) || (f == 10 && t->format == 0xe) || (f == COLOUR_FP16 && t->floating == 3) ? 4
+                                                                                                                   : 0;
+}
 static void colour_pack(unsigned f, unsigned sel, const uint8_t *p, uint8_t *o) { /* one RGBA8 pixel -> guest bytes */
     auto q = [&](unsigned c, unsigned max) { return ((unsigned)p[c] * max + 127) / 255; };
     unsigned v = 0;
+    if (f >= COLOUR_WIDE) {
+        unsigned size = colour_wide_size(f), kind = colour_wide[f - COLOUR_WIDE].kind;
+        for (unsigned k = 0; k < colour_wide[f - COLOUR_WIDE].comps; k++) {
+            unsigned b = p[colour_channel(sel, k)];
+            float x = b / 255.0f;
+            __fp16 h = (__fp16)x;
+            uint16_t u = (uint16_t)(b * 257);
+            memcpy(o + size * k, kind == 0 ? (const void *)&u : kind == 1 ? (const void *)&h : &x, size);
+        }
+        return;
+    }
     switch (f) {
     case 6:
         for (unsigned k = 0; k < 4; k++)
@@ -147,9 +196,58 @@ static void colour_pack(unsigned f, unsigned sel, const uint8_t *p, uint8_t *o) 
     o[0] = (uint8_t)v;
     o[1] = (uint8_t)(v >> 8);
 }
+/* Pick the common byte layouts once per export. Keeping the channel indices
+ * constant lets Clang vectorize the BGRA swap, including partial row exports. */
+static void colour_pack_rows(unsigned f, unsigned sel, unsigned bpp, const uint8_t *p, uint8_t *out, size_t bytes) {
+    if (f == 6 && sel == 0x39) {
+        memcpy(out, p, bytes);
+        return;
+    }
+    if (f == 6 && (!sel || sel == 0x1b)) {
+        for (size_t i = 0; i < bytes; i += 4) {
+            out[i] = p[i + 2];
+            out[i + 1] = p[i + 1];
+            out[i + 2] = p[i];
+            out[i + 3] = p[i + 3];
+        }
+        return;
+    }
+    for (size_t i = 0, o = 0; o < bytes; i += 4, o += bpp)
+        colour_pack(f, sel, p + i, out + o);
+}
+/* Pack directly from the completed blit. Metal aligns rows to 256 bytes,
+ * independently of the guest pitch. Do not export padding as pixels. */
+static void pack_readback(const Surface &s, const uint8_t *pixels, size_t stride, std::vector<uint8_t> &out) {
+    const size_t row = (size_t)s.width * s.bpp;
+    if (stride == (size_t)s.width * 4) {
+        colour_pack_rows(s.fmt, s.sel, s.bpp, pixels, out.data(), out.size());
+        return;
+    }
+    for (size_t pos = 0; pos < out.size(); pos += row, pixels += stride)
+        colour_pack_rows(s.fmt, s.sel, s.bpp, pixels, out.data() + pos, row);
+}
 /* An 8-byte-per-pixel target's guest bytes -> four bytes a pixel, in place: unorm16 keeps each high byte, halves their
  * value (clamped to [0,1], rounded). */
 static void wide_to_bytes(std::vector<uint8_t> &rows, size_t pixels, unsigned f) {
+    if (f >= COLOUR_WIDE) {
+        unsigned size = colour_wide_size(f), kind = colour_wide[f - COLOUR_WIDE].kind,
+                 comps = colour_wide[f - COLOUR_WIDE].comps;
+        std::vector<uint8_t> out(pixels * 4);
+        for (size_t i = 0; i < pixels; i++)
+            for (unsigned k = 0; k < comps; k++) {
+                const uint8_t *q = &rows[(i * comps + k) * size];
+                float x = q[1] / 255.0f;
+                if (kind == 1) {
+                    __fp16 h;
+                    memcpy(&h, q, 2);
+                    x = (float)h;
+                } else if (kind == 2)
+                    memcpy(&x, q, 4);
+                out[4 * i + k] = (uint8_t)(!(x > 0.0f) ? 0 : x >= 1.0f ? 255 : lrintf(x * 255.0f));
+            }
+        rows.swap(out);
+        return;
+    }
     if (f == COLOUR_RGB10A2) /* C0..C3 bytes, as colour_layout reads them */
         for (size_t i = 0; i < pixels; i++) {
             uint8_t *b = &rows[4 * i];
@@ -203,11 +301,11 @@ static int depth_io() {
 }
 /* Decoded textures by exact source identity; dropped when anything writes their VRAM bytes (CPU, 2D, our write-back,
  * or a draw into an overlapping owned surface). GART-resident textures are kept by identity and content instead, since
- * guest RAM writes do not trap: every use reads and hashes their bytes, which costs far less than an upload (Halo made
+ * guest RAM writes do not trap: every hit compares their current bytes with a snapshot, which costs far less than an upload (Halo made
  * about 1700 GART uploads per second without this). */
 struct Cached {
     uint64_t start, end;
-    uint32_t key[10];
+    uint32_t key[8];
     PtR2Texture *texture;
     PtR2IoToken watch;
 }; /* watch: its source pages */
@@ -284,14 +382,20 @@ static std::vector<float> float_texels(const OpticsTexture *t, const uint8_t *p,
             for (uint32_t x = 0; x < w; x++) {
                 const uint8_t *q = p + lv->offset[l] + (size_t)y * lv->row[l] + (size_t)x * t->bpp;
                 float c[4] = {0, 0, 0, 1};
-                for (unsigned i = 0; i < comps; i++) {
-                    if (k < 3) {
-                        __fp16 h16;
-                        memcpy(&h16, q + 2 * i, 2);
-                        c[i] = (float)h16;
-                    } else
-                        memcpy(&c[i], q + 4 * i, 4);
-                }
+                if (t->floating == 7) { /* Y8X24 */
+                    c[0] = (q[1] | q[2] << 8 | q[3] << 16) / 16777215.0f;
+                    c[1] = q[0] / 255.0f;
+                } else if (t->floating == 8) /* X16 */
+                    c[0] = (q[0] | q[1] << 8) / 65535.0f;
+                else
+                    for (unsigned i = 0; i < comps; i++) {
+                        if (k < 3) {
+                            __fp16 h16;
+                            memcpy(&h16, q + 2 * i, 2);
+                            c[i] = (float)h16;
+                        } else
+                            memcpy(&c[i], q + 4 * i, 4);
+                    }
                 for (int j = 0; j < 4; j++) {
                     unsigned s = t->select[j];
                     out.push_back(s < 4 ? c[s] : s == 4 ? 0.0f : 1.0f);
@@ -301,36 +405,22 @@ static std::vector<float> float_texels(const OpticsTexture *t, const uint8_t *p,
     return out;
 }
 struct TexKey {
-    uint32_t k[10];
+    uint32_t k[8];
     bool operator==(const TexKey &o) const {
         return !memcmp(k, o.k, sizeof k);
     }
-}; /* exact source identity; GART: and content hash */
+}; /* source identity and layout */
 struct TexHash {
     size_t operator()(const TexKey &t) const {
         return std::hash<std::string_view>{}({(const char *)t.k, sizeof t.k});
     }
 };
-static uint64_t content_hash(const uint8_t *p, size_t n) { /* four independent multiply-xor lanes over 8-byte words */
-    const uint64_t m = 0x9e3779b97f4a7c15ull;
-    uint64_t h[4] = {n, n ^ 1, n ^ 2, n ^ 3};
-    size_t i = 0;
-    for (; i + 32 <= n; i += 32)
-        for (int l = 0; l < 4; l++) {
-            uint64_t v;
-            memcpy(&v, p + i + 8 * l, 8);
-            h[l] = (h[l] ^ v) * m;
-            h[l] ^= h[l] >> 29;
-        }
-    for (; i < n; i++)
-        h[0] = (h[0] ^ p[i]) * m;
-    uint64_t r = 0;
-    for (int l = 0; l < 4; l++) {
-        r = (r ^ h[l]) * 0xff51afd7ed558ccdull;
-        r ^= r >> 33;
-    }
-    return r;
-}
+struct GartTexture {
+    PtR2Texture *texture;
+    std::vector<uint8_t> raw;
+    size_t charge;
+    std::list<TexKey>::iterator order;
+};
 const uint64_t GART_LIMIT = 128ull << 20;
 const size_t GART_ENTRIES = 2048;
 struct PendingClear {
@@ -381,6 +471,7 @@ struct Exec {
     PtR2Renderer *renderer = nil;
     dispatch_semaphore_t completed = nil;
     std::vector<Surface> owned;
+    std::vector<uint8_t> exportRows;
     uint64_t committed = 0, finished = 0, next_version = 1,
              published_version = 0; /* renderer ticket sequences; surface versions */
     bool busy = false; /* re-entry guard: our own write-back reaches VRAM through the frontend */
@@ -403,8 +494,8 @@ struct Exec {
      * pending for the buffer's next draw and the access sees VRAM, as with the clear still in the card's ZMASK. */
     uint64_t clear_skips = 0;
     PtR2Texture *absent_texture = nil; /* 1 x 1 (0, 0, 0, 1) for disabled units (draw.h absent) */
-    std::unordered_map<TexKey, PtR2Texture *, TexHash> gart;
-    std::deque<std::pair<TexKey, size_t>> gart_order;
+    std::unordered_map<TexKey, GartTexture, TexHash> gart;
+    std::list<TexKey> gart_order;
     uint64_t gart_bytes = 0, stats_gart_hits = 0; /* GART textures, oldest first */
     std::unordered_map<ProgramKey, PtR2Program *, KeyHash, KeyEq> programs;
     ProgramKey last_key;
@@ -700,7 +791,8 @@ struct Exec {
         if (broken)
             return false;
         NSError *e = nil;
-        NSData *rgba = nil;
+        const uint8_t *rgba = nullptr;
+        size_t stride = 0;
         static const int rate = env("OPTICS_RATE", 0) != 0; /* OPTICS_RATE: where a write-back's time goes */
         uint64_t t0 = rate ? now() : 0, t1 = t0, t2 = t0, t3 = t0, pending = committed - finished;
         /* Only the rows the GPU wrote (draws keep to their scissor): a Mac OS 9 QuickDraw accelerator draws a few rows
@@ -709,7 +801,7 @@ struct Exec {
         uint32_t y0 = 0, rows_n = s.height;
         if (s.aa == 1 && !s.clear && s.dy1 > s.dy0 && s.dy1 - s.dy0 < s.height)
             y0 = s.dy0, rows_n = s.dy1 - s.dy0;
-        PtR2Readback *rb = retry(
+        __attribute__((objc_precise_lifetime)) PtR2Readback *rb = retry(
                 [&] {
                     return owner.on([&] {
                         return rows_n == s.height ? [renderer readback:s.target resolveControl:1 error:&e]
@@ -723,7 +815,7 @@ struct Exec {
             if (drain()) {
                 if (rate)
                     t2 = t3 = now();
-                rgba = owner.on([&] { return [renderer copyReadback:rb error:&e]; });
+                rgba = owner.on([&] { return [renderer readbackBytes:rb stride:&stride error:&e]; });
                 if (rate)
                     t3 = now();
             }
@@ -733,14 +825,18 @@ struct Exec {
             broken = true;
             return false;
         }
-        std::vector<uint8_t> rows((size_t)s.width * rows_n * s.bpp);
-        const uint8_t *p = (const uint8_t *)rgba.bytes;
-        for (size_t i = 0, o = 0; o < rows.size(); i += 4, o += s.bpp)
-            colour_pack(s.fmt, s.sel, p + i, &rows[o]);
+        /* Keep one staging allocation for recurring frame sizes. Take it out
+         * of the pool while the I/O callbacks can re-enter this executor. */
+        std::vector<uint8_t> rows;
+        rows.swap(exportRows);
+        rows.resize((size_t)s.width * rows_n * s.bpp);
+        pack_readback(s, rgba, stride, rows);
         /* The GPU-owned pages receive the export through their captured spans, then open; the clean copy is watched. */
         PtR2IoResult r = rows_n == s.height ? pt_r2_io_write_complete(io(), s.own, rows.data(), rows.size())
                                             : pt_r2_io_write_complete_range(io(), s.own, rows.data(),
                                                                             (size_t)y0 * s.width * s.bpp, rows.size());
+        if (rows.capacity() <= 16 * 1024 * 1024)
+            rows.swap(exportRows);
         s.own = PtR2IoToken{};
         if (r != PT_R2_IO_OK) {
             NSLog(@"optics-frontend: surface write-back at %#llx: %s", (unsigned long long)s.gpu, pt_r2_io_result(r));
@@ -779,10 +875,13 @@ struct Exec {
         MTLClearColor c = MTLClearColorMake((color >> 16 & 255) / 255.0, (color >> 8 & 255) / 255.0,
                                             (color & 255) / 255.0, (color >> 24) / 255.0);
         if (s.fmt != 6 && s.fmt != 10 && s.fmt != COLOUR_FP16) { /* a narrow format's clear value in its own bytes (unverified: the low ones) */
-            const uint8_t b[4] = {(uint8_t)color, (uint8_t)(color >> 8), (uint8_t)(color >> 16),
-                                  (uint8_t)(color >> 24)};
+            std::vector<uint8_t> b(16);
+            for (unsigned i = 0; i < 16; i++)
+                b[i] = (uint8_t)(color >> 8 * (i & 3));
+            if (s.fmt >= COLOUR_WIDE)
+                wide_to_bytes(b, 1, s.fmt); /* a format over 32 bits: the word repeated (exact for zero) */
             uint8_t q[4];
-            if (optics_pixel_reference(colour_layout(s.fmt, s.sel), b, q))
+            if (optics_pixel_reference(colour_layout(s.fmt, s.sel), b.data(), q))
                 c = MTLClearColorMake(q[0] / 255.0, q[1] / 255.0, q[2] / 255.0, q[3] / 255.0);
         }
         static unsigned shown;
@@ -1365,7 +1464,7 @@ struct Exec {
                         return [renderer textureWidth:W
                                                height:H
                                                 bytes:rows.data()
-                                             rowBytes:(size_t)W * (bpp == 8 ? 4 : bpp)
+                                             rowBytes:(size_t)W * colour_compact(fmt)
                                                layout:l
                                                 error:&e];
                     });
@@ -1494,7 +1593,7 @@ struct Exec {
                         return [renderer textureWidth:W
                                                height:H
                                                 bytes:rows.data()
-                                             rowBytes:(size_t)W * (bpp == 8 ? 4 : bpp)
+                                             rowBytes:(size_t)W * colour_compact(fmt)
                                                layout:l
                                                 error:&e];
                     });
@@ -1517,11 +1616,12 @@ struct Exec {
      * not trap. */
     bool write_ram(Surface &s, unsigned endian) {
         NSError *e = nil;
-        NSData *rgba = nil;
-        PtR2Readback *rb = retry(
+        const uint8_t *rgba = nullptr;
+        size_t stride = 0;
+        __attribute__((objc_precise_lifetime)) PtR2Readback *rb = retry(
                 [&] { return owner.on([&] { return [renderer readback:s.target resolveControl:1 error:&e]; }); }, &e);
         if (rb && commit(&e) && drain())
-            rgba = owner.on([&] { return [renderer copyReadback:rb error:&e]; });
+            rgba = owner.on([&] { return [renderer readbackBytes:rb stride:&stride error:&e]; });
         if (!rgba) {
             NSLog(@"optics-frontend: write-back to guest RAM failed: %@",
                   e ? e.localizedDescription : @"GPU batch failed");
@@ -1529,9 +1629,7 @@ struct Exec {
             return false;
         }
         std::vector<uint8_t> rows((size_t)s.width * s.height * s.bpp);
-        const uint8_t *p = (const uint8_t *)rgba.bytes;
-        for (size_t i = 0, o = 0; o < rows.size(); i += 4, o += s.bpp)
-            colour_pack(s.fmt, s.sel, p + i, &rows[o]);
+        pack_readback(s, rgba, stride, rows);
         swap_target(rows.data(), rows.size(), endian);
         busy = true;
         int ok = optics_frontend_gpu_write(dev, s.gpu, rows.data(), rows.size());
@@ -1648,10 +1746,13 @@ struct Exec {
     /* The depth/stencil storage for a draw's ZB_DEPTHOFFSET: found (grown if the draw reaches further) or made, with
      * its pending fast clear applied. */
     Depth *depth_for(const OpticsDraw *d, uint32_t W, uint32_t H, const char **why, int *code) {
-        uint32_t pitch = optics_frontend_register(dev, 0x4f24) & 0x3ffc; /* ZB_DEPTHPITCH */
+        uint32_t zbp = optics_frontend_register(dev, 0x4f24); /* ZB_DEPTHPITCH */
+        uint32_t pitch = zbp & 0x3ffc;
         static const int capacity = env("OPTICS_DEPTH_CAPACITY", 0) != 0;
-        uint32_t layout = optics_frontend_register(dev, 0x4f24);
-        bool linear_io = depth_io() == 2 && optics_depth_bytes(d->depth_clear_format & 15) && !(layout & 0x1f0000);
+        /* Memory layout bits only: macro-tile (16), micro-tile (18:17), endian (20:19).
+         * Low bits [1:0] are toggled per pass by RV530 drivers on the same depth buffer. */
+        uint32_t layout = zbp & 0x1f0000u;
+        bool linear_io = depth_io() == 2 && optics_depth_bytes(d->depth_clear_format & 15) && !layout;
         for (size_t i = 0; depth_io() == 2 && i < depths.size();)
             if (depths[i].zb == d->zb_offset &&
                 (depths[i].layout != layout || depths[i].format != (d->depth_clear_format & 15) ||
@@ -1782,7 +1883,34 @@ struct Exec {
             forget_depth(depths.front());
             depths.erase(depths.begin());
         }
-        unsigned bpp = linear_io ? optics_depth_bytes(d->depth_clear_format & 15) : 4;
+        unsigned bpp = optics_depth_bytes(d->depth_clear_format & 15);
+        if (!bpp)
+            bpp = 4;
+        /* VRAM that an older colour surface held and the driver now uses for depth (a freed texture's place: Cinebench
+         * 11.5, any program that makes framebuffer objects in turn): that surface is written back and let go. Kept, it
+         * looked like the newer owner and the depth was dropped when it was sampled. Only a surface that shares half
+         * of the smaller of the two ranges: heights come from scissors, so neighbours can seem to touch. */
+        if (!linear_io) {
+            uint64_t end = start + (uint64_t)(pitch ? pitch : W) * H * bpp;
+            for (size_t i = 0; i < owned.size();) {
+                uint64_t a = std::max(start, owned[i].start), b = std::min(end, owned[i].end);
+                if (owned[i].gpu == d->cb_offset || b <= a ||
+                    2 * (b - a) < std::min(end - start, owned[i].end - owned[i].start)) {
+                    i++;
+                    continue;
+                }
+                bool ok;
+                @autoreleasepool {
+                    ok = apply_clear(owned[i]) && write_back(owned[i]);
+                }
+                if (!ok) {
+                    *code = failhard(why, "colour export before its VRAM becomes depth", nil);
+                    return nullptr;
+                }
+                forget(owned[i]);
+                owned.erase(owned.begin() + i);
+            }
+        }
         Depth z = {d->zb_offset, start, start + (uint64_t)(pitch ? pitch : W) * H * bpp,
                    pitch,        W,     storage_height,
                    storage,      0,     PtR2IoToken{},
@@ -1858,6 +1986,14 @@ struct Exec {
             return OPTICS_FRAME_FAILED;
         if (!renderer)
             return OPTICS_FRAME_NONE;
+        /* A page flip between two owned buffers of one mode: the picture still being copied is complete, so it is shown.
+         * Dropping it left a game that flips faster than the GPU finishes without any picture. */
+        bool flip = snap && scan_valid && scan_start != start && scan_w == w && scan_h == h && scan_line == line &&
+                    std::any_of(owned.begin(), owned.end(), [&](const Surface &x) {
+                        return x.start == start && x.fmt == 6 && (uint64_t)x.width * 4 == line && x.height >= h;
+                    });
+        if (flip)
+            scan_start = start;
         if (!scan_valid || scan_start != start || scan_w != w || scan_h != h || scan_line != line) {
             /* The batch retains its old snapshot until completion; it must not be labelled as the new mode. */
             snap = nil;
@@ -2039,14 +2175,20 @@ int Exec::draw(const OpticsDraw *d, const char **why) {
             cfmt = COLOUR_FP16; /* a draw that writes no colour may carry another context's output format */
         if (cfmt == 6 && d->cb_rgb10a2 && d->color_mask)
             cfmt = COLOUR_RGB10A2;
+        for (unsigned i = 0; i < sizeof colour_wide / sizeof *colour_wide; i++)
+            if (colour_wide[i].format == cfmt && (cfmt == 7 || (d->color_mask && colour_wide[i].out == d->cb_out))) {
+                cfmt = (uint8_t)(COLOUR_WIDE + i);
+                break;
+            }
         if (!W || !H || W > 8192 || H > 8192)
             return fail(why, "target size", nil);
         bool ram = !optics_frontend_vram_offset(dev, d->cb_offset, &start);
         Surface temp; /* ram: a target in guest RAM (import_ram) */
-        /* 8 varyings (the builder's limit) fit both vertex forms: 8 user varyings in PtVary, the pass-through
-         * route's position + 8 raw attributes (16 slots). Doom 3's interaction draws use all 8. */
+        /* 12 varyings (the builder's limit) fit both vertex forms: 12 user varyings in PtVary, the pass-through
+         * route's position + 12 raw attributes (16 slots). Doom 3's interaction draws use 8, BioShock's more. */
+        static_assert((int)OPTICS_DRAW_VARYINGS == (int)PT_R2_VARYINGS && OPTICS_DRAW_VARYINGS < 16);
         if (d->varyings > OPTICS_DRAW_VARYINGS)
-            return fail(why, "more than 8 varyings", nil);
+            return fail(why, "more than 12 varyings", nil);
         /* 1. The GPU-owned surface for this colour buffer, or a fresh import of the guest bytes. */
         uint8_t aa = d->aa_samples > 1 ? d->aa_samples : 1;
         auto find = [&]() -> Surface * {
@@ -2054,8 +2196,8 @@ int Exec::draw(const OpticsDraw *d, const char **why) {
                 return nullptr;
             for (auto &s : owned)
                 if (s.gpu == d->cb_offset && s.width == W && s.aa == aa && s.height >= H &&
-                    (s.fmt == cfmt || (cfmt == 10 && s.fmt == COLOUR_FP16 && !d->color_mask) ||
-                     (cfmt == 6 && s.fmt == COLOUR_RGB10A2 && !d->color_mask)))
+                    (s.fmt == cfmt ||
+                     (!d->color_mask && s.fmt >= COLOUR_FP16 && colour_bytes(s.fmt) == colour_bytes(cfmt))))
                     return &s;
             return nullptr;
         };
@@ -2171,6 +2313,15 @@ int Exec::draw(const OpticsDraw *d, const char **why) {
                 [textures addObject:[NSNull null]];
                 continue;
             }
+            OpticsTexture deep;
+            if (t->format == 0x1 && !t->cube && !t->depth)
+                for (auto &z : depths)
+                    if (z.zb == t->offset) { /* X16 is a 16-bit depth buffer here: a shadow map needs all its bits */
+                        deep = *t;
+                        deep.floating = 8;
+                        t = &deep;
+                        break;
+                    }
             if (t->absent) {
                 static const uint8_t black[4] = {0, 0, 0, 255};
                 OpticsPixelLayout l = {OPTICS_PIXEL_RGBA8, {0, 1, 2, 3}};
@@ -2191,15 +2342,15 @@ int Exec::draw(const OpticsDraw *d, const char **why) {
             size_t n = texture_levels(t, &lv, optics_frontend_r200(dev));
             uint64_t to;
             if (optics_frontend_vram_offset(dev, t->offset, &to)) {
-                /* A GPU-owned ARGB8888 (ARGB16161616) surface sampled whole as W8Z8Y8X8 (W16Z16Y16X16): a swizzled view of its target, no readback.
+                /* A GPU-owned surface sampled whole in its own format (colour_sampled): a swizzled view of its target, no readback.
                  * Its top-left part (the window server samples a window's visible width of its padded backing
                  * store: 892 of 896, 60 of 64): a GPU copy of that rectangle, also without a readback.
                  * Both views have only level zero. A mip chain needs the owned bytes and the other levels in VRAM. */
                 Surface *src = nullptr;
                 for (auto &s : owned)
                     if (t->levels == 1 && !t->cube && !t->depth && s.gpu == t->offset &&
-                        ((s.fmt == 6 && t->format == 0xc) || (s.fmt == 10 && t->format == 0xe)) &&
-                        t->pitch == s.width && t->width <= s.width && t->height <= s.height) {
+                        colour_sampled(s.fmt, t) && t->pitch == s.width && t->width <= s.width &&
+                        t->height <= s.height) {
                         src = &s;
                         break;
                     }
@@ -2210,8 +2361,8 @@ int Exec::draw(const OpticsDraw *d, const char **why) {
                  * surface at least their height. At most one growth per 500 ms (a CPU write drops the taller surface). */
                 for (auto &s : owned)
                     if (!src && t->levels == 1 && !t->cube && !t->depth && s.gpu == t->offset && s.gpu != d->cb_offset &&
-                        s.aa == 1 && ((s.fmt == 6 && t->format == 0xc) || (s.fmt == 10 && t->format == 0xe)) &&
-                        t->pitch == s.width && t->width <= s.width && t->height > s.height && t->height <= 8192 &&
+                        s.aa == 1 && colour_sampled(s.fmt, t) && t->pitch == s.width && t->width <= s.width &&
+                        t->height > s.height && t->height <= 8192 &&
                         now() - tex_grown_at >= 500 * NSEC_PER_MSEC) {
                         const char *gwhy = nullptr;
                         int gcode = 0;
@@ -2237,7 +2388,10 @@ int Exec::draw(const OpticsDraw *d, const char **why) {
                     uint8_t c[4];
                     uint32_t k = 1u << 31; /* texel component X..W = byte 0..3 = its output select C0..C3 */
                     for (int q = 0; q < 4; q++) {
-                        c[q] = t->select[q] < 4 ? (uint8_t)colour_channel(src->sel, t->select[q]) : t->select[q];
+                        unsigned want = t->select[q];
+                        if (want < 4 && want >= colour_sampled(src->fmt, t))
+                            want = want == 3 ? 5 : 4; /* not stored: reads as 0, W as 1 (float_texels) */
+                        c[q] = (uint8_t)(want < 4 ? colour_channel(src->sel, want) : want);
                         k |= (uint32_t)c[q] << (8 * q);
                     }
                     if (!apply_clear(*src, d->color_clear, d->depth_clear_word, d->depth_clear_format))
@@ -2312,17 +2466,19 @@ int Exec::draw(const OpticsDraw *d, const char **why) {
                     NSLog(@"optics-frontend: large texture %#x %ux%u pitch %u fmt %#x -> target %#x (%ux%u) blend %08x",
                           t->offset, t->width, t->height, t->pitch, t->format, d->cb_offset, W, H, d->blend);
             }
-            uint32_t key[10] = {
+            uint32_t key[8] = {
                     (uint32_t)t->offset,
                     t->width,
                     t->height,
                     t->pitch,
-                    t->format,
+                    t->format | (uint32_t)t->floating << 8,
                     (uint32_t)t->select[0] | t->select[1] << 8 | t->select[2] << 16 | (uint32_t)t->select[3] << 24,
                     (uint32_t)t->linear | (uint32_t)t->levels << 8 | t->depth << 16,
                     (uint32_t)t->layout | (uint32_t)t->swap << 8 | (uint32_t)t->cube << 16 | (uint32_t)t->tile << 24};
-            uint64_t vram_off;
-            int in_vram = optics_frontend_vram_offset(dev, t->offset, &vram_off);
+            // One classification for lookup, byte order and insertion. Offset
+            // zero is valid VRAM, and GART reads have no VRAM offset.
+            uint64_t vram_off = 0;
+            const bool in_vram = optics_frontend_vram_offset(dev, t->offset, &vram_off);
             PtR2Texture *x = nil;
             TexKey tk;
             memcpy(tk.k, key, sizeof key);
@@ -2330,6 +2486,16 @@ int Exec::draw(const OpticsDraw *d, const char **why) {
                 auto hit = cache_index.find(tk);
                 if (hit != cache_index.end())
                     x = hit->second;
+            } else if (auto hit = gart.find(tk); hit != gart.end()) {
+                auto &old = hit->second;
+                if (old.raw.size() == n && optics_frontend_ram_matches(dev, t->offset, old.raw.data(), n)) {
+                    x = old.texture;
+                    stats_gart_hits++;
+                } else {
+                    gart_bytes -= old.charge;
+                    gart_order.erase(old.order);
+                    gart.erase(hit);
+                }
             }
             if (x)
                 stats_texture_hits++;
@@ -2341,19 +2507,11 @@ int Exec::draw(const OpticsDraw *d, const char **why) {
                 busy = false;
                 if (!ok)
                     return fail(why, "texture outside GPU memory", nil);
-                if (!in_vram) { /* the same GART bytes as a kept upload: reuse it */
-                    uint64_t h = content_hash(texels.data(), n);
-                    tk.k[8] = (uint32_t)h;
-                    tk.k[9] = (uint32_t)(h >> 32);
-                    auto hit = gart.find(tk);
-                    if (hit != gart.end()) {
-                        x = hit->second;
-                        stats_texture_hits++;
-                        stats_gart_hits++;
-                        [textures addObject:x];
-                        continue;
-                    }
-                }
+                // Keep exactly the bytes that produced this upload, before
+                // byte swapping or pixel conversion, never a second guest read.
+                std::vector<uint8_t> raw;
+                if (!in_vram && n <= GART_LIMIT)
+                    raw = texels;
                 { /* development, OPTICS_TEXTURE_DUMP=DIR: mipmapped textures' VRAM bytes from TX_OFFSET, as stored (twice the size
                      * texture_levels gives, at least 64 KiB), each name once, at most 3000, to work out the driver's layout of mip levels */
                     static const char *dir = getenv("OPTICS_TEXTURE_DUMP"), *skip = getenv("OPTICS_TEXTURE_DUMP_SKIP");
@@ -2384,8 +2542,7 @@ int Exec::draw(const OpticsDraw *d, const char **why) {
                  * reads its own native bytes - Leopard reads one FBO with swap 1 (glReadPixels, u200 #19, #24) and with
                  * swap 0 (sampled, copied: #3, #8, #11, #32); both work only if VRAM is not swapped. [Inferred from the
                  * drivers' register writes; Leopard uploads textures by 2D blits that swap at the bus.] */
-                uint64_t in_vram;
-                if (!optics_frontend_vram_offset(dev, t->offset, &in_vram))
+                if (!in_vram)
                     optics_texture_unswap(t, texels.data(), n);
                 { /* development, OPTICS_DXT_DUMP=1: raw DXT block bytes (to check a decode against the guest's data) */
                     static const int on = env("OPTICS_DXT_DUMP", 0) != 0;
@@ -2401,8 +2558,9 @@ int Exec::draw(const OpticsDraw *d, const char **why) {
                     }
                 }
                 size_t m = n;
-                if (t->format == 0xe ||
-                    t->format == 0x1) { /* W16Z16Y16X16 and X16 LE: high bytes, in place; every offset and row halves */
+                if (t->format == 0xe || t->format == 0x4 ||
+                    (t->format == 0x1 &&
+                     !t->floating)) { /* W16Z16Y16X16, Y16X16 and X16 LE: high bytes, in place; every offset and row halves */
                     for (size_t i = 0; i < n / 2; i++)
                         texels[i] = texels[2 * i + 1];
                     m = n / 2;
@@ -2508,20 +2666,23 @@ int Exec::draw(const OpticsDraw *d, const char **why) {
                         cache_lo = std::min(cache_lo, c.start);
                         cache_hi = std::max(cache_hi, c.end);
                     }
-                } else { /* budgeted by decoded RGBA8 size */
+                } else { /* budget includes both the decoded texture and original bytes */
                     size_t rgba = 0;
                     for (unsigned k = 0; k < lv.levels; k++)
                         rgba += (size_t)std::max(1u, t->width >> k) * std::max(1u, t->height >> k) * 4 *
                                 (t->cube ? 6 : std::max(1u, t->depth >> k)) * (t->floating ? 4 : 1);
-                    while (!gart_order.empty() &&
-                           (gart_order.size() >= GART_ENTRIES || gart_bytes + rgba > GART_LIMIT)) {
-                        gart.erase(gart_order.front().first);
-                        gart_bytes -= gart_order.front().second;
-                        gart_order.pop_front();
+                    size_t charge = rgba + raw.size();
+                    if (!raw.empty() && charge <= GART_LIMIT) {
+                        while (gart_order.size() >= GART_ENTRIES || gart_bytes + charge > GART_LIMIT) {
+                            auto oldest = gart.find(gart_order.front());
+                            gart_bytes -= oldest->second.charge;
+                            gart.erase(oldest);
+                            gart_order.pop_front();
+                        }
+                        auto order = gart_order.insert(gart_order.end(), tk);
+                        gart.emplace(tk, GartTexture{x, std::move(raw), charge, order});
+                        gart_bytes += charge;
                     }
-                    gart[tk] = x;
-                    gart_order.push_back({tk, rgba});
-                    gart_bytes += rgba;
                 }
             }
             [textures addObject:x];
@@ -2672,7 +2833,8 @@ int Exec::draw(const OpticsDraw *d, const char **why) {
                     PtR2ShaderIO *io = (PtR2ShaderIO *)calloc(1, sizeof(PtR2ShaderIO));
                     PtR2ShaderError er = {};
                     if (io) {
-                        memcpy(io->constant, d->us_constant, sizeof d->us_constant);
+                        uint32_t us_n = d->fi.constant_count ? d->fi.constant_count : 32u;
+                        memcpy(io->constant, d->us_constant, us_n * 16);
                         for (unsigned k = 0; k < d->varyings; k++)
                             memcpy(io->input[d->us_input[k]], vo[0].varying[k], 16);
                     }
@@ -2773,7 +2935,7 @@ int Exec::draw(const OpticsDraw *d, const char **why) {
         if (d->stuff == 2)
             for (unsigned k = 0; k < nv; k++)
                 if (d->stuffed[k]) {
-                    r.generated |= (uint8_t)(1u << k);
+                    r.generated |= (uint16_t)(1u << k);
                     memcpy(r.select[k], d->component[k], 4);
                 }
         r.generatedShift = (uint8_t)(d->stipple_shift[0] | d->stipple_shift[1] << 4);
@@ -3108,7 +3270,8 @@ int Exec::draw(const OpticsDraw *d, const char **why) {
                         return owner.draw(renderer, program, surface->target, vertexData, nvertex, r.stride, index,
                                           nindex, gpu ? &d->pvs_constant[0][0] : zero,
                                           gpu ? std::max(1u, d->pvs_constants) * 16 : sizeof zero,
-                                          &d->us_constant[0][0], sizeof d->us_constant,
+                                          &d->us_constant[0][0],
+                                          (d->fi.constant_count ? d->fi.constant_count : 32u) * 16,
                                           (NSArray<PtR2Texture *> *)textures, linear, raster, &e);
                     },
                     &e))
@@ -3265,6 +3428,18 @@ void x_status(void *o, PtRadeon *, OpticsStatus *s) {
             at(x)->owner.on([&] { optics_status_renderer(s, x->renderer); });
         }
 }
+}
+void *optics_metal_create_prepared(PtRadeon *d) {
+    Exec *x = (Exec *)x_create(d);
+    @autoreleasepool {
+        NSError *error = nil;
+        if (!x->ensure(&error)) {
+            NSLog(@"optics-frontend: early Metal setup failed, retrying on first draw: %@", error);
+            x_destroy(x, d);
+            return x_create(d);
+        }
+    }
+    return x;
 }
 static int x_compiling(void *o) {
     Exec *x = (Exec *)o;

@@ -9,13 +9,26 @@ rm -rf build/Ptolemy.app
 mkdir -p build/product/modules build/Ptolemy.app/Contents/MacOS build/Ptolemy.app/Contents/Resources
 # About Ptolemy and its puzzle: Objective-C shared with the engine and Ptolemy Tools (guest/agent/about.h).
 clang -x objective-c -fobjc-arc -O2 -Wall -Wextra -Werror -target arm64-apple-macos15 -c guest/agent/about.h -o build/product/about.o
-swiftc -swift-version 5 -target arm64-apple-macos15 -O -module-cache-path "$PWD/build/product/modules" \
+snow_flags=
+if [ "${PT_XNU_PRIMARY:-0}" = 1 ]; then snow_flags='-D SNOW_PRIMARY'; fi
+swiftc $snow_flags -swift-version 5 -target arm64-apple-macos15 -O -module-cache-path "$PWD/build/product/modules" \
     product/InstallCore.swift product/Launcher.swift product/PtolemyApp.swift product/SelfTest.swift product/Snapshot.swift \
     product/main.swift build/product/about.o \
     -framework AppKit -framework CryptoKit -framework IOKit -framework DiskArbitration \
     -o build/Ptolemy.app/Contents/MacOS/Ptolemy
 cp -R product/Resources/*.lproj build/Ptolemy.app/Contents/Resources/
-cp product/Info.plist build/Ptolemy.app/Contents/Info.plist
+cp -X product/Info.plist build/Ptolemy.app/Contents/Info.plist
+if [ -n "${PT_PRODUCT_BUNDLE_ID:-}" ]; then
+    plutil -replace CFBundleIdentifier -string "$PT_PRODUCT_BUNDLE_ID" build/Ptolemy.app/Contents/Info.plist
+fi
+# PT_XNU_PRIMARY=1 adds the experimental Snow Leopard machines (experimental/intel): their viewer and guest tools.
+if [ "${PT_XNU_PRIMARY:-0}" = 1 ]; then
+    sh experimental/intel/build-native-snow.sh --product build/Ptolemy.app/Contents/MacOS
+    mv build/Ptolemy.app/Contents/MacOS/guest-share build/Ptolemy.app/Contents/Resources/guest-share
+    if [ -f build/Ptolemy.app/Contents/MacOS/ptvideo.zip ]; then
+        mv build/Ptolemy.app/Contents/MacOS/ptvideo.zip build/Ptolemy.app/Contents/Resources/
+    fi
+fi
 # The build's label in the launcher's title ("dev8", "rc1"), when given.
 if [ -n "${PT_PRODUCT_LABEL:-}" ]; then plutil -replace PtolemyBuildLabel -string "$PT_PRODUCT_LABEL" build/Ptolemy.app/Contents/Info.plist; fi
 icons=assets   # the icon and launcher art: assets/ in the repository
@@ -31,7 +44,7 @@ if test -f "$icons/app-icon-macos-1024.png"; then
     rm -rf "$tmp"
 fi
 # The pane's brushed metal (assets/launcher-art.py) and the systems' emblems (from the Ptolemy design kit).
-for f in launcher-metal.jpg guest-tiger.png guest-leopard.png guest-panther.png guest-jaguar.png guest-puma.png guest-cheetah.png guest-mac-os-9.png; do
+for f in launcher-metal.jpg guest-snow-leopard.png guest-tiger.png guest-leopard.png guest-panther.png guest-jaguar.png guest-puma.png guest-cheetah.png guest-mac-os-9.png; do
     if test -f "$icons/$f"; then cp -X "$icons/$f" build/Ptolemy.app/Contents/Resources/; fi
 done
 # Private build inputs only; release packets contain no firmware, guest binary or image.
@@ -53,6 +66,9 @@ fi
 if [ -n "${PT_PRODUCT_DOCK:-}" ]; then cp -X "$PT_PRODUCT_DOCK" build/Ptolemy.app/Contents/Resources/PtolemyDock.bin; fi
 # The program store's seed (renderer.mm): the system's own Optics programs, compiled in the background at the first start.
 if [ -n "${PT_PRODUCT_SEED:-}" ]; then cp -X "$PT_PRODUCT_SEED" build/Ptolemy.app/Contents/Resources/optics-programs.bin; fi
+# On exFAT, Finder metadata sidecars inside MacOS are treated as unsigned
+# nested code. Remove them only from the freshly assembled product.
+find build/Ptolemy.app -type f -name '._*' -delete
 codesign --force --sign - build/Ptolemy.app
 if [ "${1:-}" = --test ]; then build/Ptolemy.app/Contents/MacOS/Ptolemy --self-test; fi
 # --snapshot DIR: the launcher's states as PNG files, drawn off screen (product/Snapshot.swift).

@@ -60,8 +60,19 @@ typedef enum {
     PT_R2_HALF,
     PT_R2_OUTPUT,
     PT_R2_ALT_TEMP,
-    PT_R2_ADDR /* the PVS address register A0 (a destination only; read through `relative`) */
+    PT_R2_ADDR, /* the PVS address register A0 (a destination only; read through `relative`) */
+    PT_R2_R500_INLINE
 } PtR2ShaderBank;
+
+/* Internal word image for unscaled RV530 programs, followed by two
+ * reserved words and six words per instruction. The jump address of a
+ * flow control instruction counts from the first instruction of the
+ * image, wherever the program lies in the code memory (r300_state.c). */
+#define PT_R2_R500_US 0x52563533u
+static inline uint32_t pt_r2_r500_inline_bits(unsigned value) {
+    /* Unsigned 4:3 floating point, exponent bias 7. */
+    return ((120u + (value >> 3)) << 23) | ((value & 7) << 20);
+}
 /* relative: 0 absolute; 1-4 the index is index + A0.xyzw[relative - 1] (PVS constants only; outside 0..255 reads 0). */
 typedef struct {
     uint8_t type, bank, index, swizzle[4], absolute, negate, relative;
@@ -106,7 +117,10 @@ typedef enum {
     /* ME_EXP_BASE2_DX (2^floor(A), A > 128 ? 0 : frac(A), 2^A, 1) and ME_LOG_BASE2_DX (exponent of |A|, its mantissa in
      * [1,2), log2|A|, 1; A = 0: -FLT_MAX, 1, -FLT_MAX, 1) of the W operand (R5xx Acceleration 1.5, 7.x math engine). */
     PT_R2_OP_EXP_DX,
-    PT_R2_OP_LOG_DX
+    PT_R2_OP_LOG_DX,
+    PT_R2_OP_DDX,
+    PT_R2_OP_DDY,
+    PT_R2_OP_MUX_EQ
 } PtR2ShaderOp;
 typedef struct {
     PtR2ShaderOperand rgb_source[3], alpha_source[3];
@@ -116,6 +130,9 @@ typedef struct {
     uint8_t rgb_clamp, alpha_clamp;
     uint8_t rgb_temp, rgb_mask, rgb_output, rgb_output_mask;
     uint8_t alpha_temp, alpha_mask, alpha_output, alpha_output_mask, depth_mask;
+    /* R500 ALU result (US_ALU_RGB_INST ALU_WMASK): result_write keeps "value op 0" for the flow control steps
+     * after it; the value is the alpha result (result_alpha) or the red one, op 0 ==, 1 <, 2 >=, 3 !=. */
+    uint8_t result_write, result_alpha, result_op;
 } PtR2ShaderUS;
 /* A dual-math step (dual_op != NOP) also runs a math op on arg[2] (lanes x, y: its two scalar operands) into
  * lane dual_lane of alternate temporary dual_dst; both halves read the registers as they were before the step. */
@@ -127,8 +144,17 @@ typedef struct {
 typedef enum {
     PT_R2_STEP_US = 1,
     PT_R2_STEP_TEX,
-    PT_R2_STEP_PVS
+    PT_R2_STEP_PVS,
+    PT_R2_STEP_FLOW
 } PtR2ShaderStepKind;
+/* R500 flow control, structured: the steps between IF and its ELSE or ENDIF run when the ALU result is true
+ * (IF) or false (IF_NOT), those between ELSE and ENDIF otherwise. The decoder only yields balanced nests. */
+typedef enum {
+    PT_R2_FLOW_IF = 1,
+    PT_R2_FLOW_IF_NOT,
+    PT_R2_FLOW_ELSE,
+    PT_R2_FLOW_ENDIF
+} PtR2ShaderFlow;
 typedef struct {
     uint32_t word;
     uint8_t kind;
@@ -138,6 +164,9 @@ typedef struct {
         struct {
             uint8_t op, src, dst, unit;
         } tex;
+        struct {
+            uint8_t op;
+        } flow;
     } u;
 } PtR2ShaderStep;
 typedef struct {
@@ -146,6 +175,18 @@ typedef struct {
     uint32_t words[PT_R2_SHADER_WORDS];
     PtR2ShaderStep step[PT_R2_SHADER_STEPS];
 } PtR2ShaderIR;
+
+/* A single CPU invocation or compute test has no fragment quad. */
+static inline int pt_r2_shader_needs_quad(const PtR2ShaderIR *p) {
+    if (p->stage != PT_R2_SHADER_US)
+        return 0;
+    for (unsigned k = 0; k < p->step_count; ++k) {
+        const PtR2ShaderStep *s = &p->step[k];
+        if (s->kind == PT_R2_STEP_US && (s->u.us.rgb_op == PT_R2_OP_DDX || s->u.us.rgb_op == PT_R2_OP_DDY))
+            return 1;
+    }
+    return 0;
+}
 
 typedef struct {
     uint32_t abi, input_count, output_count, constant_count;

@@ -37,6 +37,14 @@ typedef struct {
      * then take the device lock themselves, and irq/ram_written may be called from that thread. Zero: the CP runs on
      * the caller (deterministic directed tests and trace replay). */
     int cp_thread;
+    /* Optional synchronous PCIe aperture. Return 0 outside, -1 on fault,
+     * 1 for a mapped 4 KiB page in ram. Called under the frontend lock. */
+    int (*pcie_page)(void *, const uint8_t *vram, size_t bytes, uint64_t gpu, int write, uint64_t *offset);
+    /* A presenter that redraws the hardware cursor independently can reuse
+     * the previous immutable 32-bit CPU frame when every pixel matches. */
+    int reuse_static_scanout;
+    /* A native frame of a GPU-owned scanout starts when the command ring drains, not at the next display poll. */
+    int publish_on_drain;
 } PtRadeonConfig;
 typedef struct {
     void *metal_buffer;
@@ -56,8 +64,8 @@ void pt_radeon_config(PtRadeon *, const uint8_t pci[256], const PtAgp *);
 int pt_radeon_mmio(PtRadeon *, uint32_t offset, uint8_t *, unsigned, int write);
 int pt_radeon_vram(PtRadeon *, uint32_t offset, uint8_t *, unsigned, int write);
 int pt_radeon_port(PtRadeon *, unsigned port, uint8_t *, unsigned, int write);
-/* Returns when the next call is due, guest time: in a millisecond while the CP has work or waits, or a frame is to be
- * published; otherwise at the next 60 Hz event (vertical blank, scanout publication). */
+/* Next service deadline in guest time. Check pending work in 1 ms. Otherwise
+ * poll scanout up to four times per 60 Hz refresh, including vertical blank. */
 uint64_t pt_radeon_service(PtRadeon *, uint64_t guest_ns);
 /* CPU owner: one line of executed/refused work, fences, frames and failures (at exit). */
 void pt_radeon_stats(PtRadeon *, FILE *);
@@ -75,6 +83,10 @@ int pt_radeon_frame_acquire(PtRadeon *, PtRadeonFrame *);
  * pixels, 0x00RRGGBB in host words, copied and published as one frame per call. NULL gives the monitor back to the
  * Radeon's scanout. */
 void pt_radeon_monitor(PtRadeon *, const uint32_t *pixels, unsigned width, unsigned height);
+/* Any thread: the oldest frame published after that one, or the newest when there is none (or after a reset). */
+int pt_radeon_frame_acquire_after(PtRadeon *, PtGpuTicket after, PtRadeonFrame *);
+/* Any thread: one more reference to a frame the caller holds, released separately. 0: not held. */
+int pt_radeon_frame_retain(PtRadeon *, const PtRadeonFrame *);
 void pt_radeon_frame_release(PtRadeon *, const PtRadeonFrame *);
 /* CPU stopped, UI detached, final UI submission drained before close. */
 void pt_radeon_close(PtRadeon *);

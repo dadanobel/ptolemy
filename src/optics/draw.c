@@ -376,23 +376,30 @@ static unsigned bank_used(const PtR2ShaderIR *ir, unsigned bank) {
 /* The decoded vertex (PVS) or fragment (US) program in the registers now: the last one again while its state is
  * unchanged, else one of the 16 kept for its stage, else decoded now. Its id, constants and inputs come back too. */
 static const PtR2ShaderIR *program(const struct OpticsR300State *st, PtR2ShaderStage stage, uint64_t *id,
-                                   unsigned *constants, unsigned *inputs, const char **reason) {
+                                   unsigned *constants, unsigned *inputs, uint32_t *slots, const char **reason) {
     unsigned k = stage == PT_R2_SHADER_PVS;
     uint64_t g = optics_r300_generation(st, stage);
     const Program *hit = NULL;
-    if (last[k] && last_state[k] == st && last_generation[k] == g)
+    if (!slots && last[k] && last_state[k] == st && last_generation[k] == g)
         hit = last[k];
     else {
         static OpticsR300Program p;
-        if (optics_r300_program(st, stage, &p) != OPTICS_STATE_OK) {
-            refuse(reason, k ? "PVS program state incomplete" : "US program state incomplete");
+        OpticsStateResult state = optics_r300_program(st, stage, &p);
+        if (state != OPTICS_STATE_OK) {
+            refuse(reason, k                                   ? "PVS program state incomplete"
+                           : state == OPTICS_STATE_UNSUPPORTED ? "unsupported US instruction or code range"
+                                                               : "US program state incomplete");
+            return NULL;
+        }
+        if (slots && !optics_r500_pack_inputs(&p, slots)) {
+            refuse(reason, "RV530 vertex stream and shader need more than sixteen inputs");
             return NULL;
         }
         /* US_CODE_OFFSET's ALU_OFFSET (5:0) and TEX_OFFSET (17:13) only place the program in the US instruction
          * memory; the captured words are its active ranges and node addresses are relative to them. Without them one
          * program at another place is the same program (with them Doom 3 gave 1 082 US ids and filled the Metal
          * program cache). */
-        if (!k && p.count > 2) {
+        if (!k && p.count > 2 && p.words[0] != PT_R2_R500_US) { /* an RV530 image has no such word */
             p.words[2] &= ~(63u | 31u << 13);
             pt_r2_shader_us_canonical(p.words, p.count); /* nor do instructions the nodes do not run make another program */
         }
@@ -429,15 +436,16 @@ static const PtR2ShaderIR *program(const struct OpticsR300State *st, PtR2ShaderS
                 /* the reason, not just "not decodable", in every session log; 32 programs at most */
                 if (shown < 32) {
                     shown++;
-                    fprintf(stderr, "optics-draw: %s: %s (word %u: %08x)\n", c->fail, e.reason, e.word,
-                            e.raw_count ? e.raw[0] : 0u);
+                    fprintf(stderr, "optics-draw: %s: %s (word %u: %08x %08x %08x)\n", c->fail, e.reason, e.word,
+                            e.raw_count ? e.raw[0] : 0u, e.raw_count > 1 ? e.raw[1] : 0u,
+                            e.raw_count > 2 ? e.raw[2] : 0u);
                 }
             }
             c->constants = c->fail ? 0 : bank_used(&c->ir, PT_R2_CONSTANT);
             c->inputs = c->fail ? 0 : bank_used(&c->ir, PT_R2_INPUT);
             hit = c;
         }
-        last[k] = hit;
+        last[k] = slots ? NULL : hit;
         last_state[k] = st;
         last_generation[k] = g;
     }
@@ -552,7 +560,7 @@ void optics_draw_r200_rect(OpticsDraw *d, uint32_t vf) {
  * programs, constants, textures, blending, depth and stencil, vertices and indices. 0: refused, with the reason. */
 static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR300State *st, uint8_t opcode,
                       const uint32_t *payload, uint32_t words, const OpticsAos *aos, OpticsFetch fetch,
-                      void *fetch_context, uint32_t **order, uint32_t *lowest, const char **reason) {
+                      void *fetch_context, int r500, uint32_t **order, uint32_t *lowest, const char **reason) {
     /* Constants are filled below; do not clear 4.5 KiB that this draw will not read. */
     memset(d, 0, offsetof(OpticsDraw, pvs_constant));
     memset((uint8_t *)d + offsetof(OpticsDraw, inputs), 0, sizeof *d - offsetof(OpticsDraw, inputs));
@@ -568,11 +576,11 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
         return refuse(reason, "array draw without 3D_LOAD_VBPNTR arrays");
     /* Colour target: COLORFORMAT (r300_reg.h) 3 ARGB1555, 4 RGB565, 6 ARGB8888, 9 I8, 10 ARGB16161616, 13 UV88, 15 ARGB4444.
      * Tiger 10.4's Core Image renders into ARGB16161616 intermediates (Preview); SimCity 4 draws its city map into
-     * formats 15 and 13. Approximation: every format is rendered at 8 bits per channel and converted at import and
+     * formats 15 and 13; Snow Leopard's float FBOs and depth copies use 7, ARGB32323232. Approximation: every format is rendered at 8 bits per channel and converted at import and
      * write-back (OPTICS_APPROX_WIDE: no quantization between draws into a narrow target); use a matching Metal target when
      * banding or blending shows the difference. */
     uint32_t pitch = R(RB3D_COLORPITCH0), format = pitch >> 21 & 15;
-    static const uint8_t cbytes[16] = {0, 0, 0, 2, 2, 0, 4, 0, 0, 1, 8, 0, 0, 2, 0, 2};
+    static const uint8_t cbytes[16] = {0, 0, 0, 2, 2, 0, 4, 16, 0, 1, 8, 0, 0, 2, 0, 2};
     if (!cbytes[format]) {
         static char text[16][40];
         if (!text[format][0])
@@ -642,6 +650,7 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
     d->cb_format = (uint8_t)format;
     d->cb_select = (uint8_t)(R(US_OUT_FMT_0) >> 8);
     d->cb_fp16 = (R(US_OUT_FMT_0) & 31) == 18; /* r300_reg.h R300_US_OUT_FMT_C4_16_FP (Leopard: 0x3912, u195 #8) */
+    d->cb_out = (uint8_t)(R(US_OUT_FMT_0) & 31);
     d->cb_rgb10a2 = (R(US_OUT_FMT_0) & 31) == 13; /* C_2_10_10_10: Tiger's GL_RGB10_A2 FBO, 0x390d (u202 #22) */
     d->cb_endian = (uint8_t)(pitch >> 19 & 3);
     /* Fixed-function units (draw.h). FG_FOG_BLEND bit 0 enable; FG_FOG_COLOR_R/G/B 10-bit; GA_FOG_SCALE/OFFSET floats;
@@ -751,8 +760,10 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
     if (!d->cb_pitch)
         return refuse(reason, "zero colour pitch");
     uint32_t tl = R(SC_SCISSORS_TL), br = R(SC_SCISSORS_BR);
-    int32_t x0 = (int32_t)(tl & 0x1fff) - SCISSOR_OFFSET, y0 = (int32_t)(tl >> 13 & 0x1fff) - SCISSOR_OFFSET;
-    int32_t x1 = (int32_t)(br & 0x1fff) - SCISSOR_OFFSET + 1, y1 = (int32_t)(br >> 13 & 0x1fff) - SCISSOR_OFFSET + 1;
+    /* RV530 uses framebuffer coordinates without the R300 origin bias. */
+    int32_t bias = r500 ? 0 : SCISSOR_OFFSET;
+    int32_t x0 = (int32_t)(tl & 0x1fff) - bias, y0 = (int32_t)(tl >> 13 & 0x1fff) - bias;
+    int32_t x1 = (int32_t)(br & 0x1fff) - bias + 1, y1 = (int32_t)(br >> 13 & 0x1fff) - bias + 1;
     if (x0 < 0)
         x0 = 0;
     if (y0 < 0)
@@ -840,6 +851,17 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
      * pass-through PVS program (output k = input k), so every executor runs one program form. */
     int bypass = R(VAP_CNTL_STATUS) >> 8 & 1;
     unsigned pvs_constants = 0, us_constants, pvs_inputs = 16, us_inputs;
+    uint32_t slots = 0;
+    if (r500 && !bypass) {
+        for (unsigned i = 0; i < 16; i++) {
+            unsigned desc = R(VAP_PROG_STREAM_CNTL_0 + 4 * (i / 2)) >> (16 * (i & 1));
+            slots |= 1u << (desc >> 8 & 31);
+            if (desc & 0x2000)
+                break;
+        }
+        if (!(slots >> 16))
+            slots = 0;
+    }
     if (bypass) {
         static PtR2ShaderIR *pass16;
         if (!pass16 && (pass16 = malloc(sizeof *pass16)) && !optics_draw_passthrough(16, pass16)) {
@@ -850,9 +872,10 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
             return refuse(reason, "PVS bypass program");
         d->pvs = pass16;
         d->pvs_id = 1;
-    } else if (!(d->pvs = program(st, PT_R2_SHADER_PVS, &d->pvs_id, &pvs_constants, &pvs_inputs, reason)))
+    } else if (!(d->pvs = program(st, PT_R2_SHADER_PVS, &d->pvs_id, &pvs_constants, &pvs_inputs, slots ? &slots : NULL,
+                                  reason)))
         return 0;
-    if (!(d->us = program(st, PT_R2_SHADER_US, &d->us_id, &us_constants, &us_inputs, reason)))
+    if (!(d->us = program(st, PT_R2_SHADER_US, &d->us_id, &us_constants, &us_inputs, NULL, reason)))
         return 0;
     d->pvs_constants = pvs_constants;
     d->pvs_inputs = pvs_inputs;
@@ -876,6 +899,8 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
             by_dst = v && atoi(v) != 0;
         }
         unsigned dst = s >> 8 & 31;
+        if (slots)
+            dst = __builtin_popcount(slots & ((1u << dst) - 1));
         if (bypass && !by_dst) {
             unsigned k = 0;
             while (k < ns && field[k] != dst)
@@ -1236,6 +1261,14 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
      * and RS_IP7 takes S, T, R from texture components 0-2 (Unverified: that is colour 2). Applied only where a texture
      * pointer reaches past the texture coordinates (otherwise refused), so no other draw changes. */
     uint32_t f0 = R(VAP_OUT_VTX_FMT_0), f1 = R(VAP_OUT_VTX_FMT_1);
+    /* RV530 bypass can omit the PVS output texture widths. For one
+     * texture vector after position, RS_COUNT gives its scalar count.
+     * WindowServer also sends XY and a padding scalar for a point
+     * with GB_ENABLE.POINT_STUFF and TEX0_SOURCE. In that case the
+     * rasterizer supplies S,T from GA_POINT, not the second vector. */
+    bool point_tex0 = d->sprite && (R(0x4008) & 0x10001) == 0x10001;
+    if (r500 && bypass && !point_tex0 && vectors == 2 && f0 == 1 && !f1 && (R(RS_COUNT) & 127) <= 4)
+        f1 = R(RS_COUNT) & 127;
     d->diag_out_fmt[0] = f0;
     d->diag_out_fmt[1] = f1;
     if (!(f0 & 1))
@@ -1280,6 +1313,16 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
         }
     }
     for (unsigned i = 0, n = (R(RS_INST_COUNT) & 15) + 1; i < n; i++) {
+        if (r500) {
+            uint32_t in = R(0x4320 + 4 * i), ip = R(0x4074 + 4 * (in & 15));
+            if (in & 16)
+                for (unsigned c = 0; c < 4; c++) {
+                    unsigned q = ip >> (6 * c) & 63;
+                    if (q < 62 && q + 1 > reach)
+                        reach = q + 1;
+                }
+            continue;
+        }
         uint32_t in = R(RS_INST_0 + 4 * i), ip = R(RS_IP_0 + 4 * (in & 7));
         if (in >> 3 & 1)
             for (unsigned c = 0; c < 4; c++)
@@ -1310,20 +1353,31 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
     /* RS: instruction i routes a texture interpolator and/or a colour interpolator into US temporaries. */
     unsigned ninst = (R(RS_INST_COUNT) & 15) + 1;
     for (unsigned i = 0; i < ninst; i++) {
-        uint32_t inst = R(RS_INST_0 + 4 * i);
+        uint32_t inst = R((r500 ? 0x4320 : RS_INST_0) + 4 * i);
         for (int tex = 1; tex >= 0; tex--) {
             int write = tex ? inst >> 3 & 1 : inst >> 14 & 1;
             unsigned ip = tex ? inst & 7 : inst >> 11 & 7, addr = tex ? inst >> 6 & 31 : inst >> 17 & 31;
+            if (r500) {
+                write = tex ? inst >> 4 & 1 : inst >> 16 & 3;
+                ip = tex ? inst & 15 : inst >> 12 & 15;
+                addr = (inst >> (tex ? 5 : 18)) & 127;
+                if (write && (write != 1 || addr >= 31))
+                    return refuse(reason, "unsupported RV530 interpolator destination");
+            }
             if (!write)
                 continue;
             if (d->varyings == OPTICS_DRAW_VARYINGS)
-                return refuse(reason, "more than 8 rasterized varyings");
-            uint32_t ipv = R(RS_IP_0 + 4 * ip);
+                return refuse(reason, "more than 12 rasterized varyings");
+            uint32_t ipv = R((r500 ? 0x4074 : RS_IP_0) + 4 * ip);
             unsigned k = d->varyings;
             if (tex) {
                 unsigned ptr = ipv & 63, out = ~0u;
                 for (unsigned c = 0; c < 4; c++) {
                     unsigned sel = ipv >> (13 + 3 * c) & 7;
+                    if (r500) {
+                        ptr = ipv >> (6 * c) & 63;
+                        sel = ptr >= 62 ? ptr - 58 : 0;
+                    }
                     if (sel < 4 && ptr + sel >= nscal) {
                         /* Unverified: a component past the VAP output reads as GL's default texture coordinate (0,0,0,1).
                          * Some of Halo's fragment programs read texture coordinates 5 and 6 that the vertex program
@@ -1351,6 +1405,8 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
                 }
                 d->pvs_output[k] = (uint8_t)out;
             } else {
+                if (r500)
+                    ipv >>= 18;
                 unsigned cp = ipv >> 6 & 7, fmt = ipv >> 9 & 15;
                 static const int8_t table[16][4] = {{0, 1, 2, 3}, {0, 1, 2, 4}, {0, 1, 2, 5}, {0},
                                                     {4, 4, 4, 3}, {4, 4, 4, 4}, {4, 4, 4, 5}, {0},
@@ -1382,7 +1438,7 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
                 for (unsigned c = 0; c < 4; c++)
                     d->component[k][c] = (uint8_t)table[fmt][c];
                 if (reads && cp < 4 && (R(0x4278) >> (4 * cp) & 3) == 1 && !d->sprite && !d->lines)
-                    d->flat |= (uint8_t)(1u << k);
+                    d->flat |= (uint16_t)(1u << k);
             }
             d->us_input[k] = (uint8_t)addr;
             d->varyings++;
@@ -1403,27 +1459,40 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
     for (unsigned k = 0; k < d->varyings; k++)
         if (d->us_input[k] + 1u > fin)
             fin = d->us_input[k] + 1u;
+    int rv530_direct = r500 && d->us->words[0] == PT_R2_R500_US;
     d->fi.input_count = fin;
     d->fi.output_count = 4;
-    d->fi.constant_count = 32;
+    d->fi.constant_count = rv530_direct ? 256 : 32;
     d->fi.texture_mask = d->us->textures;
     PtR2ShaderError e;
     if (pt_r2_shader_check_interface(d->pvs, &d->vi, &e) != PT_R2_SHADER_OK)
         return refuse(reason, "PVS program does not fit the VAP interface");
     if (pt_r2_shader_check_interface(d->us, &d->fi, &e) != PT_R2_SHADER_OK)
         return refuse(reason, "US program does not fit the RS interface");
+    if (rv530_direct) {
+        /* An RV530 program as the decoder took it may name an output target (TARGET of its output instructions)
+         * and write depth (W_OMASK). One colour target is modelled here, RB3D_COLOROFFSET0: a program that writes
+         * another is refused, not drawn into the first. The depth it writes is used when the registers say so:
+         * FG_DEPTH_SRC (0x4bd8) bit 0 SHADER, and US_W_FMT (0x46b4) W24 from the US (format 1:0 = 1, source bit 2
+         * = 0; r300_reg.h). With any other setting the hardware takes the rasterizer's depth or another format. */
+        if (d->us->outputs & ~1u)
+            return refuse(reason, "RV530 program writes a colour target other than the first (one is modelled)");
+        if (d->us->writes_depth && (!(R(0x4bd8) & 1) || (R(0x46b4) & 7) != 1))
+            return refuse(reason, "RV530 program writes depth without FG_DEPTH_SRC SHADER and US_W_FMT W24");
+    }
     /* Constants, from VAP_PVS_CONST_CNTL's PVS_CONST_BASE_OFFSET (7:0), which every constant address adds. Tiger's
      * driver leaves it 0; Leopard's window server runs at instruction 128 with its constants at 128. tu-turu-tutu */
     for (unsigned i = 0, base = R(0x22d4) & 255; i < (pvs_constants ? pvs_constants : 1); i++) {
         uint32_t w[4] = {0};
-        if (optics_r300_pvs_vector(st, 512 + base + i, w) != OPTICS_STATE_OK)
+        if (optics_r300_pvs_vector(st, (r500 ? 1024 : 512) + base + i, w) != OPTICS_STATE_OK)
             memset(w, 0, sizeof w);
         for (int c = 0; c < 4; c++)
             d->pvs_constant[i][c] = f32(w[c]);
     }
-    for (unsigned i = 0; i < 32; i++)
+    for (unsigned i = 0; i < d->fi.constant_count; i++)
         for (int c = 0; c < 4; c++)
-            d->us_constant[i][c] = f24(R(US_ALU_CONST_0 + 16 * i + 4 * c));
+            d->us_constant[i][c] =
+                    r500 ? f32(optics_r500_constant(st, 4 * i + c)) : f24(R(US_ALU_CONST_0 + 16 * i + 4 * c));
     /* Textures used by the fragment program */
     uint32_t enabled = R(TX_ENABLE);
     for (unsigned u = 0; u < OPTICS_DRAW_TEXTURES; u++) {
@@ -1446,10 +1515,17 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
         }
         uint32_t f0t = R(TX_FORMAT0_0 + 4 * u), f1t = R(TX_FORMAT1_0 + 4 * u), f2t = R(TX_FORMAT2_0 + 4 * u),
                  off = R(TX_OFFSET_0 + 4 * u), flt = R(TX_FILTER0_0 + 4 * u);
-        t->width = (f0t & 0x7ff) + 1;
-        t->height = (f0t >> 11 & 0x7ff) + 1;
-        t->pitch = f0t >> 31 ? (f2t & 0x3fff) + 1 : t->width;
+        optics_texture_dimensions(t, f0t, f2t, r500);
+        if (r500 && (!u || (rv530_direct && u < 3))) {
+            /* RV530 pixel coordinates are local to the sampled texture. */
+            unsigned slot = (rv530_direct ? 255u : 31u) - u;
+            d->us_constant[slot][0] = 1.0f / t->width;
+            d->us_constant[slot][1] = 1.0f / t->height;
+            d->us_constant[slot][2] = d->us_constant[slot][3] = 1.0f;
+        }
         t->format = f1t & 31;
+        if (r500 && (f2t >> 14 & 1))
+            t->format |= 32; /* TX_FORMAT2 bit 14: the R500's second table of formats (r300_reg.h R500_TXFORMAT_MSB) */
         t->offset = off & ~31u;
         t->tile = (uint8_t)(off >> 2 & 7);
         /* Decoded through the renderer's linear layouts: X8 -> R8, Y8X8 -> RG8, W8Z8Y8X8 -> RGBA8 (X first), the 16-bit
@@ -1476,11 +1552,21 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
             t->bpp = 2;
             d->approx |= OPTICS_APPROX_WIDE;
         } /* X16 (SimCity 4): the same */
+        else if (t->format == 0x4) {
+            t->layout = OPTICS_PIXEL_RG8;
+            t->bpp = 4;
+            d->approx |= OPTICS_APPROX_WIDE;
+        } /* Y16X16 (GL_LUMINANCE16_ALPHA16; Cinebench 11.5's start-up check): the same */
         else if (t->format == 0xd) {
             t->layout = OPTICS_PIXEL_RGBA8;
             t->bpp = 4;
             d->approx |= OPTICS_APPROX_WIDE;
         } /* W2Z10Y10X10: the executor rounds X, Y, Z to 8 bits */
+        else if (t->format == 0x26) {
+            t->layout = OPTICS_PIXEL_RGBA8;
+            t->bpp = 4;
+            t->floating = 7;
+        } /* Y8X24: a 24-bit depth buffer sampled (shadow maps): X is Z in bits 31:8, Y the stencil in 7:0, as ZB_FORMAT 2 */
         else if (t->format == 0x5) {
             t->layout = OPTICS_PIXEL_RGBA8;
             t->bpp = 1;
@@ -1533,7 +1619,7 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
             t->bpp = (uint8_t)(comps[k] * (k < 3 ? 2 : 4));
             t->layout = OPTICS_PIXEL_RGBA8;
         } else {
-            static char text[32][40];
+            static char text[64][40];
             if (!text[t->format][0])
                 snprintf(text[t->format], sizeof text[0], "texture format 0x%02x not modelled", t->format);
             return refuse(reason, text[t->format]);
@@ -1819,8 +1905,13 @@ static int polyline(OpticsDraw *d, const uint32_t *reg, const OpticsAos *aos, co
 int optics_draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR300State *st, uint8_t opcode,
                       const uint32_t *payload, uint32_t words, const OpticsAos *aos, OpticsFetch fetch, void *context,
                       const char **reason) {
+    return optics_draw_build_family(d, reg, st, opcode, payload, words, aos, fetch, context, 0, reason);
+}
+int optics_draw_build_family(OpticsDraw *d, const uint32_t *reg, const struct OpticsR300State *st, uint8_t opcode,
+                             const uint32_t *payload, uint32_t words, const OpticsAos *aos, OpticsFetch fetch,
+                             void *context, int r500, const char **reason) {
     uint32_t *order = NULL, lowest = 0;
-    int ok = draw_build(d, reg, st, opcode, payload, words, aos, fetch, context, &order, &lowest, reason);
+    int ok = draw_build(d, reg, st, opcode, payload, words, aos, fetch, context, r500, &order, &lowest, reason);
     if (ok && d->polyline)
         ok = polyline(d, reg, aos, order, lowest, reason);
     free(order);
